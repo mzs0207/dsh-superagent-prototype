@@ -5,7 +5,7 @@ import { InventorySchema, normalizeName, type Inventory } from './inventory.ts'
 import { diagnosticCommand, InspectSchema, planInspection } from './commands.ts'
 import { RemoteOps, type ProcessLimits, type ProcessResult } from './runner.ts'
 import { probeHostKey, runManagedSsh, type SshConnection, type ProbeAddress } from './managed-ssh.ts'
-import { checkResource, isWebsiteReadPath, isWebsiteWritePath, openWebsite, type WebsiteConnection, type WebsiteReadResult,
+import { checkResource, isWebsiteApiPath, isWebsiteReadPath, openWebsite, type WebsiteConnection, type WebsiteReadResult,
   type WebsiteWriteResult } from './resource-checks.ts'
 import { RemoteManagementError, ProbeSchema, TrustSchema, ResourceActionSchema, ResourceLoginSchema, ResourceSearchSchema,
   ResourceSessionReadSchema, ResourceSessionWriteSchema, type ConnectionTest, type HostKeyProbe, type ManagedEnvironment, type ManagedHost,
@@ -218,7 +218,7 @@ export class ManagedRemoteOps {
     requireWorker()
     const { login, resource } = await this.websiteSession({ ...request, mode: 'api' }, owner, true)
     const write = login.connection.write
-    if (!write || !isWebsiteWritePath(resource.system, request.path)) {
+    if (!write || !isWebsiteApiPath(resource.system, request.path)) {
       throw new RemoteManagementError(400, 'path_not_allowed', 'This path is not allowed for API writes on the selected system.')
     }
     if (request.body !== undefined) {
@@ -229,7 +229,7 @@ export class ManagedRemoteOps {
       catch { throw new RemoteManagementError(400, 'invalid_body', 'The body must be valid JSON.') }
     }
     requireWorker()
-    return this.useWebsiteSession(login, request.path, signal, active => write(request.method, request.path, request.body, active))
+    return this.useWebsiteSession(login, request.path, signal, active => write(request, active))
   }
 
   private async websiteSession(request: { environment: string; resource: string; mode: WebsiteMode }, owner: object, worker: boolean) {

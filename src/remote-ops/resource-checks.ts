@@ -1,7 +1,7 @@
 import pg from 'pg'
 import { chromium, type Browser } from 'playwright-core'
 import type { WebsiteSystem } from './api.ts'
-import type { ConnectionTest, ManagedResource, ResourceAction, WebsiteMode, WebsiteWriteMethod } from './managed-types.ts'
+import type { ConnectionTest, ManagedResource, ResourceAction, WebsiteMode, WebsiteWriteRequest } from './managed-types.ts'
 
 const routes = {
   oms: { apiLogin: '/api/oms/auth/login', identity: '/api/oms/me', webPage: '/login', webSubmit: '/api/oms/auth/login' },
@@ -10,32 +10,29 @@ const routes = {
 } as const
 const maxJson = 256 * 1024
 const maxReadChars = 16_000
+const oversizedJson = Symbol('oversized website JSON')
 type WebsiteResource = Extract<ManagedResource, { type: 'website-account' }>
 export type WebsiteReadResult = { ok: boolean; path: string; data?: unknown; text?: string; truncated?: boolean }
-export type WebsiteWriteResult = { ok: boolean; path: string; status?: number }
+export type WebsiteWriteResult = Pick<WebsiteReadResult, 'ok' | 'path' | 'data' | 'truncated'> & { status?: number }
 export interface WebsiteConnection {
   read(path: string, signal: AbortSignal): Promise<WebsiteReadResult>
-  write?(method: WebsiteWriteMethod, path: string, body: string | undefined, signal: AbortSignal): Promise<WebsiteWriteResult>
+  write?(request: WebsiteWriteRequest, signal: AbortSignal): Promise<WebsiteWriteResult>
   close(): Promise<void>
 }
 interface AuthenticatedApi extends WebsiteConnection { secrets: string[] }
 
-/** ZenTao also uses GET for some legacy actions; only named view routes are considered reads. */
+/** ZenTao also uses GET for legacy actions; keep browser reads limited to known views. */
 export function isWebsiteReadPath(system: WebsiteSystem, mode: WebsiteMode, path: string): boolean {
+  if (mode === 'api') return isWebsiteApiPath(system, path)
   const pathname = path.split('?', 1)[0]!
-  if (mode === 'api') {
-    if (system === 'oms') return pathname.startsWith('/api/oms/') && !/^\/api\/oms\/auth(?:\/|$)/i.test(pathname)
-    if (system === 'community') return pathname === routes.community.identity || pathname === '/api/resources/work/list'
-    return /^\/api\.php\/v1\/(?:products(?:\/\d+(?:\/bugs)?)?|bugs\/\d+)$/.test(pathname)
-  }
   if (system === 'zentao') {
     return !path.includes('?') && /^\/(?:|index\.html|my\/?|my(?:-index)?\.html|(?:product-browse|bug-(?:browse|view))-\d+(?:-\d+)*\.html)$/.test(pathname)
   }
   return !/^\/(?:api|auth|login|change-password|logout|register|signup)(?:\/|$)/i.test(pathname)
 }
 
-/** Write only to the selected site's API, never to its login or token endpoints. */
-export function isWebsiteWritePath(system: WebsiteSystem, path: string): boolean {
+/** Scope API calls to the selected system; its own permissions control business endpoints. */
+export function isWebsiteApiPath(system: WebsiteSystem, path: string): boolean {
   const pathname = path.split('?', 1)[0]!
   if (system === 'oms') return pathname.startsWith('/api/oms/') && !/^\/api\/oms\/auth(?:\/|$)/i.test(pathname)
   if (system === 'community') return pathname.startsWith('/api/') && !/^\/api\/(?:auth|oms)(?:\/|$)/i.test(pathname)
@@ -52,6 +49,11 @@ function payload(value: unknown): Record<string, unknown> | undefined {
 async function apiJson(origin: string, path: string, options: RequestInit): Promise<Record<string, unknown> | undefined> {
   const response = await fetch(origin + path, { ...options, redirect: 'error' })
   if (!response.ok || !response.body) { await response.body?.cancel(); return undefined }
+  return payload(await readJson(response))
+}
+
+async function readJson(response: Response): Promise<unknown> {
+  if (!response.body) return undefined
   const reader = response.body.getReader(), chunks: Uint8Array[] = []
   let size = 0
   try {
@@ -59,10 +61,11 @@ async function apiJson(origin: string, path: string, options: RequestInit): Prom
       const next = await reader.read()
       if (next.done) break
       size += next.value.byteLength
-      if (size > maxJson) throw new Error('Oversized website response')
+      if (size > maxJson) return oversizedJson
       chunks.push(next.value)
     }
-    return payload(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+    try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown }
+    catch { return undefined }
   } finally { await reader.cancel().catch(() => undefined) }
 }
 
@@ -87,13 +90,21 @@ function redactText(value: string, secrets: readonly string[]): string {
   return value.replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[redacted]')
 }
 
-function redactJson(value: unknown, secrets: readonly string[], depth = 0): unknown {
+function protectCredentials(value: unknown, secrets: readonly string[], depth = 0): unknown {
   if (typeof value === 'string') return redactText(value, secrets)
   if (depth >= 20) return '[nested data omitted]'
-  if (Array.isArray(value)) return value.map(item => redactJson(item, secrets, depth + 1))
+  if (Array.isArray(value)) return value.map(item => protectCredentials(item, secrets, depth + 1))
   if (value === null || typeof value !== 'object') return value
-  return Object.fromEntries(Object.entries(value).filter(([key]) => !/password|token|secret|authorization|cookie|credential/i.test(key))
-    .map(([key, item]) => [redactText(key, secrets), redactJson(item, secrets, depth + 1)]))
+  return Object.fromEntries(Object.entries(value).filter(([key]) =>
+    !/^(?:password|token|access[-_]?token|refresh[-_]?token|id[-_]?token|authorization|cookie|set[-_]?cookie|api[-_]?key|credentials?)$/i.test(key))
+    .map(([key, item]) => [redactText(key, secrets), protectCredentials(item, secrets, depth + 1)]))
+}
+
+function responseData(value: unknown, secrets: readonly string[]): Pick<WebsiteReadResult, 'data' | 'truncated'> {
+  if (value === undefined) return {}
+  if (value === oversizedJson) return { truncated: true }
+  const data = protectCredentials(value, secrets)
+  return JSON.stringify(data).length > maxReadChars ? { truncated: true } : { data }
 }
 
 async function confirmApi(resource: WebsiteResource, login: Record<string, unknown>, password: string, signal: AbortSignal): Promise<AuthenticatedApi | undefined> {
@@ -128,18 +139,19 @@ async function confirmApi(resource: WebsiteResource, login: Record<string, unkno
     confirmed = true
     return { secrets, close, read: async (path, active) => {
       if (closed) return { ok: false, path }
-      const data = await apiJson(origin, path, { headers, signal: active })
-      if (data === undefined) return { ok: false, path }
-      const safe = redactJson(data, secrets)
-      return JSON.stringify(safe).length > maxReadChars ? { ok: true, path, truncated: true } : { ok: true, path, data: safe }
-    }, write: async (method, path, body, active) => {
+      const response = await fetch(origin + path, { headers, signal: active, redirect: 'error' })
+      if (!response.ok) { await response.body?.cancel(); return { ok: false, path } }
+      const value = await readJson(response)
+      if (value === undefined) return { ok: false, path }
+      return { ok: true, path, ...responseData(payload(value) ?? value, secrets) }
+    }, write: async ({ method, path, body, idempotencyKey }, active) => {
       if (closed) return { ok: false, path }
       const requestHeaders = new Headers(headers)
       if (body !== undefined) requestHeaders.set('content-type', 'application/json')
+      if (idempotencyKey !== undefined) requestHeaders.set('idempotency-key', idempotencyKey)
       const response = await fetch(origin + path, { method, body, headers: requestHeaders, signal: active, redirect: 'error' })
-      // A write can return new secrets; never serialize its body or headers.
-      await response.body?.cancel().catch(() => undefined)
-      return { ok: response.ok, path, status: response.status }
+      const value = await readJson(response).catch(() => undefined)
+      return { ok: response.ok, path, status: response.status, ...responseData(value, secrets) }
     } }
   } finally { if (!confirmed) await close() }
 }
@@ -175,7 +187,8 @@ async function webLogin(resource: WebsiteResource, password: string, executable:
         if (system === 'oms' && /^\/api\//i.test(path) && !path.startsWith('/api/oms/')) return route.abort()
         if (system === 'zentao' && path !== webPage
           && !(submitting && !submitted && /^\/user-refreshrandom\.html$/i.test(path))
-          && !isWebsiteReadPath(system, 'web', path + target.search) && !isWebsiteReadPath(system, 'api', path + target.search)
+          && !isWebsiteReadPath(system, 'web', path + target.search)
+          && !/^\/api\.php\/v1\/(?:products(?:\/\d+(?:\/bugs)?)?|bugs\/\d+)$/.test(path)
           && !/^\/(?:js|theme|css|images|img|static)\/[A-Za-z0-9._/-]+\.(?:js|css|svg|png|gif|jpe?g|ico|woff2?)$/i.test(path)) return route.abort()
       } else {
         if (!submitting || path !== webSubmit || target.search || method !== 'POST' || submitted) return route.abort()

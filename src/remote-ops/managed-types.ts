@@ -51,8 +51,9 @@ export const ResourceLoginSchema = z.object({ environment: clean(100), resource:
 export const ResourceSessionReadSchema = ResourceLoginSchema.extend({ path: WebsitePath })
 export const ResourceSessionWriteSchema = ResourceLoginSchema.omit({ mode: true }).extend({
   path: WebsitePath, method: z.enum(['POST', 'PUT', 'PATCH', 'DELETE']), body: z.string().max(65_536).optional(),
+  idempotencyKey: z.uuid().optional(),
 })
-export type WebsiteWriteMethod = z.infer<typeof ResourceSessionWriteSchema>['method']
+export type WebsiteWriteRequest = Omit<z.infer<typeof ResourceSessionWriteSchema>, 'environment' | 'resource'>
 export type WebsiteMode = z.infer<typeof ResourceLoginSchema>['mode']
 export const HostAuthSchema = z.enum(['password', 'private-key'])
 export const PrivateKeySecretSchema = z.object({

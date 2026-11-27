@@ -360,9 +360,11 @@ it.each([
     expect(execute, `${tool} tool is registered`).toBeDefined()
     return execute!(args, { agent, signal })
   }
+  const idempotencyKey = '75e77d56-4d51-4dfa-93f6-519fcdb48652'
+  const receipt = { claim_id: 'claim-7', version: 2, phone: '555-0101', design_token: 'test-design', secret_note: 'fixture note' }
   const login = { environment, resource, mode: 'api' }
   const body = JSON.stringify({ title: 'updated by the worker' })
-  const write = { environment, resource, method: fixture.method, path: fixture.path, body }
+  const write = { environment, resource, method: fixture.method, path: fixture.path, body, idempotencyKey }
   const writes: unknown[] = []
   vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
     expect(options.redirect).toBe('error')
@@ -372,8 +374,10 @@ it.each([
     if (url === origin + fixture.identity) return Response.json(fixture.profile)
     expect(url).toBe(origin + fixture.path)
     expect(headers.get('content-type')).toBe('application/json')
-    writes.push({ method: options.method, body: options.body })
-    return new Response(fixture.status === 204 ? null : 'fixture-access', { status: fixture.status })
+    writes.push({ method: options.method, body: options.body, key: headers.get('idempotency-key') })
+    if (fixture.status === 204) return new Response(null, { status: 204 })
+    if (fixture.system === 'zentao') return Response.json({ largeReceipt: 'x'.repeat(256 * 1024) }, { status: fixture.status })
+    return Response.json({ ...receipt, access_token: 'never returned', echo: 'fixture-access' }, { status: fixture.status })
   })
   try {
     const ordinary = { ...worker, id: 'ordinary' }
@@ -384,10 +388,15 @@ it.each([
     await expect(run('write', { ...write, path: fixture.forbidden })).rejects.toThrow('not allowed')
     await expect(run('write', { ...write, path: '//elsewhere.example.invalid/api' })).rejects.toThrow()
     await expect(run('write', { ...write, mode: 'web' })).rejects.toThrow()
+    await expect(run('write', { ...write, idempotencyKey: 'not-a-uuid' })).rejects.toThrow()
+    await expect(run('write', { ...write, headers: { Authorization: 'override' } })).rejects.toThrow()
     await expect(run('write', { ...write, body: '{' })).rejects.toThrow('JSON')
     expect(writes).toEqual([])
-    expect(await run('write', write)).toEqual({ ok: true, path: fixture.path, status: fixture.status })
-    expect(writes).toEqual([{ method: fixture.method, body }])
+    const result = await run('write', write)
+    expect(result).toEqual({ ok: true, path: fixture.path, status: fixture.status,
+      ...(fixture.system === 'community' ? { data: { ...receipt, echo: '[redacted]' } }
+        : fixture.system === 'zentao' ? { truncated: true } : {}) })
+    expect(writes).toEqual([{ method: fixture.method, body, key: idempotencyKey }])
     ticketOpen = false
     await expect(run('write', write)).rejects.toThrow('open ticket')
     ticketOpen = true
@@ -446,12 +455,13 @@ it('stores RFC 1918 HTTP website origins but refuses public HTTP destinations', 
 
 it.each([
   { system: 'community', origin: 'http://192.168.77.10', username: 'test@example.invalid', loginPath: '/api/auth/login',
-    checkPath: '/api/users/user-profiles', readPath: '/api/users/user-profiles', headers: { authorization: 'Bearer access-fixture' },
+    checkPath: '/api/users/user-profiles', readPath: '/api/campaigns/free-machining/partner/claims?workshop_id=7',
+    headers: { authorization: 'Bearer access-fixture' },
     login: { user_id: 'test-id', access_token: 'access-fixture', refresh_token: 'refresh-fixture' },
-    profile: { id: 'test-id' }, body: { email: 'test@example.invalid' } },
+    profile: { id: 'test-id' }, response: [{ claim_id: 'claim-7', version: 2, email: 'qa@example.invalid' }], body: { email: 'test@example.invalid' } },
   { system: 'zentao', origin: 'http://192.168.77.10:8080/zentao', username: 'qa_user', loginPath: '/api.php/v1/tokens',
-    checkPath: '/api.php/v1/products?limit=1', readPath: '/api.php/v1/products', headers: { token: 'access-fixture' },
-    login: { token: 'access-fixture' }, profile: { products: [] }, body: { account: 'qa_user' } },
+    checkPath: '/api.php/v1/products?limit=1', readPath: '/api.php/v1/projects', headers: { token: 'access-fixture' },
+    login: { token: 'access-fixture' }, profile: { products: [] }, response: { projects: [{ id: 7 }] }, body: { account: 'qa_user' } },
 ])('uses the $system login contract without sharing sessions or logging out other devices', async fixture => {
   const h = await host(), { environment } = await h.create()
   const created = await h.call('POST', `environments/${environment}/resources`, { revision: 2, type: 'website-account',
@@ -473,14 +483,15 @@ it.each([
     }
     expect(options.method ?? 'GET').toBe('GET')
     for (const [key, value] of Object.entries(fixture.headers)) expect(new Headers(options.headers).get(key)).toBe(value)
-    return Response.json(fixture.profile)
+    return Response.json(target === fixture.origin + fixture.checkPath ? fixture.profile : fixture.response)
   })
   try {
     expect(await h.remote.login(args, owner, signal, false)).toMatchObject({ ok: true })
     await expect(h.remote.readSession({ ...args, path: fixture.readPath }, {}, signal, false)).rejects.toThrow('Sign in')
     await expect(h.remote.readSession({ ...args, path: '/api/oms/me' }, owner, signal, false)).rejects.toThrow('not allowed')
+    await expect(h.remote.readSession({ ...args, path: fixture.loginPath }, owner, signal, false)).rejects.toThrow('not allowed')
     const result = await h.remote.readSession({ ...args, path: fixture.readPath }, owner, signal, false)
-    expect(result).toMatchObject({ ok: true, data: fixture.profile })
+    expect(result).toMatchObject({ ok: true, data: fixture.response })
     expect(JSON.stringify(result)).not.toContain('access-fixture')
     await h.remote.releaseOwner(owner)
     expect(calls).toBe(3)
