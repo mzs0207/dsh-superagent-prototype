@@ -9,15 +9,24 @@
 <script src="/view.js" defer></script>
 </head>
 <body>
-<header><div><span class="eyebrow">SUPERAGENT</span><h1 id="page-title">任务</h1></div><button id="refresh" type="button">刷新</button></header>
+<header><div><span class="eyebrow">SUPERAGENT</span><h1 id="page-title">任务执行</h1></div><button id="refresh" type="button">刷新</button></header>
 <main>
-<nav class="tabs" aria-label="功能"><a id="tasks-tab" href="#state=open" aria-current="page">任务</a><a id="conversations-tab" href="#conversations">会话</a></nav>
-<div class="toolbar"><button id="back" type="button" hidden>返回列表</button><label id="filter-label">状态 <select id="filter" aria-label="任务状态"><option value="open">未结束</option><option value="working">执行中</option><option value="person">待处理</option><option value="idle">等待中</option><option value="ended">已结束</option></select></label><button id="new-conversation" type="button" hidden>新建会话</button></div>
+<nav class="tabs" aria-label="功能"><a id="tasks-tab" href="#state=open" aria-current="page">任务执行</a><a id="conversations-tab" href="#conversations">会话</a></nav>
+<div class="toolbar"><button id="back" type="button" hidden>返回列表</button><button id="new-conversation" type="button" hidden>新建会话</button></div>
+<nav id="filters" class="filters" aria-label="任务状态"><a href="#state=person" data-state="person">待处理</a><a href="#state=working" data-state="working">执行中</a><a href="#state=open" data-state="open" aria-current="page">未结束</a><a href="#state=idle" data-state="idle">等待中</a><a href="#state=ended" data-state="ended">已结束</a></nav>
 <div class="connection"><span id="connection" role="status">正在连接…</span><time id="updated"></time></div>
 <p id="error" role="alert" hidden></p>
+<p id="ticket-notice" class="card prose" role="status" hidden></p>
+<dialog id="ticket-confirm" aria-labelledby="ticket-warning">
+<p id="ticket-warning" class="prose"></p><div class="toolbar"><button id="cancel-ticket" type="button" autofocus>取消</button><button id="confirm-ticket" type="button"></button></div>
+</dialog>
 <section id="content" aria-label="任务内容" aria-busy="true"><p class="empty">正在读取任务…</p></section>
 <section id="chat" aria-label="会话内容" hidden>
 <h2 id="chat-title"></h2><p id="chat-info" class="source"></p>
+<section id="worker-task" class="card detail-section" aria-labelledby="worker-task-heading" hidden>
+<div class="card-top"><h3 id="worker-task-heading">任务概况</h3><a id="worker-ticket-link" href="#">返回任务详情</a></div>
+<div id="worker-task-content"></div><p id="worker-task-status" class="source" role="status" hidden></p>
+</section>
 <div class="toolbar"><button id="older" type="button" hidden>加载更早消息</button><button id="stop-conversation" type="button" disabled>停止生成</button></div>
 <div id="stop-confirm" class="card" role="alertdialog" aria-label="确认停止" hidden><p id="stop-warning"></p><button id="confirm-stop" type="button">确认停止</button><button id="cancel-stop" type="button">取消</button></div>
 <div id="messages"></div>

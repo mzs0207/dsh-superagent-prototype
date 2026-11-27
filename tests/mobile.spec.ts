@@ -10,7 +10,7 @@ let sessionCookie = ''
 const item = { id: 't1', title: '<img src=x onerror=alert(1)>', stage: 'person', action: 'blocked',
   summary: 'Waiting for review', updatedAt: '2026-11-06T10:00:00Z', createdAt: '2026-11-06T09:00:00Z',
   attention: { question: 'Which target?' }, threads: [{ source: 'zentao', title: 'Bug 1', url: 'http://internal/bug/1', facts: { secret: 'private' } }],
-  actions: { retry: true, stop: true }, sessionId: 'secret-session', directory: '/private/work',
+  actions: { retry: true, stop: true, secret: 'private-action' }, sessionId: 'worker-t1', directory: '/private/work',
   environment: [{ key: 'SECRET', value: 'private-token' }], mandate: { scope: 'Fix the bug', actor: { id: 'private-user' } },
   delivery: { scope: 'Fix the bug', summary: 'Waiting for review', humanAction: 'Which target?', secret: 'private-card',
     workflow: { published: true, resolved: false, receipt: '/private/release.json', mr: { number: 7, url: 'javascript:alert(1)' },
@@ -33,6 +33,12 @@ beforeEach(async () => {
       res.end('data: {"type":"live","text":"正在回复"}\n\n'); return
     }
     res.setHeader('content-type', 'application/json')
+    if (req.method === 'POST' && req.url === '/orchestrator/api/tickets/t1/retry') {
+      res.end('{"retried":true,"secret":"private-error-context"}'); return
+    }
+    if (req.method === 'POST' && req.url === '/orchestrator/api/tickets/t1/stop') {
+      res.end('{"stopped":true,"secret":"private-error-context"}'); return
+    }
     res.end(JSON.stringify(req.url?.startsWith('/orchestrator/api/tickets?') ? { items: [item], total: 24, next_offset: 20 } : item))
   })
   await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve))
@@ -63,7 +69,7 @@ it('requires password login without accepting passwords or old keys in URLs or h
   expect(failed.headers['set-cookie']).toBeUndefined()
   expect(seen).toEqual([])
 })
-it('exposes only ticket GET routes and never forwards mutations or management paths', async () => {
+it('never forwards arbitrary task mutations or management paths', async () => {
   for (const path of ['/api/settings', '/orchestrator/api/tickets', '/api/tickets/t1/retry', '/api/tickets/%2e%2e%2fsettings']) {
     expect((await call(path)).status, path).toBe(404)
   }
@@ -76,9 +82,12 @@ it('projects task content without leaking management fields or nested secrets', 
   expect(JSON.parse(list.body)).toMatchObject({ items: [{ id: 't1', title: item.title, stage: 'person', action: 'blocked' }], total: 24, next_offset: 20 })
   const detail = await call('/api/tickets/t1')
   expect(JSON.parse(detail.body)).toMatchObject({ description: 'Fix the bug', summary: 'Waiting for review',
-    attention: 'Which target?', reports: [{ state: 'blocked', summary: 'Review required' }] })
+    attention: 'Which target?', sessionId: 'worker-t1', actions: { retry: true, stop: true },
+    reports: [{ state: 'blocked', summary: 'Review required', at: '2026-11-06T10:00:00Z' }] })
+  expect(JSON.parse(list.body).items[0]).not.toHaveProperty('sessionId')
+  expect(JSON.parse(list.body).items[0]).not.toHaveProperty('actions')
   for (const response of [list, detail]) {
-    expect(response.body).not.toMatch(/private|secret-session|environment|sessionId|"actions"|"ref"/)
+    expect(response.body).not.toMatch(/private|environment|"ref"/)
     expect(response.headers['cache-control']).toBe('no-store')
   }
   expect(seen).toEqual(['GET /orchestrator/api/tickets?state=person&offset=20&limit=20', 'GET /orchestrator/api/tickets/t1'])
@@ -165,8 +174,38 @@ it('allows authenticated conversation operations but requires a JSON same-origin
   expect((await call(path, { ...headers, 'content-type': 'text/plain' }, 'POST', '{}')).status).toBe(415)
   expect((await call(path, headers, 'POST', 'x'.repeat(128 * 1024 + 1))).status).toBe(413)
   expect((await call('/api/conversations/chat-1/delete', headers, 'POST', '{}')).status).toBe(405)
-  expect((await call('/api/tickets/t1/stop', headers, 'POST', '{}')).status).toBe(405)
   expect(seen).toEqual([])
+})
+
+it('allows only authenticated task writes and projects acknowledgements', async () => {
+  const headers = { cookie: sessionCookie, 'content-type': 'application/json', 'x-superagent-request': '1' }
+  const path = '/api/tickets/t1/retry'
+  expect((await call(path, { ...headers, cookie: undefined }, 'POST', '{}')).status).toBe(401)
+  expect((await call(path, { ...headers, origin: 'http://other.example' }, 'POST', '{}')).status).toBe(403)
+  expect((await call(path, { ...headers, 'x-superagent-request': undefined }, 'POST', '{}')).status).toBe(403)
+  expect((await call(path, { ...headers, 'content-type': 'text/plain' }, 'POST', '{}')).status).toBe(415)
+  expect((await call(path, headers, 'POST', '{"override":true}')).status).toBe(400)
+  expect((await call(path, headers, 'POST', 'x'.repeat(1025))).status).toBe(413)
+  expect((await call(`${path}?force=true`, headers, 'POST', '{}')).status).toBe(400)
+  for (const denied of ['/api/tickets/t1/delete', '/api/tickets/t1%2fstuff/retry', '/api/executor/pause']) {
+    expect((await call(denied, headers, 'POST', '{}')).status).toBe(405)
+  }
+  expect(seen).toEqual([])
+
+  const retry = await call(path, headers, 'POST', '{}')
+  const stop = await call('/api/tickets/t1/stop', headers, 'POST', '{}')
+  expect([retry.status, stop.status]).toEqual([200, 200])
+  expect([JSON.parse(retry.body), JSON.parse(stop.body)]).toEqual([{ retried: true }, { stopped: true }])
+  expect(seen).toEqual(['POST /orchestrator/api/tickets/t1/retry', 'POST /orchestrator/api/tickets/t1/stop'])
+
+  mode = 'missing'
+  const missing = await call(path, headers, 'POST', '{}')
+  expect(missing.status).toBe(404)
+  expect(missing.body).not.toContain('private')
+  mode = 'broken'
+  const broken = await call(path, headers, 'POST', '{}')
+  expect(broken.status).toBe(502)
+  expect(broken.body).not.toContain('private')
 })
 
 it('streams conversation replies and confines conversation query parameters', async () => {

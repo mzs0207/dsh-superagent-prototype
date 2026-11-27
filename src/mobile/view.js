@@ -1,11 +1,18 @@
 /** Private task and conversation view. Untrusted text never becomes HTML; hidden pages stop all reads. */
 const byId = id => document.getElementById(id)
-const content = byId('content'), refresh = byId('refresh'), filter = byId('filter')
+const content = byId('content'), refresh = byId('refresh'), filters = byId('filters')
 const states = { open: '未结束', working: '执行中', person: '待处理', idle: '等待中', ended: '已结束' }
 const actions = { queued: '排队中', blocked: '已阻塞', failed: '执行失败', answer: '待答复', review: '待审核', delivery: '投递失败' }
 const reports = { progress: '进展', waiting: '等待中', ready: '已就绪', blocked: '已阻塞', failed: '失败', dropped: '已放弃' }
 const outcomes = { completed: '完成', merged: '已合并', closed: '已关闭', stopped: '已停止', dropped: '已放弃' }
 let controller, timer, generation = 0, busy = false, nextOffset = null, route, listHash = '#state=open'
+const ticketConfirm = byId('ticket-confirm'), ticketNotice = byId('ticket-notice')
+const ticketWrites = new Set()
+const commands = {
+  retry: { label: '重试任务', confirm: '确认重试', warning: '重试当前任务，不会新建任务。', done: '已请求重试' },
+  stop: { label: '停止任务', confirm: '确认停止', warning: '停止整个任务、撤回执行授权，并停止其后台工作。', done: '任务已停止' },
+}
+let ticketState, ticketAction
 const kinds = { conversation: '普通会话', orchestrator: '主调度', worker: '任务执行' }
 const drafts = new Map(), submissions = new Map()
 let chatInfo, chatReady = false, chatThrough, chatBefore, creation, creating = false
@@ -29,7 +36,7 @@ function section(title, text) {
   block.append(node('h3', '', title), node('p', 'prose', text || '暂无记录'))
   return block
 }
-function deliveryCard(card) {
+function deliveryCard(card, attention) {
   const block = node('section', 'card detail-section'), w = card.workflow
   block.append(node('h3', '', '交付验收'), node('p', 'source', '仅展示已记录证据；历史验证不代表当前环境版本。'))
   const field = (label, value) => {
@@ -39,7 +46,7 @@ function deliveryCard(card) {
   }
   field('任务范围', card.scope)
   if (card.summary && card.summary !== card.humanAction) field('最新结论', card.summary)
-  if (card.humanAction) field('待你处理', card.humanAction)
+  if (card.humanAction && card.humanAction !== attention) field('待你处理', card.humanAction)
   if (w) {
     for (const [key, label] of [['cause', '问题根因'], ['changes', '修复范围'], ['reproduction', '修复前复现'],
       ['tests', '修复后验证'], ['head', '已验证 HEAD'], ['mergeCommit', 'develop SHA'], ['testCommit', 'test SHA'],
@@ -83,12 +90,43 @@ function showList(data) {
   byId('next').disabled = nextOffset === null
   byId('count').textContent = `第 ${Math.floor(route.offset / 20) + 1} 页 · 共 ${data.total} 项`
 }
+function updateTicketControls() {
+  for (const button of content.querySelectorAll('[data-ticket-action]')) {
+    button.disabled = !ticketState?.actions?.[button.dataset.ticketAction] || ticketWrites.has(route.ticket)
+  }
+  byId('confirm-ticket').disabled = !ticketState?.actions?.[ticketAction] || ticketWrites.has(route.ticket)
+}
+function ticketControls(ticket) {
+  const controls = node('div', 'toolbar task-controls')
+  if (ticket.sessionId) {
+    const link = node('a', 'action-link', '进入执行会话')
+    link.href = `#conversation=${encodeURIComponent(ticket.sessionId)}`
+    controls.append(link)
+  }
+  for (const [action, command] of Object.entries(commands)) {
+    if (!ticket.actions?.[action]) continue
+    const button = node('button', '', command.label)
+    button.type = 'button'; button.dataset.ticketAction = action
+    button.onclick = () => {
+      ticketAction = action
+      byId('ticket-warning').textContent = `${command.warning}\n${ticket.title}`
+      byId('confirm-ticket').textContent = command.confirm
+      updateTicketControls()
+      ticketConfirm.showModal()
+    }
+    controls.append(button)
+  }
+  return controls
+}
 function showDetail(ticket) {
   const fragment = document.createDocumentFragment(), head = node('section', 'card')
   head.append(badge(ticket), node('h2', '', ticket.title), node('p', 'source', ticket.sources.join(' · ')), node('time', '', `更新于 ${time(ticket.updatedAt)}`))
+  head.append(ticketControls(ticket))
+  const attention = ticket.stage === 'person' && (ticket.attention || ticket.delivery.humanAction)
+  if (attention) head.append(node('strong', '', '待你处理'), node('p', 'prose', attention))
   fragment.append(head)
   if (ticket.ended) fragment.append(section('执行结果', `${outcomes[ticket.ended.outcome] || ticket.ended.outcome}\n${ticket.ended.reason || ''}\n${time(ticket.ended.at)}`))
-  fragment.append(deliveryCard(ticket.delivery))
+  fragment.append(deliveryCard(ticket.delivery, attention))
   if (ticket.reports.length) {
     const history = node('section', 'card detail-section')
     history.append(node('h3', '', '执行报告'))
@@ -100,6 +138,7 @@ function showDetail(ticket) {
     fragment.append(history)
   }
   content.replaceChildren(fragment)
+  updateTicketControls()
 }
 function showConversations(data) {
   const fragment = document.createDocumentFragment()
@@ -162,6 +201,52 @@ function renderMessages() {
   }
   byId('messages').replaceChildren(fragment)
 }
+function workerStatus(text = '') {
+  const status = byId('worker-task-status')
+  status.textContent = text; status.hidden = !text
+}
+function workerOverview(ticketId, signal) {
+  const card = byId('worker-task'), detail = byId('worker-task-content'), link = byId('worker-ticket-link')
+  const path = `/api/tickets/${encodeURIComponent(ticketId)}`
+  link.href = `#ticket=${encodeURIComponent(ticketId)}`
+  card.hidden = false
+  if (!detail.firstChild) workerStatus('正在读取任务概况…')
+  let next, shown
+  async function update() {
+    try {
+      const response = await fetch(path, { signal, cache: 'no-store' })
+      if (signal.aborted) return
+      if (response.status === 401) { stop(); location.replace('/'); return }
+      if (response.status === 404) {
+        detail.replaceChildren(); shown = undefined; workerStatus('任务不存在或已被移除'); return
+      }
+      if (!response.ok) throw new Error()
+      const ticket = await response.json()
+      if (signal.aborted) return
+      const report = ticket.reports[0]
+      const attention = ticket.stage === 'person' && (ticket.attention || ticket.delivery.humanAction)
+      const signature = JSON.stringify([ticket.title, ticket.stage, ticket.action, attention, report])
+      if (signature !== shown) {
+        const progress = node('div', 'report')
+        progress.append(node('strong', '', '当前进度'))
+        if (report) progress.append(node('time', '', time(report.at)))
+        progress.append(node('p', 'prose', report?.summary || (report ? reports[report.state] : '尚未上报进度')))
+        detail.replaceChildren(node('h4', '', ticket.title), badge(ticket))
+        if (attention && attention !== report?.summary) {
+          detail.append(node('strong', '', '待你处理'), node('p', 'prose', attention))
+        }
+        detail.append(progress)
+        shown = signature
+      }
+      workerStatus()
+    } catch {
+      if (!signal.aborted) workerStatus(detail.firstChild ? '连接异常 · 任务概况可能不是最新' : '暂时无法读取任务概况')
+    } finally { if (!signal.aborted) next = setTimeout(update, 5000) }
+  }
+  signal.addEventListener('abort', () => clearTimeout(next), { once: true })
+  void update()
+}
+
 function conversationFrame(frame) {
   const atBottom = document.documentElement.scrollHeight - window.scrollY - window.innerHeight < 140
   if (frame.type === 'snapshot') {
@@ -194,7 +279,9 @@ function conversationFrame(frame) {
     byId('chat-title').textContent = frame.title
   }
   byId('updated').textContent = `更新于 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`
-  if (atBottom && frame.type !== 'status') window.scrollTo(0, document.documentElement.scrollHeight)
+  if (atBottom && frame.type !== 'status' && !(frame.type === 'snapshot' && chatInfo.kind === 'worker')) {
+    window.scrollTo(0, document.documentElement.scrollHeight)
+  }
 }
 async function readConversation(signal, current) {
   const response = await fetch(`/api/conversations/${encodeURIComponent(route.conversation)}/events`, { signal, cache: 'no-store' })
@@ -202,6 +289,7 @@ async function readConversation(signal, current) {
   if (!response.ok) throw new Error((await response.json()).error || '无法读取会话')
   refresh.disabled = false
   const reader = response.body.getReader(), decoder = new TextDecoder()
+  const overview = new AbortController()
   let buffer = ''
   try {
     while (current === generation) {
@@ -212,10 +300,16 @@ async function readConversation(signal, current) {
       while ((end = buffer.indexOf('\n\n')) !== -1) {
         const event = buffer.slice(0, end); buffer = buffer.slice(end + 2)
         if (current !== generation) return
-        if (event.startsWith('data: ')) conversationFrame(JSON.parse(event.slice(6)))
+        if (event.startsWith('data: ')) {
+          const frame = JSON.parse(event.slice(6))
+          conversationFrame(frame)
+          if (frame.type === 'snapshot' && chatInfo.kind === 'worker' && chatInfo.ticketId) {
+            workerOverview(chatInfo.ticketId, AbortSignal.any([signal, overview.signal]))
+          }
+        }
       }
     }
-  } finally { await reader.cancel().catch(() => {}) }
+  } finally { overview.abort(); await reader.cancel().catch(() => {}) }
 }
 async function post(path, value) {
   const response = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-superagent-request': '1' },
@@ -260,7 +354,9 @@ async function load() {
       if (response.status === 404) content.replaceChildren(node('p', 'empty', data.error))
       throw new Error(data.error || '读取失败，请重试')
     }
-    if (route.conversations) showConversations(data); else if (route.ticket) showDetail(data); else showList(data)
+    if (route.conversations) showConversations(data)
+    else if (route.ticket) { ticketState = data; showDetail(data) }
+    else showList(data)
     byId('error').hidden = true
     byId('connection').textContent = '已连接 · 每 5 秒刷新'
     byId('updated').textContent = `刷新于 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`
@@ -268,7 +364,12 @@ async function load() {
     if (current !== generation || error.name === 'AbortError') return
     byId('connection').textContent = '连接异常 · 已显示内容可能不是最新'
     chatReady = false
-    if (route.conversation) showPending()
+    ticketState = undefined
+    if (route.ticket) updateTicketControls()
+    if (route.conversation) {
+      showPending()
+      if (!byId('worker-task').hidden) workerStatus('连接异常 · 任务概况可能不是最新')
+    }
     showError(error)
   } finally {
     if (current === generation) {
@@ -279,27 +380,32 @@ async function load() {
 }
 function stop() {
   clearTimeout(timer); generation++; controller?.abort(); busy = false; chatReady = false; refresh.disabled = false
+  ticketState = undefined
+  if (route?.ticket) updateTicketControls()
+  ticketConfirm.close()
   if (route?.conversation) showPending()
 }
 function navigate() {
   stop()
   const params = new URLSearchParams(location.hash.slice(1))
   const ticket = params.get('ticket'), conversation = params.get('conversation'), state = params.get('state') || 'open', offset = Number(params.get('offset') || 0)
-  route = { ticket: ticket || '', conversation: conversation || '', conversations: params.has('conversations') || !!conversation,
+  route = { ticket: conversation ? '' : ticket || '', conversation: conversation || '', conversations: params.has('conversations') || !!conversation,
     state: Object.hasOwn(states, state) ? state : 'open', offset: Number.isSafeInteger(offset) && offset >= 0 ? offset : 0 }
   if (!route.ticket && !route.conversations) listHash = `#state=${route.state}&offset=${route.offset}`
-  filter.value = route.state
-  byId('page-title').textContent = route.conversations ? '会话' : '任务'
+  for (const link of filters.children) link.setAttribute('aria-current', link.dataset.state === route.state ? 'page' : 'false')
+  byId('page-title').textContent = route.conversations ? '会话' : '任务执行'
   byId('tasks-tab').setAttribute('aria-current', route.conversations ? 'false' : 'page')
   byId('conversations-tab').setAttribute('aria-current', route.conversations ? 'page' : 'false')
-  byId('filter-label').hidden = !!route.ticket || route.conversations
+  filters.hidden = !!route.ticket || route.conversations
   byId('back').hidden = !route.ticket && !route.conversation
   byId('new-conversation').hidden = !route.conversations
   byId('pagination').hidden = true; byId('error').hidden = true
+  ticketNotice.hidden = true
   byId('chat').hidden = !route.conversation; content.hidden = !!route.conversation
   byId('updated').textContent = ''; byId('connection').textContent = '正在读取…'
   content.replaceChildren(node('p', 'empty', '正在读取…'))
   messages = new Map(); chatInfo = undefined; chatThrough = undefined; chatBefore = null
+  byId('worker-task').hidden = true; byId('worker-task-content').replaceChildren(); workerStatus()
   byId('messages').replaceChildren(); byId('live').hidden = true; byId('chat-notice').hidden = true
   byId('chat-title').textContent = '正在读取会话…'; byId('chat-info').textContent = ''
   byId('older').hidden = true; byId('stop-confirm').hidden = true
@@ -308,8 +414,28 @@ function navigate() {
   window.scrollTo(0, 0); void load()
 }
 refresh.onclick = () => { stop(); void load() }
-filter.onchange = () => { location.hash = `state=${filter.value}&offset=0` }
 byId('back').onclick = () => { location.hash = route.conversation ? '#conversations' : listHash }
+byId('cancel-ticket').onclick = () => ticketConfirm.close()
+byId('confirm-ticket').onclick = async () => {
+  const target = route, action = ticketAction
+  if (!target.ticket || !ticketState?.actions?.[action] || ticketWrites.has(target.ticket)) return
+  ticketConfirm.close()
+  ticketWrites.add(target.ticket)
+  ticketNotice.hidden = true
+  updateTicketControls()
+  let notice
+  try {
+    await post(`/api/tickets/${encodeURIComponent(target.ticket)}/${action}`, {})
+    notice = commands[action].done
+  } catch (error) {
+    notice = error instanceof TypeError || error.name === 'TimeoutError' || error.name === 'SyntaxError'
+      ? '未确认工单操作结果，请刷新后查看状态' : error.message
+  } finally {
+    ticketWrites.delete(target.ticket)
+    if (target === route) { ticketNotice.textContent = notice; ticketNotice.hidden = false }
+    if (target.ticket === route.ticket) { stop(); void load() }
+  }
+}
 const pageHash = offset => route.conversations ? `conversations&offset=${offset}` : `state=${route.state}&offset=${offset}`
 byId('previous').onclick = () => { location.hash = pageHash(Math.max(0, route.offset - 20)) }
 byId('next').onclick = () => { if (nextOffset !== null) location.hash = pageHash(nextOffset) }

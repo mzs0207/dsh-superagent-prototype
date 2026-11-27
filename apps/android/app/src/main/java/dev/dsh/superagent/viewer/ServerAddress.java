@@ -4,8 +4,8 @@ import java.net.URI;
 
 /** Validates one private HTTP origin and confines every WebView request to that origin. */
 final class ServerAddress {
-    private static final java.util.regex.Pattern CONVERSATION_WRITE = java.util.regex.Pattern.compile(
-            "/api/conversations(?:/[A-Za-z0-9_-]{1,160}/(?:messages|stop))?");
+    private static final java.util.regex.Pattern SERVICE_WRITE = java.util.regex.Pattern.compile(
+            "/api/(?:conversations(?:/[A-Za-z0-9_-]{1,160}/(?:messages|stop))?|tickets/[A-Za-z0-9_-]{1,160}/(?:retry|stop))");
     private ServerAddress() { }
 
     static String parse(String value) {
@@ -43,7 +43,7 @@ final class ServerAddress {
             if (!"http".equals(actual.getScheme()) || actual.getRawUserInfo() != null
                     || !expected.getHost().equals(actual.getHost()) || port(expected) != port(actual)) return false;
             return "GET".equals(method) || ("POST".equals(method) && actual.getRawQuery() == null
-                    && actual.getRawFragment() == null && CONVERSATION_WRITE.matcher(actual.getRawPath()).matches());
+                    && actual.getRawFragment() == null && SERVICE_WRITE.matcher(actual.getRawPath()).matches());
         } catch (Exception error) { return false; }
     }
 

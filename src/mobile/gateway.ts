@@ -1,4 +1,4 @@
-/** Private mobile gateway: password login, projected task reads and allowlisted conversation operations. */
+/** Private mobile gateway: password login, projected task data and allowlisted task and conversation operations. */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto'
 import { promisify } from 'node:util'
@@ -47,6 +47,7 @@ function row(ticket: ApiResponse<'GET tickets'>['items'][number] | ApiResponse<'
 }
 function detail(ticket: ApiResponse<'GET tickets/:id'>) {
   return { ...row(ticket), description: ticket.mandate.scope, attention: ticket.attention?.question,
+    sessionId: ticket.sessionId || undefined, actions: { retry: ticket.actions.retry, stop: ticket.actions.stop },
     delivery: publicDelivery(ticket.delivery),
     reports: ticket.assignments.flatMap(assignment => assignment.report
       ? [{ state: assignment.report.state, summary: assignment.report.summary, at: assignment.report.at }] : []).reverse() }
@@ -58,6 +59,41 @@ function listQuery(query: URLSearchParams): string | undefined {
     || !Number.isSafeInteger(Number(offset)) || Number(limit) < 1 || Number(limit) > 100) return
   return new URLSearchParams({ state, offset, limit }).toString()
 }
+const ticketCommand = /^\/api\/tickets\/[A-Za-z0-9_-]{1,160}\/(retry|stop)$/
+
+async function writeTicket(req: IncomingMessage, res: ServerResponse, path: string, action: string, upstream: string, lifetime: AbortSignal) {
+  if (req.url !== path) return send(res, 400, { error: '工单操作不接受额外参数' })
+  if (req.headers['x-superagent-request'] !== '1') return send(res, 403, { error: '缺少工单操作标识' })
+  if (req.headers['content-type'] !== 'application/json') return send(res, 415, { error: '工单操作必须使用 JSON' })
+  let body = '', bytes = 0
+  try {
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+      bytes += chunk.length
+      if (bytes > 1024) { req.resume(); return send(res, 413, { error: '工单请求过大' }) }
+      body += chunk.toString()
+    }
+  } catch { if (!res.destroyed) send(res, 400, { error: '工单请求中断' }); return }
+  if (!/^[\t\n\r ]*\{[\t\n\r ]*\}[\t\n\r ]*$/.test(body)) return send(res, 400, { error: '工单操作不接受额外参数' })
+
+  const disconnected = new AbortController()
+  res.once('close', () => disconnected.abort())
+  try {
+    const response = await fetch(`${upstream}/orchestrator${path}`, {
+      method: 'POST', headers: { 'x-orchestrator-request': '1', 'content-type': 'application/json' },
+      body: '{}', redirect: 'error', signal: AbortSignal.any([lifetime, disconnected.signal, AbortSignal.timeout(10_000)]),
+    })
+    if (!response.ok) {
+      await response.body?.cancel()
+      if (response.status === 404) return send(res, 404, { error: '任务不存在或已被移除' })
+      if (response.status === 400 || response.status === 409) return send(res, 409, { error: '当前任务状态不允许此操作' })
+      return send(res, 502, { error: '未确认工单操作结果，请刷新后查看状态' })
+    }
+    const receipt = action === 'retry' ? 'retried' : 'stopped'
+    if ((await response.json())?.[receipt] !== true) throw new Error('Invalid task receipt')
+    send(res, 200, { [receipt]: true })
+  } catch { if (!res.destroyed) send(res, 502, { error: '未确认工单操作结果，请刷新后查看状态' }) }
+}
+
 function conversationQuery(path: string, query: URLSearchParams): string | undefined {
   const names = path === '/api/conversations' ? ['offset'] : path.endsWith('/history') ? ['before', 'through'] : []
   for (const name of query.keys()) {
@@ -192,7 +228,8 @@ export async function startGateway(options: GatewayOptions) {
       || /^\/api\/conversations\/[A-Za-z0-9_-]{1,160}\/(?:history|events|messages|stop)$/.test(url.pathname)
     const conversationWrite = conversation && req.method === 'POST'
       && (url.pathname === '/api/conversations' || /\/(?:messages|stop)$/.test(url.pathname))
-    if (req.method !== 'GET' && !conversationWrite) return send(res, 405, { error: '不允许此操作' })
+    const taskWrite = req.method === 'POST' ? ticketCommand.exec(url.pathname)?.[1] : undefined
+    if (req.method !== 'GET' && !conversationWrite && !taskWrite) return send(res, 405, { error: '不允许此操作' })
     if (url.pathname === '/.well-known/superagent') {
       if (url.search) return send(res, 400, { error: '无效参数' })
       return send(res, 200, identity)
@@ -206,6 +243,7 @@ export async function startGateway(options: GatewayOptions) {
       res.writeHead(200, { 'content-type': `${asset[0]}; charset=utf-8` }); res.end(asset[1]); return
     }
     if (!loggedIn) return send(res, 401, { error: '请重新输入访问密码' })
+    if (taskWrite) return writeTicket(req, res, url.pathname, taskWrite, upstream, stopped.signal)
     if (conversation) {
       if (req.method === 'GET' && /\/(?:messages|stop)$/.test(url.pathname)) return send(res, 405, { error: '不允许此操作' })
       try { await conversationProxy(req, res, url, upstream, stopped.signal) }

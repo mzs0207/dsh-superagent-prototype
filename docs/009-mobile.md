@@ -1,6 +1,6 @@
 # 009 Mobile tasks and conversations
 
-Android 10+ application for **tasks and DSH conversations on a trusted private network**. The task tab shows lists, filters, details, progress and results. The conversation tab shares the computer's existing ordinary, main-orchestrator and task-worker sessions, with history, creation, text input, streamed replies and stopping. No separate chat database, account system, push notifications or remote tunnels.
+Android 10+ application for **tasks and DSH conversations on a trusted private network**. The task execution tab shows progress and results, links to Worker conversations, and allows retrying or stopping an existing task. The conversation tab shares the computer's existing ordinary, main-orchestrator and task-worker sessions, with history, creation, text input, streamed replies and stopping. No separate chat database, account system, push notifications or remote tunnels.
 
 The Android shell uses the system WebView, following the small-shell approach of [dsh-mobile](https://github.com/saya-ch/dsh-mobile/tree/main/apps/mobile), without importing its remote-control or pairing systems.
 
@@ -43,14 +43,15 @@ The Gradle wrapper pins Gradle 8.13 and its SHA-256. The app has no third-party 
 
 ## Use
 
-1. Install APK **0.3.0** or newer. Run `pnpm build` on each computer, restart its DSH profile to load the conversation routes, then restart `pnpm mobile start`. Keep the existing mobile configuration/password. Updating only the APK or gateway does not update the DSH plugin.
+1. Build and restart the mobile gateway with `pnpm build` and `pnpm mobile start`, keeping its existing configuration and password. Install APK **0.4.0** or newer to retry or stop a task from its detail page. The Worker overview is served by the gateway and also works on APK 0.3.0. The upstream DSH profile must already support task details, task actions and mobile conversations; restart it after upgrading if it predates those routes.
 2. Connect the phone to the trusted LAN or EasyTier network. Open **Superagent**: the app restores the last selected service, or shows **选择 Superagent 服务** on first use.
 3. **切换服务** opens the discovered/saved service list. Tap a computer to connect; discovery never switches computers or submits passwords on its own. **重新发现** refreshes the list. For other subnets or ports, enter the full address and tap **手动连接**; it is remembered thereafter.
 4. Enter that computer's access password. **记住此服务的密码（仅此设备）** is checked by default; uncheck it to use only the current login. There is no username or account registration.
-5. Choose a task state; tap a task for its details. Lists show 20 items per page. The page refreshes every five seconds while visible; **刷新** refreshes immediately and WebView timers pause in the background.
+5. In **任务执行**, choose **待处理**, **执行中** or another state; tap a task for its details. Lists show 20 items per page. The page refreshes every five seconds while visible; **刷新** refreshes immediately and WebView timers pause in the background.
 
-   Task details include the same **交付验收** evidence card as the desktop: root cause/change scope, reproduction and tests, verified and published revisions, MR/build links, deployment verification and the pending human decision. Missing evidence stays unknown; pushing test is not deployment. The mobile response excludes local receipt/worktree paths and only offers credential-free HTTP(S) artifact links. This card is read-only and adds no task mutation endpoint. Upgrade/build and restart both the DSH profile and mobile gateway; no new APK is required for this gateway-served WebView page.
-   The existing APK keeps its same-origin WebView navigation restriction: external MR/build pages do not open inside it. Full artifact URLs are displayed for long-press copying into the system browser; the same links open normally when using the mobile page in a browser.
+   **进入执行会话** opens the task's Worker when it exists. **重试任务** and **停止任务** appear only when the task state allows them and require confirmation. Retry stays on the existing task; stop withdraws that task's mandate. No automatic resend occurs if the result is uncertain. Neither action creates a new task or pauses the executor.
+
+   Details also include the read-only **交付验收** card: root cause/change scope, reproduction and tests, verified and published revisions, MR/build links, deployment verification and the pending human decision. Missing evidence stays unknown; pushing test is not deployment. Local receipt/worktree paths are excluded. External artifact links can be copied from the Android WebView or opened in a browser.
 
 6. **重试** reconnects the current service. **清除密码** removes only its saved password and exits its current login. **忘记此服务** in the list removes that saved address and password; an online service can still be rediscovered.
 
@@ -66,13 +67,14 @@ Keep the CLI on the same pinned Harness release as the bundle (see [Install](006
 
 - **会话** lists 20 sessions per page from the selected computer; **新建会话** uses that computer's default DSH agent preset, workspace and model. Existing desktop conversations appear in the same list. Child subagent controls are not exposed.
 - Open a conversation to read its latest 50 messages and **加载更早消息** for older history. Context/task inputs and tool results are folded; user/assistant text and interrupted partial replies remain visible. Raw request headers, model reasoning and arbitrary projection fields are not forwarded. Content is text, not executable HTML.
+- A Worker conversation shows **任务概况** above the transcript: task status, any pending human action, and the latest execution report with its time, or **尚未上报进度**. This is task state, not the conversation's running/idle status. It refreshes every five seconds while visible; an outage keeps the last report and marks the card stale without disconnecting chat. Use **返回任务详情** for the full report list and delivery evidence. Ordinary and main-orchestrator sessions do not show the card.
 - Enter up to 32,000 characters and tap **发送**. Messages to a running agent are delivered at its next step through DSH's existing steering path. Task-worker messages use the same human-intervention handling as desktop input; they do not create a separate task or silently restore a withdrawn mandate.
 - Replies stream while visible. Backgrounding disconnects the read, not the agent. Returning reconnects to the latest history and pending inbox. Drafts survive task/conversation navigation in the current page, but not a page reload, re-login, service switch or app process death.
 - An unconfirmed send remains visible with **重试发送**. Retries reuse the original message ID; creation retries likewise reuse the requested session ID. No automatic message resend occurs. Acknowledged messages waiting for the agent are marked separately from completed replies.
 - **停止生成** cancels the current ordinary/main session turn; pending messages remain. New events can wake the main orchestrator again, so this is not a global pause. For an open task-worker session, the button is **停止任务**: confirmation ends the ticket, withdraws its mandate and stops its background work through the existing task engine.
 - Model/preset settings, file uploads, approvals and other desktop controls remain on the computer. A blocked conversation reports that it needs desktop attention.
 
-**The access password now grants conversation control, not merely viewing.** Anyone holding it can instruct agents within their existing desktop permissions, including the main orchestrator and task workers. Give it only to trusted operators.
+**The access password grants task and conversation control, not merely viewing.** Anyone holding it can retry or stop eligible tasks and instruct agents within their existing desktop permissions. Give it only to trusted operators.
 
 The gateway allowlists `GET /api/conversations`, `POST /api/conversations`, `GET /api/conversations/:id/history`, `GET /api/conversations/:id/events`, `POST /api/conversations/:id/messages` and `POST /api/conversations/:id/stop`. Writes require the login cookie, JSON and `X-Superagent-Request: 1`; body sizes, IDs and query fields are bounded. The stream is a projected SSE journal, not an arbitrary proxy to DSH.
 
@@ -90,10 +92,10 @@ The credential-free `GET /.well-known/superagent` endpoint returns only protocol
 
 - Only private or loopback IPv4 addresses are accepted by the gateway and app. The phone must be able to route to the chosen address; discovery does not configure routes, EasyTier or firewalls.
 - The viewer listens separately from DSH. It accepts only its configured Host and same-origin browser requests.
-- The task tab remains read-only through `GET /api/tickets` and `GET /api/tickets/:id`. Conversation operations are separately allowlisted above; stopping an open task-worker session intentionally stops its ticket.
+- Task routes are `GET /api/tickets`, `GET /api/tickets/:id`, `POST /api/tickets/:id/retry` and `POST /api/tickets/:id/stop`. Writes require the login cookie, `X-Superagent-Request: 1`, `application/json` and an empty JSON object; query parameters are not accepted. Conversation operations are separately allowlisted above.
 - The upstream is fixed to loopback. No caller-selected URLs, redirects, arbitrary management routes or caller credentials are forwarded.
 - Output uses explicit task/conversation fields, not settings or environment collections. Free-form messages, context, tool results and reports can themselves contain sensitive information, including paths; this is not a secret-redaction system.
-- Text is rendered as text, never HTML. The WebView permits same-origin GET and only the listed conversation POST paths, has no native JavaScript bridge and cannot read local files/content providers. Android submits passwords natively only to the selected origin's `/login`; redirects are rejected.
+- Text is rendered as text, never HTML. The WebView permits same-origin GET and only the listed task and conversation POST paths, has no native JavaScript bridge and cannot read local files/content providers. Android submits passwords natively only to the selected origin's `/login`; redirects are rejected.
 
 If the phone cannot connect, check the address, Wi-Fi/client isolation, the foreground process and the firewall for **the viewer port only**. Do not change the existing DSH listener to `0.0.0.0`.
 

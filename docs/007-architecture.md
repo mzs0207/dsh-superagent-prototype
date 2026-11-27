@@ -459,11 +459,11 @@ The independent remote-ops tool plugin preserves legacy inventoryFile/OpenSSH mo
 | `src/remote-ops/resource-checks.ts` | TLS PostgreSQL checks and OMS, WorksBase Community and ZenTao Web/API authentication, read-only access and response redaction |
 | `src/remote-ops/api.ts`, `http.ts` | Independent `/environment-resources` page and credential-safe management API on the local DSH web server |
 | `src/remote-ops/client.tsx`, `page.tsx`, `theme.css` | Shared bilingual settings and standalone UI: connection and catalog CRUD, record transfers, import/export, Git summaries, ephemeral credentials and SSH trust |
-| `src/mobile/gateway.ts` | Private HTTP listener: password login, bounded authentication, fixed loopback task projections, allowlisted JSON conversation writes and cancellable SSE forwarding |
+| `src/mobile/gateway.ts` | Private HTTP listener: password login, bounded authentication, fixed loopback projections, allowlisted JSON task/conversation writes and cancellable SSE forwarding |
 | `src/mobile/cli.ts` | Private password-hash setup, password changes and foreground viewer lifecycle; leaves the DSH profile unchanged |
-| `src/mobile/view.html`, `view.js`, `view.css` | Touch task/conversation tabs, safe text rendering, pagination/history, in-page drafts, stable submission IDs and visibility-aware polling/streaming |
+| `src/mobile/view.html`, `view.js`, `view.css` | Touch task operations and Worker task overview, safe text rendering, pagination/history, in-page drafts, stable submission IDs and visibility-aware polling/streaming |
 | `src/mobile/login.html`, `login.js` | Password-only web login; no credentials in URLs or browser storage |
-| `apps/android/app/src/main/java/dev/dsh/superagent/viewer/MainActivity.java`, `ServerAddress.java` | Native server selection/login, isolated WebView sessions, strict private origin confinement and conversation-only POST paths |
+| `apps/android/app/src/main/java/dev/dsh/superagent/viewer/MainActivity.java`, `ServerAddress.java` | Native server selection/login, isolated WebView sessions, strict private origin confinement and explicit task/conversation POST paths |
 | `apps/android/app/src/main/java/dev/dsh/superagent/viewer/ServerDiscovery.java`, `DiscoveryTargets.java`, `GatewayClient.java` | Bounded private /24 HTTP discovery, saved-origin probing and explicit redirect-free native login |
 | `apps/android/app/src/main/java/dev/dsh/superagent/viewer/ServerStore.java`, `PasswordCipher.java` | Saved server metadata and Android Keystore AES-GCM credentials bound to origin and server fingerprint |
 
