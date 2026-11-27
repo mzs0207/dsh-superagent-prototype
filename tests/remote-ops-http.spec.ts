@@ -461,7 +461,8 @@ it.each([
     profile: { id: 'test-id' }, response: [{ claim_id: 'claim-7', version: 2, email: 'qa@example.invalid' }], body: { email: 'test@example.invalid' } },
   { system: 'zentao', origin: 'http://192.168.77.10:8080/zentao', username: 'qa_user', loginPath: '/api.php/v1/tokens',
     checkPath: '/api.php/v1/products?limit=1', readPath: '/api.php/v1/projects', headers: { token: 'access-fixture' },
-    login: { token: 'access-fixture' }, profile: { products: [] }, response: { projects: [{ id: 7 }] }, body: { account: 'qa_user' } },
+    login: { token: 'access-fixture' }, profile: { products: [] },
+    response: { code: 0, data: { projects: [{ id: 7 }] }, total: 19, next_page: 2 }, body: { account: 'qa_user' } },
 ])('uses the $system login contract without sharing sessions or logging out other devices', async fixture => {
   const h = await host(), { environment } = await h.create()
   const created = await h.call('POST', `environments/${environment}/resources`, { revision: 2, type: 'website-account',

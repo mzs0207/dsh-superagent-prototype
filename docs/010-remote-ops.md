@@ -54,7 +54,7 @@
 
 非生产网站账号开启现有的 **允许有工单授权的 Superagent Worker 使用此资源凭据** 后，工单未结束的 Worker 可先用 `remote_ops_resource_login`（`mode: "api"`），再在同一会话调用 `remote_ops_resource_write`。现有已授权账号无需重新保存。写入参数为 `environment`、`resource`、`method`（`POST`、`PUT`、`PATCH` 或 `DELETE`）、相对安装目录的 `path`、可选 JSON 字符串 `body`（最多 64 KiB）以及可选 UUID `idempotencyKey`（作为 `Idempotency-Key` 发送）。同一操作重试时使用同一个键。
 
-OMS 限 `/api/oms/`、社区限 `/api/`（不含 OMS）、禅道限 `/api.php/v1/`。禅道路径相对安装目录，例如 `/api.php/v1/products`，不再写 `/zentao`。认证和令牌接口不开放，不跟随重定向，不接受任意请求头。写入返回 HTTP 状态和有界 JSON 回执，保留业务字段，仅屏蔽凭据；响应头不返回，超限显示 `truncated: true`，非 JSON 响应不返回正文。HTTP 2xx 不代表业务一定成功；超时或结果不明时先读回核对。普通会话、主调度和子代理不能写入，Web、数据库和 SSH 不开放写入。
+OMS 限 `/api/oms/`、社区限 `/api/`（不含 OMS）、禅道限 `/api.php/v1/`。禅道路径相对安装目录，例如 `/api.php/v1/products`，不再写 `/zentao`。认证和令牌接口不开放，不跟随重定向，不接受任意请求头。API 读写在工具结果的 `data` 中保留业务 JSON 结构（包括外层业务状态和分页字段），仅屏蔽凭据；响应头不返回，超限显示 `truncated: true`。写入还返回 HTTP 状态，非 JSON 响应不返回正文。HTTP 2xx 不代表业务一定成功；超时或结果不明时先读回核对。普通会话、主调度和子代理不能写入，Web、数据库和 SSH 不开放写入。
 
 ### 凭据如何保存
 

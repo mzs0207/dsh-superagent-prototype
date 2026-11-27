@@ -143,7 +143,7 @@ async function confirmApi(resource: WebsiteResource, login: Record<string, unkno
       if (!response.ok) { await response.body?.cancel(); return { ok: false, path } }
       const value = await readJson(response)
       if (value === undefined) return { ok: false, path }
-      return { ok: true, path, ...responseData(payload(value) ?? value, secrets) }
+      return { ok: true, path, ...responseData(value, secrets) }
     }, write: async ({ method, path, body, idempotencyKey }, active) => {
       if (closed) return { ok: false, path }
       const requestHeaders = new Headers(headers)
