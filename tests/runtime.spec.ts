@@ -1,5 +1,6 @@
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
@@ -184,7 +185,7 @@ beforeEach(async () => {
       const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
         'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit',
         ...(remoteToolsInstalled ? ['remote_ops_inventory', 'remote_ops_inspect', 'remote_ops_resources', 'remote_ops_resource_check',
-          'remote_ops_resource_login', 'remote_ops_resource_read'] : [])]
+          'remote_ops_resource_login', 'remote_ops_resource_read', 'remote_ops_resource_write'] : [])]
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
       agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
@@ -1606,20 +1607,26 @@ it('refuses an ended ticket\'s worker its tools, and restricts the main Session 
   expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
 })
 
-it('allows installed read-only diagnostic tools on workers, but not on the router, and still guards ended tickets', async () => {
+it('grants installed environment resource tools to active workers but not the router', async () => {
   remoteToolsInstalled = true
   const { ticket, sessionId } = await acceptedTicket()
   const rules = restricts.get(sessionId) as { allow: string[] }[]
   expect(rules[0]!.allow).toEqual(expect.arrayContaining([
     'remote_ops_inventory', 'remote_ops_inspect', 'remote_ops_resources', 'remote_ops_resource_check', 'remote_ops_resource_login', 'remote_ops_resource_read',
+    'remote_ops_resource_write',
   ]))
   const router = restricts.get(runtime.masterId) as { allow: string[] }[]
   expect(router[0]!.allow).not.toContain('remote_ops_inspect')
   expect(router[0]!.allow).not.toContain('remote_ops_resource_check')
   expect(router[0]!.allow).not.toContain('remote_ops_resource_login')
   expect(router[0]!.allow).not.toContain('remote_ops_resource_read')
+  expect(router[0]!.allow).not.toContain('remote_ops_resource_write')
   expect(guards.get(sessionId)!()).toBeUndefined()
+  const worker = agents.get(sessionId)! as unknown as Agent
+  expect(runtime.allowsWorkerWrite(worker)).toBe(true)
+  expect(runtime.allowsWorkerWrite({ ...worker })).toBe(false)
   runtime.engine.stopTicket(ticket.id)
+  expect(runtime.allowsWorkerWrite(worker)).toBe(false)
   expect(guards.get(sessionId)!()).toBe('Ticket ended; new work needs a new authorized ticket')
 })
 

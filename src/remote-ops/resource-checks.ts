@@ -1,7 +1,7 @@
 import pg from 'pg'
 import { chromium, type Browser } from 'playwright-core'
 import type { WebsiteSystem } from './api.ts'
-import type { ConnectionTest, ManagedResource, ResourceAction, WebsiteMode } from './managed-types.ts'
+import type { ConnectionTest, ManagedResource, ResourceAction, WebsiteMode, WebsiteWriteMethod } from './managed-types.ts'
 
 const routes = {
   oms: { apiLogin: '/api/oms/auth/login', identity: '/api/oms/me', webPage: '/login', webSubmit: '/api/oms/auth/login' },
@@ -12,8 +12,10 @@ const maxJson = 256 * 1024
 const maxReadChars = 16_000
 type WebsiteResource = Extract<ManagedResource, { type: 'website-account' }>
 export type WebsiteReadResult = { ok: boolean; path: string; data?: unknown; text?: string; truncated?: boolean }
+export type WebsiteWriteResult = { ok: boolean; path: string; status?: number }
 export interface WebsiteConnection {
   read(path: string, signal: AbortSignal): Promise<WebsiteReadResult>
+  write?(method: WebsiteWriteMethod, path: string, body: string | undefined, signal: AbortSignal): Promise<WebsiteWriteResult>
   close(): Promise<void>
 }
 interface AuthenticatedApi extends WebsiteConnection { secrets: string[] }
@@ -30,6 +32,14 @@ export function isWebsiteReadPath(system: WebsiteSystem, mode: WebsiteMode, path
     return !path.includes('?') && /^\/(?:|index\.html|my\/?|my(?:-index)?\.html|(?:product-browse|bug-(?:browse|view))-\d+(?:-\d+)*\.html)$/.test(pathname)
   }
   return !/^\/(?:api|auth|login|change-password|logout|register|signup)(?:\/|$)/i.test(pathname)
+}
+
+/** Write only to the selected site's API, never to its login or token endpoints. */
+export function isWebsiteWritePath(system: WebsiteSystem, path: string): boolean {
+  const pathname = path.split('?', 1)[0]!
+  if (system === 'oms') return pathname.startsWith('/api/oms/') && !/^\/api\/oms\/auth(?:\/|$)/i.test(pathname)
+  if (system === 'community') return pathname.startsWith('/api/') && !/^\/api\/(?:auth|oms)(?:\/|$)/i.test(pathname)
+  return pathname.startsWith('/api.php/v1/') && !/^\/api\.php\/v1\/tokens(?:\/|$)/i.test(pathname)
 }
 
 function payload(value: unknown): Record<string, unknown> | undefined {
@@ -122,6 +132,14 @@ async function confirmApi(resource: WebsiteResource, login: Record<string, unkno
       if (data === undefined) return { ok: false, path }
       const safe = redactJson(data, secrets)
       return JSON.stringify(safe).length > maxReadChars ? { ok: true, path, truncated: true } : { ok: true, path, data: safe }
+    }, write: async (method, path, body, active) => {
+      if (closed) return { ok: false, path }
+      const requestHeaders = new Headers(headers)
+      if (body !== undefined) requestHeaders.set('content-type', 'application/json')
+      const response = await fetch(origin + path, { method, body, headers: requestHeaders, signal: active, redirect: 'error' })
+      // A write can return new secrets; never serialize its body or headers.
+      await response.body?.cancel().catch(() => undefined)
+      return { ok: response.ok, path, status: response.status }
     } }
   } finally { if (!confirmed) await close() }
 }

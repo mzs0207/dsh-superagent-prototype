@@ -8,13 +8,14 @@ import { lockSync } from 'proper-lockfile'
 import s from '@deepseek-ai/schemastery'
 import { z } from 'zod'
 import { InspectSchema } from './commands.ts'
-import { ResourceActionSchema, ResourceLoginSchema, ResourceSearchSchema, ResourceSessionReadSchema, ResourceTypeSchema } from './managed-types.ts'
+import { ResourceActionSchema, ResourceLoginSchema, ResourceSearchSchema, ResourceSessionReadSchema, ResourceSessionWriteSchema,
+  ResourceTypeSchema } from './managed-types.ts'
 import { RemoteOps } from './runner.ts'
 import { registerRemoteHttp } from './http.ts'
 import { ManagedRemoteOps } from './managed.ts'
 
 export const name = 'dsh-superagent-remote-ops'
-export const inject = { tools: true, webServer: false, llm: false }
+export const inject = { tools: true, webServer: false, llm: false, orchestrator: false }
 export const Config = s.object({
   stateDir: s.string().default('').description('Absolute path to the managed vault directory. For upgrades use the existing <Superagent stateDir>/remote-ops. Empty disables environment management.'),
   browserExecutable: s.string().default('').description('Optional absolute Chromium executable for isolated website checks. Otherwise use Chromium installed by Playwright.'),
@@ -115,6 +116,16 @@ export function apply(ctx: Context, config: RemoteOpsConfig): void {
           } }, (args, signal, execution) => {
             const agent = directAgent(execution)
             return inventory.readSession(args, agent, signal, agent.id.startsWith('worker-'))
+          })
+        register('remote_ops_resource_write',
+          'Send an API write required by the current ticket to an explicitly authorized non-production website account. A Superagent Worker with an open ticket must first use remote_ops_resource_login in API mode in this conversation. Only same-site business API paths, no authentication endpoints, redirects or custom headers. Returns HTTP status only (2xx is not proof of a business change); verify the result before retrying an uncertain write.',
+          ResourceSessionWriteSchema, { type: 'object', additionalProperties: false, required: ['environment', 'resource', 'method', 'path'], properties: {
+            environment, resource, method: { type: 'string', enum: ResourceSessionWriteSchema.shape.method.options },
+            path: { type: 'string', description: 'Business API path relative to the configured website installation, beginning with /.' },
+            body: { type: 'string', description: 'Optional JSON-encoded request body, at most 65536 UTF-8 bytes.' },
+          } }, (args, signal, execution) => {
+            const agent = directAgent(execution)
+            return inventory.writeSession(args, agent, signal, () => ctx.get('orchestrator')?.allowsWorkerWrite(agent) === true)
           })
       }
       register('remote_ops_inventory',

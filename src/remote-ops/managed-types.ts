@@ -17,7 +17,7 @@ const shared = { name: clean(100), notes: NotesSchema, allowWorker: z.boolean().
 export const PostgresResourceSchema = z.object({ ...shared, type: z.literal('postgresql'), host: AddressSchema,
   port: z.number().int().min(1).max(65535).default(5432), database: clean(100), username: clean(100),
   tls: z.boolean().default(true), ca: z.string().trim().max(32768).default('') }).strict()
-const ReadPath = z.string().max(1024).refine(value => {
+const WebsitePath = z.string().max(1024).refine(value => {
   const path = value.split('?', 1)[0]!
   // Canonical root-relative path only: no second authority, escaped separators or dot segments.
   return /^\/[A-Za-z0-9._~/-]*$/.test(path) && !path.includes('//')
@@ -48,7 +48,11 @@ export const ResourceSearchSchema = z.object({ environment: clean(100), type: Re
 export const ResourceActionSchema = z.object({ environment: clean(100), resource: z.uuid(),
   action: z.enum(['database', 'api', 'web']) }).strict()
 export const ResourceLoginSchema = z.object({ environment: clean(100), resource: z.uuid(), mode: z.enum(['api', 'web']) }).strict()
-export const ResourceSessionReadSchema = ResourceLoginSchema.extend({ path: ReadPath })
+export const ResourceSessionReadSchema = ResourceLoginSchema.extend({ path: WebsitePath })
+export const ResourceSessionWriteSchema = ResourceLoginSchema.omit({ mode: true }).extend({
+  path: WebsitePath, method: z.enum(['POST', 'PUT', 'PATCH', 'DELETE']), body: z.string().max(65_536).optional(),
+})
+export type WebsiteWriteMethod = z.infer<typeof ResourceSessionWriteSchema>['method']
 export type WebsiteMode = z.infer<typeof ResourceLoginSchema>['mode']
 export const HostAuthSchema = z.enum(['password', 'private-key'])
 export const PrivateKeySecretSchema = z.object({

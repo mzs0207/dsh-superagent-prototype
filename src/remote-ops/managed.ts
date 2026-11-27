@@ -1,13 +1,15 @@
-/** Shared management service: UI-only writes and password-free agent discovery/diagnostics. */
+/** Shared management service: UI-only vault edits and scoped diagnostic and website operations. */
 import { randomUUID } from 'node:crypto'
 import { ManagedStore } from './managed-store.ts'
 import { InventorySchema, normalizeName, type Inventory } from './inventory.ts'
 import { diagnosticCommand, InspectSchema, planInspection } from './commands.ts'
 import { RemoteOps, type ProcessLimits, type ProcessResult } from './runner.ts'
 import { probeHostKey, runManagedSsh, type SshConnection, type ProbeAddress } from './managed-ssh.ts'
-import { checkResource, isWebsiteReadPath, openWebsite, type WebsiteConnection, type WebsiteReadResult } from './resource-checks.ts'
+import { checkResource, isWebsiteReadPath, isWebsiteWritePath, openWebsite, type WebsiteConnection, type WebsiteReadResult,
+  type WebsiteWriteResult } from './resource-checks.ts'
 import { RemoteManagementError, ProbeSchema, TrustSchema, ResourceActionSchema, ResourceLoginSchema, ResourceSearchSchema,
-  ResourceSessionReadSchema, type ConnectionTest, type HostKeyProbe, type ManagedEnvironment, type ManagedHost, type ManagedView } from './managed-types.ts'
+  ResourceSessionReadSchema, ResourceSessionWriteSchema, type ConnectionTest, type HostKeyProbe, type ManagedEnvironment, type ManagedHost,
+  type ManagedView, type WebsiteMode } from './managed-types.ts'
 import { ProjectRefresh, type SummaryRuntime } from './project-refresh.ts'
 
 interface ManagedSshTransport {
@@ -198,28 +200,63 @@ export class ManagedRemoteOps {
   }
 
   async readSession(input: unknown, owner: object, signal: AbortSignal, worker: boolean): Promise<WebsiteReadResult> {
-    const request = ResourceSessionReadSchema.parse(input), view = await this.store.view()
+    const request = ResourceSessionReadSchema.parse(input)
+    const { login, resource } = await this.websiteSession(request, owner, worker)
+    if (!isWebsiteReadPath(resource.system, request.mode, request.path)) {
+      throw new RemoteManagementError(400, 'path_not_allowed', 'This path is not allowed for the selected system and read mode.')
+    }
+    return this.useWebsiteSession(login, request.path, signal, active => login.connection.read(request.path, active))
+  }
+
+  async writeSession(input: unknown, owner: object, signal: AbortSignal, authorizedWorker: () => boolean): Promise<WebsiteWriteResult> {
+    const request = ResourceSessionWriteSchema.parse(input)
+    const requireWorker = () => {
+      if (!authorizedWorker()) {
+        throw new RemoteManagementError(400, 'resource_not_allowed', 'Website writes require a Superagent Worker with an open ticket.')
+      }
+    }
+    requireWorker()
+    const { login, resource } = await this.websiteSession({ ...request, mode: 'api' }, owner, true)
+    const write = login.connection.write
+    if (!write || !isWebsiteWritePath(resource.system, request.path)) {
+      throw new RemoteManagementError(400, 'path_not_allowed', 'This path is not allowed for API writes on the selected system.')
+    }
+    if (request.body !== undefined) {
+      if (Buffer.byteLength(request.body) > 65_536) {
+        throw new RemoteManagementError(400, 'invalid_body', 'The JSON body must be at most 65536 bytes.')
+      }
+      try { JSON.parse(request.body) }
+      catch { throw new RemoteManagementError(400, 'invalid_body', 'The body must be valid JSON.') }
+    }
+    requireWorker()
+    return this.useWebsiteSession(login, request.path, signal, active => write(request.method, request.path, request.body, active))
+  }
+
+  private async websiteSession(request: { environment: string; resource: string; mode: WebsiteMode }, owner: object, worker: boolean) {
+    const view = await this.store.view()
     const environment = selectEnvironment(view, request.environment)
     const login = [...this.logins].find(candidate => candidate.owner === owner
       && candidate.key === `${environment.id}:${request.resource}:${request.mode}`)
-    if (!login) throw new RemoteManagementError(400, 'login_required', 'Sign in from this conversation before reading the resource.')
+    if (!login) throw new RemoteManagementError(400, 'login_required', 'Sign in from this conversation before using the resource.')
     const resource = environment.resources?.find(item => item.id === request.resource)
     if (login.expiresAt <= Date.now() || login.revision !== view.revision || resource?.type !== 'website-account'
       || environment.production || (worker && !resource.allowWorker)) {
       await this.closeLogin(login)
       throw new RemoteManagementError(400, 'login_expired', 'Sign in again; the resource configuration or login has changed.')
     }
-    if (!isWebsiteReadPath(resource.system, request.mode, request.path)) {
-      throw new RemoteManagementError(400, 'path_not_allowed', 'This path is not allowed for the selected system and read mode.')
-    }
-    if (login.busy) throw new RemoteManagementError(400, 'resource_busy', 'This website session is already serving a read.')
+    return { login, resource }
+  }
+
+  private async useWebsiteSession<T extends { ok: boolean; path: string }>(login: WebsiteLease, path: string, signal: AbortSignal,
+    run: (active: AbortSignal) => Promise<T>): Promise<T | { ok: false; path: string }> {
+    if (login.busy) throw new RemoteManagementError(400, 'resource_busy', 'This website session is already serving a request.')
     login.busy = true
     const linked = AbortSignal.any([this.signal(signal), login.stop.signal, AbortSignal.timeout(12_000)])
     try {
       linked.throwIfAborted()
-      const result = await login.connection.read(request.path, linked).catch(() => ({ ok: false, path: request.path }))
+      const result = await run(linked).catch(() => ({ ok: false as const, path }))
       if (linked.aborted || !result.ok) await this.closeLogin(login)
-      return linked.aborted ? { ok: false, path: request.path } : result
+      return linked.aborted ? { ok: false, path } : result
     } finally { login.busy = false }
   }
 

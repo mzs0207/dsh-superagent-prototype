@@ -14,14 +14,14 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, latestAssignment, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, key, latestAssignment, liveTicket, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
-import { clearAbandonedPrepareFailures, DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
+import { clearAbandonedPrepareFailures, DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
@@ -54,8 +54,8 @@ import { zentaoBlockedNotice } from '../sources/zentao.ts'
 import { HindsightMemory } from './memory.ts'
 import { OptimizationLedger } from './optimization.ts'
 
-// Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
-declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
+// Sources use SourceHost; environment resources also verify live Worker identity here.
+declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & Pick<Runtime, 'allowsWorkerWrite'> } }
 const now = (): string => new Date().toISOString()
 
 /**
@@ -230,6 +230,12 @@ export class Runtime extends Service implements SourceHost {
   idle(): Promise<void> { return this.passes.idle() }
   pump(): Promise<void> { return this.passes.pump() }
   sendReplies(): Promise<void> { return this.outbox.sent() }
+  /** A Worker-shaped session ID alone does not authorize website writes. */
+  allowsWorkerWrite(agent: Agent): boolean {
+    if (this.closingFlag || agent.session.header.parentSession !== undefined || this.ctx.agents.get(agent.id) !== agent) return false
+    const id = ticketOfSession(agent.id), ticket = id ? this.store.tickets.get(id) : undefined
+    return !!ticket && liveTicket(ticket)
+  }
   /** Withdraw an unsent automatic blocker once work resumes, its assignment ends, or another handoff replaces it. */
   private withdrawIntervention(ticketId: string): void {
     const name = KV.runtime.intervention(ticketId), id = this.store.get(name)

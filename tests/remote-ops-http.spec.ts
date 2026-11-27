@@ -326,6 +326,81 @@ it('keeps an OMS login for its owner only and revokes it at expiry', async () =>
   } finally { vi.unstubAllGlobals() }
 })
 
+it.each([
+  { system: 'oms', install: '', loginPath: '/api/oms/auth/login', identity: '/api/oms/me',
+    auth: { authorization: 'Bearer fixture-access' }, login: { state: 'AUTHENTICATED', operator_id: 'qa', access_token: 'fixture-access' },
+    profile: { operator_id: 'qa' }, path: '/api/oms/items/7', method: 'PATCH', status: 204, forbidden: '/api/oms/auth/refresh' },
+  { system: 'community', install: '', loginPath: '/api/auth/login', identity: '/api/users/user-profiles',
+    auth: { authorization: 'Bearer fixture-access' }, login: { user_id: 'qa', access_token: 'fixture-access' },
+    profile: { id: 'qa' }, path: '/api/resources/work', method: 'POST', status: 201, forbidden: '/api/oms/items/7' },
+  { system: 'zentao', install: '/zentao', loginPath: '/api.php/v1/tokens', identity: '/api.php/v1/products?limit=1',
+    auth: { token: 'fixture-access' }, login: { token: 'fixture-access' },
+    profile: { products: [] }, path: '/api.php/v1/bugs/7', method: 'PUT', status: 200, forbidden: '/api.php/v1/tokens' },
+])('lets an authorized Worker write once with its own $system API session', async fixture => {
+  const h = await host(), { environment } = await h.create()
+  const origin = `https://qa.example.invalid${fixture.install}`
+  const fields = { type: 'website-account', name: 'QA', system: fixture.system, origin, username: 'qa@example.invalid' }
+  const base = `environments/${environment}/resources`
+  const saved = await h.call('POST', base, { ...fields, revision: 2, password: secret, allowWorker: true })
+  expect(saved.status).toBe(200)
+  const resource = saved.body.environments[0]!.resources![0]!.id
+  const worker = { id: 'worker-qa', session: { header: {} } }
+  let ticketOpen = true
+  const tools = new Map<string, (args: unknown, execution: unknown) => Promise<unknown>>()
+  let dispose!: () => Promise<void>
+  apply({ get: (key: string) => key === 'orchestrator' ? { allowsWorkerWrite: (agent: unknown) => ticketOpen && agent === worker } : undefined,
+    on: () => () => {},
+    tools: { register: (tool: { name: string; execute: (args: unknown, execution: unknown) => Promise<unknown> }) => {
+      tools.set(tool.name, tool.execute); return () => tools.delete(tool.name)
+    } },
+    effect: (effect: () => () => Promise<void>) => { dispose = effect() } } as never, Config({ stateDir: join(h.dir, 'remote-ops') }))
+  const signal = AbortSignal.timeout(5000)
+  const run = (tool: string, args: unknown, agent = worker) => {
+    const execute = tools.get(`remote_ops_resource_${tool}`)
+    expect(execute, `${tool} tool is registered`).toBeDefined()
+    return execute!(args, { agent, signal })
+  }
+  const login = { environment, resource, mode: 'api' }
+  const body = JSON.stringify({ title: 'updated by the worker' })
+  const write = { environment, resource, method: fixture.method, path: fixture.path, body }
+  const writes: unknown[] = []
+  vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+    expect(options.redirect).toBe('error')
+    if (url === origin + fixture.loginPath) return Response.json(fixture.login)
+    const headers = new Headers(options.headers)
+    for (const [key, value] of Object.entries(fixture.auth)) expect(headers.get(key)).toBe(value)
+    if (url === origin + fixture.identity) return Response.json(fixture.profile)
+    expect(url).toBe(origin + fixture.path)
+    expect(headers.get('content-type')).toBe('application/json')
+    writes.push({ method: options.method, body: options.body })
+    return new Response(fixture.status === 204 ? null : 'fixture-access', { status: fixture.status })
+  })
+  try {
+    const ordinary = { ...worker, id: 'ordinary' }
+    expect(await run('login', login, ordinary)).toMatchObject({ ok: true })
+    await expect(run('write', write, ordinary)).rejects.toThrow('Worker')
+    await expect(run('write', write)).rejects.toThrow('Sign in')
+    expect(await run('login', login)).toMatchObject({ ok: true })
+    await expect(run('write', { ...write, path: fixture.forbidden })).rejects.toThrow('not allowed')
+    await expect(run('write', { ...write, path: '//elsewhere.example.invalid/api' })).rejects.toThrow()
+    await expect(run('write', { ...write, mode: 'web' })).rejects.toThrow()
+    await expect(run('write', { ...write, body: '{' })).rejects.toThrow('JSON')
+    expect(writes).toEqual([])
+    expect(await run('write', write)).toEqual({ ok: true, path: fixture.path, status: fixture.status })
+    expect(writes).toEqual([{ method: fixture.method, body }])
+    ticketOpen = false
+    await expect(run('write', write)).rejects.toThrow('open ticket')
+    ticketOpen = true
+    expect((await h.call('PUT', `${base}/${resource}`, { ...fields, revision: 3, allowWorker: false })).status).toBe(200)
+    await expect(run('write', write)).rejects.toThrow('Sign in again')
+    await expect(run('login', login)).rejects.toThrow('not enabled')
+    expect((await h.call('PUT', `${base}/${resource}`, { ...fields, revision: 4, allowWorker: true })).status).toBe(200)
+    expect((await h.call('PUT', `environments/${environment}`, { revision: 5, name: 'Production', production: true })).status).toBe(200)
+    await expect(run('login', login)).rejects.toThrow('not enabled')
+    expect(writes).toHaveLength(1)
+  } finally { await dispose(); vi.unstubAllGlobals() }
+})
+
 it('preserves existing OMS credentials after removing the old account metadata', async () => {
   const h = await host(), { environment } = await h.create()
   const base = `environments/${environment}/resources`
