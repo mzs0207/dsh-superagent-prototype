@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
+import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { readFile } from 'node:fs/promises'
 import { z } from 'zod'
 import { json, match, readBody, RouteError, sameOrigin } from '../infra/management-http.ts'
@@ -18,11 +19,22 @@ type Routes = { [K in keyof RemoteApi]: (input: { params: RemoteParams<K>; body:
   => RemoteApi[K]['response'] | Promise<RemoteApi[K]['response']> }
 
 /** Registers the vault admin page and API on the existing local DSH web server, independent of orchestration. */
-export function registerRemoteHttp(web: Context['webServer'], remote: ManagedRemoteOps, stopped: AbortSignal): () => void {
+export function registerRemoteHttp(web: Context['webServer'], remote: ManagedRemoteOps, stopped: AbortSignal,
+  getLlm: () => Pick<LlmRuntime, 'listProviders' | 'listModels'> | undefined): () => void {
   if (web.host !== '127.0.0.1') throw new Error('Environment management requires a loopback Web server')
   const { store } = remote
   const routes: Routes = {
     'GET remote': () => store.view(),
+    'GET remote/models': async () => {
+      const llm = getLlm()
+      if (!llm) return []
+      const results = await Promise.allSettled(llm.listProviders().map(async ({ id, name }) => ({
+        id, name, models: (await llm.listModels(id)).map(model => ({ id: model.id, name: model.name })),
+      })))
+      const groups = results.flatMap(result => result.status === 'fulfilled' && result.value.models.length ? [result.value] : [])
+      if (!groups.length && results.some(result => result.status === 'rejected')) throw new Error('Model catalog unavailable')
+      return groups
+    },
     'POST remote/environments': async ({ body }) => store.createEnvironment(EnvironmentWriteSchema.parse(await body())),
     'PUT remote/environments/:environment': async ({ params, body }) => store.updateEnvironment(params.environment, EnvironmentWriteSchema.parse(await body())),
     'DELETE remote/environments/:environment': async ({ params, body }) => {

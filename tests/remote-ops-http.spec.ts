@@ -28,7 +28,7 @@ async function host() {
   type Handler = (req: unknown, res: unknown) => Promise<void>
   let handler: Handler = async () => {}
   const web = { host: '127.0.0.1', port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } }
-  registerRemoteHttp(web as never, remote, new AbortController().signal)
+  registerRemoteHttp(web as never, remote, new AbortController().signal, () => undefined)
   const call = async (method: string, path = '', body?: unknown, headers: Record<string, string | undefined> = {}) => {
     let status = 0, text = ''
     const chunks = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]

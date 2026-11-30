@@ -363,3 +363,43 @@ it('accepts a ZenTao username and installation path without adding per-account p
   expect(text()).toContain('ZenTao QA')
   noStoredPassword('fixture-credential')
 })
+
+it('requires a fresh model from the selected provider before saving a semantic summary project', async () => {
+  seed([environment('staging', [])])
+  server.remoteModels = [
+    { id: 'first', name: 'First', models: [{ id: 'shared', name: 'First model' }] },
+    { id: 'second', name: 'Second', models: [{ id: 'shared', name: 'Second model' }, { id: 'second-only', name: 'Second only' }] },
+  ]
+  await mount()
+  await click(zh['remoteAddCatalog.project'])
+  await click(checkbox(zh.remoteSemantic))
+  const provider = field<HTMLSelectElement>(zh.remoteModelProvider)
+  const model = field<HTMLSelectElement>(zh.remoteModelId)
+  const save = find(zh.save) as HTMLButtonElement
+  expect(provider).toBeInstanceOf(HTMLSelectElement)
+  expect(model).toBeInstanceOf(HTMLSelectElement)
+  expect(model.disabled).toBe(true)
+  await type(provider, 'first')
+  expect([...model.options].map(option => option.value)).toEqual(['', 'shared'])
+  await type(model, 'shared')
+  expect(save.disabled).toBe(false)
+  await type(provider, 'second')
+  expect([...model.options].map(option => option.value)).toEqual(['', 'shared', 'second-only'])
+  expect(model.value).toBe('')
+  expect(save.disabled).toBe(true)
+  await type(model, 'second-only')
+  expect(save.disabled).toBe(false)
+})
+
+it('keeps a saved project model editable when the directory cannot load', async () => {
+  seed([{ ...environment('staging', []), catalog: [{ type: 'project', id: 'project-a', name: 'Project A', notes: '',
+    localPath: '/work/project-a', repository: 'https://example.invalid/project-a.git', scanEnabled: false,
+    model: { provider: 'saved-provider', model: 'saved-model' } }] }])
+  await mount()
+  await click(zh.remoteEditResource)
+  const provider = field<HTMLSelectElement>(zh.remoteModelProvider)
+  const model = field<HTMLSelectElement>(zh.remoteModelId)
+  expect(provider.selectedOptions[0]?.value).toBe('saved-provider')
+  expect(model.selectedOptions[0]?.value).toBe('saved-model')
+  expect((find(zh.save) as HTMLButtonElement).disabled).toBe(false)
+})

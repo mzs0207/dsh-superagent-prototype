@@ -89,6 +89,7 @@ export const MACHINE = { stateDir: '/srv/dsh-superagent', promptMaxChars: 100000
 type Settings = ReturnType<typeof SettingsSchema.parse>
 export interface PanelServer {
   remote: ManagedView
+  remoteModels?: RemoteApi['GET remote/models']['response']
   remotePasswords: Record<string, string>
   remoteChallenges: Record<string, { environment: string; host: string; revision: number; probe: HostKeyProbe }>
   remoteTest: ConnectionTest
@@ -343,6 +344,7 @@ const REMOTE_FINGERPRINT = `SHA256:${'a'.repeat(43)}`
 
 const ROUTES: { [K in keyof SuperagentApi]: Route<K> } & { [K in keyof RemoteApi]?: Route<K> } = {
   'GET remote': { answer: async () => { const view = remoteView(); await server.remoteWaiting?.('get'); return view } },
+  'GET remote/models': { answer: () => server.remoteModels ?? refuse(500, 'Model catalog unavailable') },
   'POST remote/environments': { body: true, answer: ({ body }) => {
     const parsed = EnvironmentWriteSchema.safeParse(body)
     if (!parsed.success) return refuse(400, 'Invalid environment')

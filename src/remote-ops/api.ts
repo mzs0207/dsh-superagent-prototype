@@ -24,8 +24,11 @@ export function isWebsiteAddress(value: string, system: WebsiteSystem): boolean 
   } catch { return false }
 }
 
+type ModelOption = { id: string; name: string }
+
 export interface RemoteApi {
   'GET remote': { response: ManagedView }
+  'GET remote/models': { response: (ModelOption & { models: ModelOption[] })[] }
   'POST remote/environments': { body: EnvironmentWrite; response: ManagedView }
   'PUT remote/environments/:environment': { body: EnvironmentWrite; response: ManagedView }
   'DELETE remote/environments/:environment': { body: { revision: number }; response: ManagedView }

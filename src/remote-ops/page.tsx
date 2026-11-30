@@ -464,6 +464,7 @@ function ResourceCard({ resource, environment, revision, actions, onEdit, onTran
 
 const catalogTypes: CatalogResource['type'][] = ['project', 'project-relationship', 'person', 'team']
 type ProjectChoice = { id: string; label: string }
+const modelOptionLabel = ({ id, name }: { id: string; name: string }) => id === name ? id : `${name} (${id})`
 
 function CatalogEditor({ type, resource, environment, revision, projects, actions, onCancel }: {
   type: CatalogResource['type']; resource?: CatalogResource; environment: string; revision: number
@@ -474,20 +475,33 @@ function CatalogEditor({ type, resource, environment, revision, projects, action
   const relation = resource?.type === 'project-relationship' ? resource : undefined
   const person = resource?.type === 'person' ? resource : undefined
   const [semantic, setSemantic] = useState(!!project?.model)
+  const [provider, setProvider] = useState(project?.model?.provider ?? '')
+  const [model, setModel] = useState(project?.model?.model ?? '')
+  const [catalog, setCatalog] = useState<RemoteApi['GET remote/models']['response'] | null>()
+  useEffect(() => {
+    if (!semantic) return
+    let active = true
+    void call('GET remote/models').then(groups => { if (active) setCatalog(groups) }, () => { if (active) setCatalog(null) })
+    return () => { active = false }
+  }, [semantic])
+  const group = catalog?.find(item => item.id === provider)
+  const savedProvider = project?.model?.provider
+  const savedModel = savedProvider === provider ? project?.model?.model : undefined
+  const incompleteModel = semantic && (!provider || !model)
   const [source, setSource] = useState(relation?.source ?? '')
   const [target, setTarget] = useState(relation?.target ?? '')
   const [members, setMembers] = useState(resource?.type === 'team' ? resource.members : [{ name: '', email: '' }])
   const title = t(resource ? 'remoteEditResource' : `remoteAddCatalog.${type}`)
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (actions.disabled) return
+    if (actions.disabled || incompleteModel) return
     const data = new FormData(event.currentTarget)
     const field = (name: string) => String(data.get(name) ?? '')
     const base = { revision, name: field('name'), notes: field('notes') }
     let body: CatalogWrite
     switch (type) {
       case 'project': body = { ...base, type, localPath: field('localPath'), repository: field('repository'),
-        ...(semantic && { model: { provider: field('provider'), model: field('model') } }) }; break
+        ...(semantic && { model: { provider, model } }) }; break
       case 'project-relationship': body = { ...base, type, source, target, description: field('description') }; break
       case 'person': body = { ...base, type, position: field('position'), responsibility: field('responsibility') }; break
       case 'team': body = { ...base, type, members }; break
@@ -508,8 +522,23 @@ function CatalogEditor({ type, resource, environment, revision, projects, action
           onChange={event => setSemantic(event.target.checked)} />{t('remoteSemantic')}</label>
         {semantic && <>
           <Hint>{t('remoteSemanticHint')}</Hint>
-          <Field label={t('remoteModelProvider')}><Input name="provider" required maxLength={120} defaultValue={project?.model?.provider} /></Field>
-          <Field label={t('remoteModelId')}><Input name="model" required maxLength={160} defaultValue={project?.model?.model} /></Field>
+          {catalog === undefined ? <Hint>{t('loading')}</Hint>
+            : catalog === null ? <p className="dt-error" role="alert">{t('remoteModelsUnavailable')}</p>
+              : !catalog.length && <Hint>{t('remoteNoModels')}</Hint>}
+          <Field label={t('remoteModelProvider')}><select className="dt-select" required value={provider}
+            disabled={!catalog?.length && !savedProvider} onChange={event => { setProvider(event.target.value); setModel('') }}>
+            <option value="" disabled>{t('remoteChooseProvider')}</option>
+            {savedProvider && !catalog?.some(item => item.id === savedProvider) &&
+              <option value={savedProvider}>{t('remoteSavedModelOption', { id: savedProvider })}</option>}
+            {catalog?.map(item => <option key={item.id} value={item.id}>{modelOptionLabel(item)}</option>)}
+          </select></Field>
+          <Field label={t('remoteModelId')}><select className="dt-select" required value={model}
+            disabled={!group?.models.length && !savedModel} onChange={event => setModel(event.target.value)}>
+            <option value="" disabled>{t('remoteChooseModel')}</option>
+            {savedModel && !group?.models.some(item => item.id === savedModel) &&
+              <option value={savedModel}>{t('remoteSavedModelOption', { id: savedModel })}</option>}
+            {group?.models.map(item => <option key={item.id} value={item.id}>{modelOptionLabel(item)}</option>)}
+          </select></Field>
         </>}
       </>}
       {type === 'project-relationship' && <>
@@ -539,7 +568,8 @@ function CatalogEditor({ type, resource, environment, revision, projects, action
         <Button size="sm" disabled={members.length >= 100} onClick={() => setMembers(list => [...list, { name: '', email: '' }])}>{t('remoteAddMember')}</Button>
       </>}
       <Field label={t('remoteNotes')} note={t('remoteNotesHint')}><textarea className="dt-textarea" name="notes" rows={3} maxLength={2000} defaultValue={resource?.notes} /></Field>
-      <div className="dt-actions"><Button type="submit" variant="primary">{t('save')}</Button><Button onClick={onCancel}>{t('cancel')}</Button></div>
+      <div className="dt-actions"><Button type="submit" variant="primary" disabled={incompleteModel}>{t('save')}</Button>
+        <Button onClick={onCancel}>{t('cancel')}</Button></div>
     </Fields>
   </form>
 }
