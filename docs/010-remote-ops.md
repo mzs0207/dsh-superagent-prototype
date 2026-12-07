@@ -70,7 +70,7 @@ OMS 限 `/api/oms/`、社区限 `/api/`（不含 OMS）、禅道限 `/api.php/v1
 
 ## 选择与边界
 
-独立 DSH 原生插件 `dsh-superagent/remote-ops` 随本项目 bundle 注册，也可单独挂载，不需要单独进程。管理页面使用同一个仅监听 `127.0.0.1` 的 DSH Web 服务，不经手机网关。托管 SSH 使用 ssh2，旧台账模式才需要本机 OpenSSH `ssh`。远端需要 Linux、Docker 和 Compose v2。
+独立 DSH 原生插件 `dsh-superagent/remote-ops` 随本项目 bundle 注册，也可单独挂载，不需要单独进程。管理页面使用同一个仅监听 `127.0.0.1` 的 DSH Web 服务。托管 SSH 使用 ssh2，旧台账模式才需要本机 OpenSSH `ssh`。远端需要 Linux、Docker 和 Compose v2。
 
 - **环境 → 多台服务器 → 每机多个 Compose 项目**，支持开发、测试、生产、开发环境V2，以及任意新增名称和中文别名。
 - 同一对话按环境逐台采集，返回每台服务器的目标、退出码、输出、耗时、超时和截断状态，不修改当前工作目录/远程工作区。

@@ -12,7 +12,7 @@ Opening the panel answers three questions, in this order:
 
 ## Tabs
 
-The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, **Execution**, and **Settings**. Until repository and account setup succeeds, Overview shows what is missing and links to the relevant setting.
+The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, **Execution**, **Conversations**, and **Settings**. Until repository and account setup succeeds, Overview shows what is missing and links to the relevant setting.
 
 | Tab | Shows |
 | --- | --- |
@@ -21,7 +21,10 @@ The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, *
 | Trigger | Threads filtered by Subscribed, Evaluating, New Triggers in 24 h, or All Threads. Each Thread shows its Triggers newest first, Decisions and Subscriptions |
 | Eval | Decisions with their reason and matched rules |
 | Execution | Executor state, Pause processing, and Tickets filtered by Open, Pending, Working, Waiting for a Trigger or Ended. Ticket details show actions, authorization, waiting Inputs, Subscriptions and Assignments |
+| Conversations | Ordinary, Orchestrator and Worker sessions across workspaces, filtered by Needs your action, Running or Unread results |
 | Settings | Sources, Eval, Execution, Prompts and Deployment. Each group includes its save history |
+
+**Conversations** gives priority to unanswered questions and Workers that need a person, then shows running sessions and unread results. Opening a result from the panel marks that result read, not any later result. Read state survives refreshes and restarts. Turns completed before tracking started are not marked unread.
 
 ### Reading individual records
 
@@ -36,6 +39,8 @@ Ticket details show the originating Trigger, Decision and reason, scope and Poli
 Each Ticket has a **Delivery evidence / 交付验收** card with its scope, latest conclusion and outstanding human action. ZenTao cards also show recorded root cause/change scope, before/after verification, tested HEAD, MR, develop/test commits, test-worktree checks, publication, confirmed Jenkins build links/SHAs and post-deployment verification. `published` means pushed to test, not deployed. Missing or older checkpoint fields read **No evidence recorded**, never inferred success. Deployment/live evidence is kept even when writing the final ZenTao resolution fails; it remains historical evidence, not proof of the environment's current version.
 
 Supplementary topic Inputs waiting behind a hold are marked **Context saved; awaiting explicit resume**, not delivered. Retry releases these Inputs without creating a new Ticket.
+
+An Executor conversation for a Feishu-originated Ticket shows the original request, latest recorded report and any pending question above its composer. This applies to existing Tickets without rerunning them. Select a completed turn's duration row to see its original work steps.
 
 
 ## Settings groups

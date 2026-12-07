@@ -213,7 +213,7 @@ Before first inbound replies, the Feishu recovery loop enrols persisted notifica
 
 `OptimizationLedger` owns additive `optimization_record` / `optimization_lesson` tables in the existing SQLite file and a typed first-activation KV key. Runtime observes domain events inside command transactions; `assignment.reported` carries only report state and `ticket.human-input` only the input identifier. Stable lifecycle keys suppress duplicate starts; distinct reports remain distinct within one millisecond. Effects report real attempts, not `Later` holds; DshExecutor records scheduled retries, direct human input and terminal failure boundaries. Nested savepoints isolate recording failure, and domain rollback leaves no false evidence. The independent `optimization` health entry reports failure. Runtime evidence expires after 90 days; authored lessons persist separately.
 
-Bounded loopback queries and `scripts/dsh-superagent optimization` expose evidence/reports and explicit lesson submission, not a new service or mobile write path. Verified lessons require validation/effect/evidence and share `memory-retain`, with a distinct scope discriminator and `project:dsh-superagent-prototype:optimization` / `purpose:project-optimization` tags, never the business repository tags. Existing KV receipts deduplicate successful exports; startup revisits verified local lessons. Hypotheses and raw runtime observations never leave the ledger. No automatic diagnosis or self-modification occurs.
+Bounded loopback queries and `scripts/dsh-superagent optimization` expose evidence/reports and explicit lesson submission. Verified lessons require validation/effect/evidence and share `memory-retain`, with a distinct scope discriminator and `project:dsh-superagent-prototype:optimization` / `purpose:project-optimization` tags, never the business repository tags. Existing KV receipts deduplicate successful exports; startup revisits verified local lessons. Hypotheses and raw runtime observations never leave the ledger. No automatic diagnosis or self-modification occurs.
 
 Export eligibility comes from the current local lesson, not a pre-send marker. The memory transport compares content fingerprints with both the persisted queue payload and successful retention receipts. Differing edits replace the existing effect payload; its generation guard prevents an older in-flight attempt from deleting the newer version. Identical queued content is left untouched so restarts preserve its retry backoff.
 
@@ -385,11 +385,11 @@ The independent remote-ops tool plugin preserves legacy inventoryFile/OpenSSH mo
 | `src/app/tools/zentao.ts` | Ticket-scoped reproduction/verification checkpoints, guarded develop merge, fix-only test publication and confirmed resolution; failures block and notify |
 | `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
-| `src/app/conversations.ts` | Shared DSH session list/create/history/prompt/cancel adapter and projected SSE; task-worker stopping goes through the ticket engine, with no duplicate session persistence |
+| `src/app/conversations.ts` | Cross-workspace desktop session list and persisted result acknowledgements, plus read-only Feishu task context |
 | `src/app/views/text.ts` | The two forms of a view's text: `preview`, plain text on one line, and `markdown` without HTML; `plain` and `readable` |
 | `src/app/views/records.ts` | The rows the views share: Triggers, Tickets, Threads, Decisions and Channel links, and `ownersOf`, the owners of follow-ups as one request reads them |
 | `src/app/views/tickets.ts` | The Ticket lists by stage, a Ticket's page, the Mandate basis facts and the Executor's load |
-| `src/app/views/delivery.ts` | Evidence-only delivery-card projection and mobile field/HTTP(S)-link allowlist; no receipt paths, inferred deployment success or filesystem reads |
+| `src/app/views/delivery.ts` | Delivery evidence and credential-free HTTP(S) artifact links; no receipt paths, inferred deployment success or filesystem reads |
 | `src/app/views/threads.ts` | The Thread lists, a Thread's timeline, the search and the Decision list |
 | `src/app/views/sources.ts` | The Source status: each Source instance's state, its last day's counts, and what it filtered and dropped in that day |
 | `src/app/views/settings.ts` | The settings page's view: each block with its revision, each Source's settings with its kind's form, and the execution environment |
@@ -423,6 +423,7 @@ The independent remote-ops tool plugin preserves legacy inventoryFile/OpenSSH mo
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
 | `src/client/index.tsx` | Browser entry for the Superagent sidebar and panel, the native Environments & hosts settings section, and the Plugin Manager config view |
+| `src/client/feishu-session.tsx`, `feishu-session.css` | Native Feishu Worker conversation card, projected from the existing Ticket and its originating Trigger |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |
@@ -459,13 +460,6 @@ The independent remote-ops tool plugin preserves legacy inventoryFile/OpenSSH mo
 | `src/remote-ops/resource-checks.ts` | TLS PostgreSQL checks and OMS, WorksBase Community and ZenTao Web/API authentication, read-only access and response redaction |
 | `src/remote-ops/api.ts`, `http.ts` | Independent `/environment-resources` page and credential-safe management API on the local DSH web server |
 | `src/remote-ops/client.tsx`, `page.tsx`, `theme.css` | Shared bilingual settings and standalone UI: connection and catalog CRUD, record transfers, import/export, Git summaries, ephemeral credentials and SSH trust |
-| `src/mobile/gateway.ts` | Private HTTP listener: password login, bounded authentication, fixed loopback projections, allowlisted JSON task/conversation writes and cancellable SSE forwarding |
-| `src/mobile/cli.ts` | Private password-hash setup, password changes and foreground viewer lifecycle; leaves the DSH profile unchanged |
-| `src/mobile/view.html`, `view.js`, `view.css` | Touch task operations and Worker task overview, safe text rendering, pagination/history, in-page drafts, stable submission IDs and visibility-aware polling/streaming |
-| `src/mobile/login.html`, `login.js` | Password-only web login; no credentials in URLs or browser storage |
-| `apps/android/app/src/main/java/dev/dsh/superagent/viewer/MainActivity.java`, `ServerAddress.java` | Native server selection/login, isolated WebView sessions, strict private origin confinement and explicit task/conversation POST paths |
-| `apps/android/app/src/main/java/dev/dsh/superagent/viewer/ServerDiscovery.java`, `DiscoveryTargets.java`, `GatewayClient.java` | Bounded private /24 HTTP discovery, saved-origin probing and explicit redirect-free native login |
-| `apps/android/app/src/main/java/dev/dsh/superagent/viewer/ServerStore.java`, `PasswordCipher.java` | Saved server metadata and Android Keystore AES-GCM credentials bound to origin and server fingerprint |
 
 The Source entries under `src/sources` are built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./gitlab-watch`, `./zentao-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts them alongside the main plugin, with Feishu disabled. The independent `./remote-ops` entry registers before managed Sessions compute their inherited tool allowlist; an empty inventoryFile prevents SSH connections.
 
@@ -513,11 +507,7 @@ The Source entries under `src/sources` are built by `tsdown.config.ts` and expor
 | `tests/remote-ops-catalog.spec.ts` | Shared scope, stable cross-environment project links, referential integrity and atomic credential-free portability |
 | `tests/remote-ops-repository.spec.ts` | Real Git fixtures for full scans, commit-diff updates and reusable unchanged layers |
 | `tests/panel-remote.spec.tsx` | Environment and host CRUD, optional Compose projects, password clearing/non-persistence, CAS conflict, fingerprint confirmation, actual connection status and response isolation |
-| `tests/mobile.spec.ts` | Real HTTP password login, credential-free discovery and stable fingerprints, session cookies, cross-origin/method/path restrictions, password body limits, explicit task fields and upstream failures |
-| `tests/conversations.spec.ts` | Conversation projection/privacy, retained interrupted history and failure status, concurrent/claimed-message deduplication, input admission boundaries and real ticket-engine/background-work stopping |
-| `apps/android/app/src/test/java/dev/dsh/superagent/viewer/ServerAddressTest.java` | Private numeric HTTP origins and conversation-write confinement, including credential, port, path and prefix-confusion attacks |
-| `apps/android/app/src/test/java/dev/dsh/superagent/viewer/DiscoveryTargetsTest.java` | Private /24 scope, saved custom-port priority, subnet deduplication and exclusion of public/loopback scans |
-| `apps/android/app/src/test/java/dev/dsh/superagent/viewer/PasswordCipherTest.java` | Unicode secret restoration, randomized AES-GCM encryption, cross-origin/instance rejection and tamper/truncation rejection |
+| `tests/conversations.spec.ts` | Desktop conversation status, result acknowledgements and Feishu task context, retired gateway route rejection, and ticket-engine stopping |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |

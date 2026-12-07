@@ -10,7 +10,8 @@ import { SettingsSchema } from '../src/policy.ts'
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
-type Entry = { options: { name: string; id?: string; key?: string; order?: number; locale?: string; label?: () => string }; component: ComponentType<Record<string, unknown>> }
+type Entry = { options: { name: string; id?: string; key?: string; order?: number; locale?: string; label?: () => string
+  inject?: (sessionId: string) => object }; component: ComponentType<Record<string, unknown>> }
 const t = ((key: keyof typeof zh) => zh[key] ?? key) as never
 function fixture(listed: string[]) {
   const entries: Entry[] = []
@@ -72,6 +73,30 @@ it('shows environment management inside the DSH settings section without opening
     expect([...view.container.querySelectorAll('button')].some(button => button.textContent?.includes(zh.remoteAddEnvironment))).toBe(true)
     expect(view.container.querySelector('a[target="_blank"]')).toBeNull()
   } finally { view.dispose() }
+})
+
+it('shows the Feishu request and recorded report directly in its conversation, not in other conversations', async () => {
+  const { entries } = fixture([])
+  const dock = entries.find(entry => entry.options.name === 'conversation.input.dock')!
+  const fetch = vi.fn(async (url: string) => Response.json(url.endsWith('/worker-feishu/feishu-task') ? {
+    request: '请核查这条任务', report: { state: 'blocked', summary: '已排查，缺少测试环境。', at: '2026-09-09T00:00:00Z' }, question: '用哪个环境？',
+  } : null))
+  vi.stubGlobal('fetch', fetch)
+  const open = (id: string) => render(dock, { t, ...dock.options.inject?.(id) })
+  const normal = await open('ordinary')
+  try {
+    expect(normal.container.textContent).toBe('')
+    expect(fetch).not.toHaveBeenCalled()
+  } finally { normal.dispose() }
+  const worker = await open('worker-feishu')
+  try {
+    const card = worker.container.querySelector('section')
+    expect(card?.textContent).toContain('请核查这条任务')
+    expect(card?.textContent).toContain('已排查，缺少测试环境。')
+    expect(card?.textContent).toContain('用哪个环境？')
+  } finally { worker.dispose() }
+  const other = await open('worker-other')
+  try { expect(other.container.textContent).toBe('') } finally { other.dispose() }
 })
 
 it('opens a listed Session through the workspace from the main panel', async () => {

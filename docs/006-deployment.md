@@ -306,10 +306,10 @@ Set the action to `wsl.exe`, with arguments like these. Replace the distribution
 
 Run the task once while the service is healthy; confirm it leaves the PID unchanged and inspect the task's **Last Run Result**. Only the main-service recovery command is shipped in this repository.
 
-`recover` starts a missing main service, or gracefully restarts a single unchanged DSH process after two failed runtime checks. An unavailable management endpoint is not treated as a restart signal during the process's first `--timeout` seconds (60 by default) or if its age cannot be verified. Recovery leaves healthy, still-starting, setup-blocked and source-error processes alone, refuses duplicates, and never force-kills. An unresponsive mobile process is not killed automatically.
+`recover` starts a missing main service, or gracefully restarts a single unchanged DSH process after two failed runtime checks. An unavailable management endpoint is not treated as a restart signal during the process's first `--timeout` seconds (60 by default) or if its age cannot be verified. Recovery leaves healthy, still-starting, setup-blocked and source-error processes alone, refuses duplicates, and never force-kills.
 If the runtime still reports `starting` after `--timeout`, `recover` reports the stalled startup on standard error and leaves the process intact. Task Scheduler's **Last Run Result** is still the general exit code `1`; a hidden task does not retain the diagnostic text. Run the same action in a visible terminal to see it. For a read-only check before attempting recovery, use `scripts/dsh-superagent status --profile superagent`.
 
-If you already have a machine-specific launcher for EasyTier or the mobile gateway (see `009-mobile.md`), the scheduled action can call its own headless recovery entry instead. It should honor the main profile's manual-stop marker before and after main-service recovery, then probe and start a missing gateway without opening a browser. The launcher and Windows task are not installed by this repository. Disable your scheduled task to stop periodic checks, or use `scripts/dsh-superagent stop` to keep the profile intentionally stopped until the next explicit start.
+Disable your scheduled task to stop periodic checks, or use `scripts/dsh-superagent stop` to keep the profile intentionally stopped until the next explicit start.
 
 ## Settings
 
@@ -396,7 +396,7 @@ curl -s -X PUT -H 'x-orchestrator-request: 1' -H 'content-type: application/json
 
 ## Project optimization records
 
-Rebuild and restart DSH to activate automatic recording; no APK/mobile-gateway upgrade or additional service is required. The ledger uses the existing private `<stateDir>/orchestrator.sqlite`. Runtime evidence is kept for 90 days, pruned at startup/on writes at most hourly, and excluded from queries once expired. Authored lessons remain independently of that retention. There is no historical backfill; recorder-error intervals have incomplete evidence.
+Rebuild and restart DSH to activate automatic recording. The ledger uses the existing private `<stateDir>/orchestrator.sqlite`. Runtime evidence is kept for 90 days, pruned at startup/on writes at most hourly, and excluded from queries once expired. Authored lessons remain independently of that retention. There is no historical backfill; recorder-error intervals have incomplete evidence.
 If recorder initialization fails, its health remains `error`; later events cannot mark an uninitialized recorder ready. Fix the storage problem and restart DSH to initialize recording again. Task execution is not blocked.
 
 Recorded facts: task/assignment lifecycle, worker report states, explicit retries, human input/resumption, scheduled worker retries, actual effect success/failure, and prepare/launch/execution/background/cleanup failure boundaries. Failed observations include up to eight allowlisted diagnostics from nested `cause` / `AggregateError.errors`: error type, recognized OS/application code and HTTP status. Reasons include `timeout`, `network`, `rate-limited`, `http-5xx`, `type-error`, `prepare-failed` and `catalog-unavailable`; unrecognized facts remain `unknown`. Cycles and oversized chains are bounded. Worker health shows the same safe internal diagnostic chain; historical records are not backfilled. `Later` holds (pause, worker slots, earlier messages) are not failures. No raw task titles, chats/reports, tool output, error messages/stacks, accounts, recipients or credentials are copied.
@@ -407,7 +407,7 @@ The recognized Codex login-renewal error is `auth-required`; other HTTP 401 or s
 
 Automatic Worker startup and execution failure reports contain a classification and an operator action, not raw exception text. This also keeps host error messages out of automatic Feishu and ZenTao notices.
 
-When a workspace prepare command fails before a Worker Session exists, inspect `<stateDir>/prepare-failure.json` on the host. This owner-only (`0600`) file holds the ticket ID, timestamp and up to 16,384 code units of the most recently saved diagnostic. It is overwritten by the next prepare failure and is not exposed through management, mobile, notices or the optimization ledger. Its text may contain credentials or local paths; do not share it unredacted.
+When a workspace prepare command fails before a Worker Session exists, inspect `<stateDir>/prepare-failure.json` on the host. This owner-only (`0600`) file holds the ticket ID, timestamp and up to 16,384 code units of the most recently saved diagnostic. It is overwritten by the next prepare failure and is not exposed through management, notices or the optimization ledger. Its text may contain credentials or local paths; do not share it unredacted.
 At startup, Superagent acquires the state-directory lock before removing abandoned temporary files from this writer; the last complete diagnostic remains available.
 
 Records include hashed correlation keys, timestamps, duration, application version/build timestamp, settings/prompt revisions, model-configuration fingerprints and checkpoint-presence flags. Hashes are pseudonyms, not guaranteed anonymization. Checkpoint flags mean evidence was recorded, not that arbitrary text proves success. Task-end durations include waiting since creation; assignment-start durations measure launch wait; effect durations cover one attempt. These overlap: do not sum them or call them model time/token cost. `explicit-retry` can originate in the panel, an authorized follow-up or the main agent; human inputs/resumptions are separate observations, not distinct people.
@@ -431,7 +431,7 @@ Use `--url` for another loopback HTTP port. Commands return one JSON page, never
 | `GET optimization/lessons` | Authored lesson page |
 | `POST optimization/lessons` | Validate/save an authored lesson |
 
-GET accepts timezone-qualified `since`/`until`, nonnegative `offset`, and `limit` 1–100. Lists return `items`/`next_offset`; pass the records response's fixed `until` on later pages. No optimization endpoint is exposed through the mobile gateway.
+GET accepts timezone-qualified `since`/`until`, nonnegative `offset`, and `limit` 1–100. Lists return `items`/`next_offset`; pass the records response's fixed `until` on later pages.
 
 Example unverified idea (not an observed result):
 

@@ -223,7 +223,7 @@ export async function startRuntime(seed?: (store: Store) => void, ctx = new Cont
         turn++
         take(true)
       })
-      const session = { id: sessionId, snapshotEvents: () => [], requestHeader: () => undefined, append: vi.fn() }
+      const session = { id: sessionId, header: {}, snapshotEvents: () => [], requestHeader: () => undefined, append: vi.fn() }
       let status = 'idle'
       const idle: (() => void)[] = []
       // A cancel drops the inbox unless kept, and the turn it stops ends a moment later, which DSH says.
@@ -243,7 +243,6 @@ export async function startRuntime(seed?: (store: Store) => void, ctx = new Cont
         whenIdle: () => status === 'idle' ? Promise.resolve() : new Promise<void>(resolve => { idle.push(resolve) }) } as never)
     }),
     selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(resolveDefault), rename: vi.fn(async () => {}),
-    prompt: vi.fn(() => { throw new Error('Plugin delivery must not use user RPC') }),
   }
   const sessionQuery = { inspectSession: vi.fn(async (_id: string, read: (session: { snapshotEvents: () => unknown[] }) => unknown) =>
     read({ snapshotEvents: () => [] })) }

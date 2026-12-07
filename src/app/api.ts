@@ -8,12 +8,14 @@ import type { SettingsView } from './views/settings.ts'
 import type { SourceStatusView } from './views/sources.ts'
 import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } from './views/threads.ts'
 import type { TicketListView } from './views/tickets.ts'
-import type { Conversations } from './conversations.ts'
+import type { ConversationList, FeishuSessionTask } from './conversations.ts'
 import type { PersonalView } from './feishu-personal.ts'
 import type { LessonInput, OptimizationLesson, OptimizationPage, OptimizationQuery, OptimizationRecord, OptimizationReport } from './optimization.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
+export const CONVERSATION_FILTERS = ['all', 'attention', 'running', 'unread'] as const
+export type ConversationFilter = typeof CONVERSATION_FILTERS[number]
 export type TicketFilter = typeof TICKET_FILTERS[number]
 export type ThreadFilter = typeof THREAD_FILTERS[number]
 interface Paged { offset?: number; limit?: number }
@@ -25,11 +27,9 @@ export interface Api {
   'GET optimization/records': { query?: OptimizationQuery; response: OptimizationPage<OptimizationRecord> }
   'GET optimization/lessons': { query?: OptimizationQuery; response: OptimizationPage<OptimizationLesson> }
   'POST optimization/lessons': { body: LessonInput; response: OptimizationLesson }
-  'GET conversations': { query?: { offset?: number }; response: Awaited<ReturnType<Conversations['list']>> }
-  'POST conversations': { body: { requestId: string }; response: Awaited<ReturnType<Conversations['create']>> }
-  'GET conversations/:id/history': { query: { through: number; before: number }; response: Awaited<ReturnType<Conversations['history']>> }
-  'POST conversations/:id/messages': { body: { requestId: string; text: string }; response: Awaited<ReturnType<Conversations['prompt']>> }
-  'POST conversations/:id/stop': { response: ReturnType<Conversations['stop']> }
+  'GET conversations': { query?: { offset?: number; filter?: ConversationFilter }; response: ConversationList }
+  'GET conversations/:id/feishu-task': { response: FeishuSessionTask | null }
+  'POST conversations/:id/read': { body: { seq: number; at: number }; response: { read: boolean } }
   'GET state': { response: StateView }
   'GET overview': { response: OverviewView }
   'GET search': { query: { q: string }; response: SearchView }

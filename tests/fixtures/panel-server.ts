@@ -99,6 +99,7 @@ export interface PanelServer {
   settings: Settings; revisions: Record<string, number>
   prompts: PromptsView
   tickets: { open: TicketRow[]; ended: TicketRow[] }; ticketDetails: Record<string, TicketPageView>
+  conversations: ApiResponse<'GET conversations'>['items']
   threads: ThreadRow[]
   threadPages: (key: string, query: { before?: string; around?: string }) => ThreadPageView | undefined
   person: TicketRow[]; search: Pick<ApiResponse<'GET search'>, 'items' | 'threads'>; history: HistoryView
@@ -269,6 +270,7 @@ function initial(): PanelServer {
       defaults: defaultPrompts(), parts: Object.entries(builtInParts()).map(([key, part]) => ({ key, ...part, base: builtInBase(part.text) })),
       defaultChanged: [], revisions: [{ ...defaults, changed: [] }], sessions: [], notificationPending: false, next_offset: null },
     tickets: { open: [ticketSummary()], ended: [ended] }, ticketDetails: { t1: ticketDetail() },
+    conversations: [],
     threads: [threadSummary()], threadPages: threadPage,
     person: [ticketSummary({ attention: { id: 'q1', question: '需要确认按钮颜色' }, note: { text: '需要确认按钮颜色', error: false }, reply },
       { stage: 'person', action: 'answer' }),
@@ -460,12 +462,18 @@ const ROUTES: { [K in keyof SuperagentApi]: Route<K> } & { [K in keyof RemoteApi
   'GET optimization/records': { query: ['since', 'until', 'offset', 'limit'], answer: () => refuse(404, 'No optimization runtime') },
   'GET optimization/lessons': { query: ['since', 'until', 'offset', 'limit'], answer: () => refuse(404, 'No optimization runtime') },
   'POST optimization/lessons': { body: true, answer: () => refuse(404, 'No optimization runtime') },
-  // The desktop panel fixture has no DSH session runtime; mobile API tests use fixtures/host.ts.
-  'GET conversations': { query: ['offset'], answer: () => refuse(404, 'No conversation runtime') },
-  'POST conversations': { body: true, answer: () => refuse(404, 'No conversation runtime') },
-  'GET conversations/:id/history': { query: ['through', 'before'], answer: () => refuse(404, 'No conversation runtime') },
-  'POST conversations/:id/messages': { body: true, answer: () => refuse(404, 'No conversation runtime') },
-  'POST conversations/:id/stop': { answer: () => refuse(404, 'No conversation runtime') },
+  'GET conversations': { query: ['offset', 'filter'], answer: ({ query }) => {
+    const items = server.conversations.filter(row => !query.filter || query.filter === 'all'
+      || query.filter === (row.needsAttention ? 'attention' : row.running ? 'running' : row.result?.unread ? 'unread' : undefined))
+    return page(items)
+  } },
+  'GET conversations/:id/feishu-task': { answer: () => refuse(404, 'No conversation runtime') },
+  'POST conversations/:id/read': { body: true, answer: ({ params, body }) => {
+    const result = server.conversations.find(row => row.id === params.id)?.result
+    if (result?.seq !== body.seq || result.at !== body.at) return { read: false }
+    result.unread = false
+    return { read: true }
+  } },
   'GET state': { answer: stateView },
   'GET overview': { answer: overviewView },
   'GET search': { query: ['q'], answer: async ({ query }) => {

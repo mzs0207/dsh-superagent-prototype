@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import type { SearchView } from './api.ts'
 import { Button, Dot, Icon, Input, Modal, SegmentedTabs } from './controls.tsx'
+import { ConversationListPage } from './conversation-list.tsx'
 import type { DeploymentForm } from './deployment.tsx'
 import { EvalStatus } from './eval.tsx'
 import { ExecutionStatus } from './execution.tsx'
@@ -20,7 +21,7 @@ import { TriggerStatus } from './trigger.tsx'
 import { When } from './widgets.tsx'
 
 export interface AppProps {
-  t: T; openSession: (sessionId: string) => Promise<void>
+  t: T; openSession: (sessionId: string) => Promise<boolean>
   deploymentForm: DeploymentForm
 }
 
@@ -154,6 +155,10 @@ function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab
         paused={!!state?.paused} />
       case 'execution': return route.id !== undefined ? <TicketPage key={route.id} id={route.id} />
         : state ? <ExecutionStatus filter={route.query?.filter ?? 'open'} state={state} reload={reload} /> : waiting
+      case 'conversations': {
+        const filter = route.query?.filter ?? 'all'
+        return <ConversationListPage key={filter} filter={filter} />
+      }
       case 'settings': return state ? <SettingsPage key={state.masterId} group={route.query.group} query={route.query} state={state}
         deploymentForm={deploymentForm} /> : waiting
     }

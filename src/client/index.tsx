@@ -4,6 +4,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SidebarPanelIconOwnerProps } from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
+import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
@@ -14,6 +15,7 @@ import { openKnownSession, SessionNavigationError } from '../navigation.ts'
 import { RemotePage } from '../remote-ops/page.tsx'
 import { App } from './app.tsx'
 import { PluginConfig, usePageForm } from './deployment.tsx'
+import { FeishuSessionDock } from './feishu-session.tsx'
 import STYLES from './client.css?raw'
 import { en, zh } from './locales.ts'
 import type { T } from './text.ts'
@@ -37,7 +39,7 @@ function Mounted({ ctx, t }: { ctx: ClientContext; t: T }) {
     pending.current?.abort()
     const request = new AbortController(); pending.current = request
     try {
-      await openKnownSession(ctx.sessions, id as SessionId, target => { ctx.uiWorkspace.openSession(target) }, request.signal)
+      return await openKnownSession(ctx.sessions, id as SessionId, target => { ctx.uiWorkspace.openSession(target) }, request.signal)
     } catch (error) {
       if (error instanceof SessionNavigationError) throw new Error(t(error.code === 'not-ready' ? 'sessionListNotReady' : 'sessionNotListed'))
       throw error
@@ -55,6 +57,9 @@ export function apply(ctx: ClientContext): void {
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID, locale: NS, inject: () => ({}) },
     (props: { t: T }) => <Mounted ctx={ctx} t={props.t} />))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 10, label: () => t('panel'), locale: NS }, HammerIcon))
+  ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+    name: 'conversation.input.dock', id: 'dsh-superagent-feishu-task', locale: NS, inject: sessionId => ({ sessionId }),
+  }, FeishuSessionDock))
   ctx.slots.inject('settings.section', () => ctx.slots.register({
     name: 'settings.section', id: 'environment-resources', order: 16, label: () => t('tab.remote'), locale: NS, inject: () => ({}),
   }, (props: { t: T }) => <div className="dt-embedded"><style>{STYLES}</style><RemotePage t={props.t} /></div>))

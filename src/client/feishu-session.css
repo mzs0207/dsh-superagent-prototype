@@ -1,0 +1,7 @@
+.dt-feishu-session { box-sizing: border-box; width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px)); max-width: var(--dsh-composer-card-max-width, 952px); margin-inline: auto; padding: 8px 12px; border: 1px solid var(--dsw-alias-border-l3); border-radius: 12px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 1.45; }
+.dt-feishu-session summary { cursor: pointer; font-weight: 600; }
+.dt-feishu-session-body { display: grid; gap: 8px; margin-block: 6px; max-height: min(32dvh, 220px); overflow: auto; scrollbar-gutter: stable; }
+.dt-feishu-session-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 8px 16px; }
+.dt-feishu-session h3 { margin: 0 0 2px; font: inherit; font-weight: 600; color: var(--dsw-alias-label-secondary); }
+.dt-feishu-session p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dt-feishu-session-meta { font-size: 12px; color: var(--dsw-alias-label-secondary); }

@@ -69,13 +69,6 @@ function failure(error: unknown): [number, Record<string, unknown>] {
   if (error instanceof RouteError) return [error.status, { error: error.message }]
   if (error instanceof UserError) return [error.missing ? 404 : 400, { error: error.message, code: error.code, values: error.values }]
   if (error instanceof SettingsConflict || error instanceof PromptConflict) return [409, { error: error.message }]
-  // Only the Session controller's own failures carry conversation meaning; other errors may also have a `code`.
-  if (error instanceof Error && (error as { isDSHRemoteError?: unknown }).isDSHRemoteError === true && 'code' in error) {
-    if (error.code === 'session/not-found') return [404, { error: 'Conversation not found' }]
-    if (['session/writer-held', 'session/agent-busy', 'session/migration-required'].includes(String(error.code))) {
-      return [409, { error: 'Conversation is unavailable in its current state' }]
-    }
-  }
   return [500, { error: error instanceof Error ? error.message : String(error) }]
 }
 
@@ -121,7 +114,7 @@ function promptsView(runtime: HttpHost, revision: number | undefined, offset: nu
 export type PromptsView = ReturnType<typeof promptsView>
 
 interface Input<K extends keyof Api> {
-  params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>; signal: AbortSignal
+  params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>
 }
 type Routes = { [K in keyof Api]: (input: Input<K>) => ApiResponse<K> | Promise<ApiResponse<K>> }
 const offset = z.coerce.number().int().nonnegative().catch(0)
@@ -147,10 +140,8 @@ function routes(runtime: HttpHost, conversations: Conversations): Routes {
     'GET optimization/lessons': ({ query }) => runtime.optimization.lessons(query),
     'POST optimization/lessons': async ({ body }) => runtime.optimization.saveLesson(await body()),
     'GET conversations': ({ query }) => conversations.list(query),
-    'POST conversations': async ({ body }) => conversations.create(await body()),
-    'GET conversations/:id/history': ({ params, query }) => conversations.history(params.id, query),
-    'POST conversations/:id/messages': async ({ params, body }) => conversations.prompt(params.id, await body()),
-    'POST conversations/:id/stop': ({ params }) => conversations.stop(params.id),
+    'GET conversations/:id/feishu-task': ({ params }) => conversations.feishuTask(params.id),
+    'POST conversations/:id/read': async ({ params, body }) => conversations.read(params.id, await body(1024)),
     'GET state': () => stateView(runtime),
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? runtime.feishuProblem),
@@ -213,7 +204,7 @@ function routes(runtime: HttpHost, conversations: Conversations): Routes {
 }
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
-  const conversations = new Conversations(ctx, runtime), stopped = new AbortController()
+  const conversations = new Conversations(ctx, runtime)
   const table = routes(runtime, conversations)
   const disposers = [
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
@@ -226,17 +217,14 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
       res.once?.('close', disconnect)
       try {
         await runtime.ready
-        const stream = /^\/orchestrator\/api\/conversations\/([A-Za-z0-9_-]{1,160})\/events$/.exec(url.pathname)
-        if (req.method === 'GET' && stream && !url.search) {
-          await conversations.stream(stream[1]!, res, stopped.signal); return
-        }
         const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
         if (!route) throw new RouteError(404, 'Unknown operation')
         const query = Object.fromEntries(url.searchParams)
-        json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes),
-          signal: AbortSignal.any([request.signal, stopped.signal]) }))
+        json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
       } catch (error) { if (!request.signal.aborted) json(res, ...failure(error)) }
       finally { req.removeListener?.('aborted', disconnect); res.removeListener?.('close', disconnect) }
-    } })]
-  return () => { stopped.abort(); for (const dispose of disposers) dispose() }
+    } }),
+    conversations.trackResults(),
+  ]
+  return () => { for (const dispose of disposers) dispose() }
 }

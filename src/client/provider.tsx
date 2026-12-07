@@ -12,7 +12,7 @@ export interface PanelContext {
   navigate: (route: Route, replace?: boolean) => void
   back: () => void
   backLabel: string
-  openSession: (sessionId: string) => Promise<void>
+  openSession: (sessionId: string) => Promise<boolean>
   notify: (text: string) => void
   restart: () => void
 }
@@ -55,7 +55,8 @@ export function useAction<A extends unknown[]>(action: (...args: A) => Promise<u
   return { run, busy }
 }
 
-const messages = (t: T): ApiMessages => ({
+/** Localizes management request errors for both the panel and embedded surfaces. */
+export const messages = (t: T): ApiMessages => ({
   offline: t('offline'), notRunning: t('hostNotRunning'), serverError: status => t('serverError', { status }),
     requestFailed: status => t('requestFailed', { status }),
   setup: problem => problem.values.output ? `${setupText(t, problem)}\n${problem.values.output}` : setupText(t, problem),
@@ -70,9 +71,9 @@ function Toast({ text, onDone, holdMs = 3000 }: { text: string; onDone: () => vo
     document.body)
 }
 const stay = () => {}
-const noSession = async () => {}
+const noSession = async () => false
 export function PanelProvider({ t, interval = 5000, openSession = noSession, navigate = stay, back = stay, backLabel = '', children }: {
-  t: T; interval?: number; openSession?: (sessionId: string) => Promise<void>; navigate?: PanelContext['navigate']; back?: () => void
+  t: T; interval?: number; openSession?: PanelContext['openSession']; navigate?: PanelContext['navigate']; back?: () => void
   backLabel?: string
   children: ReactNode
 }) {
