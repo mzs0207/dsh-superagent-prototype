@@ -8,6 +8,9 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
+import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { apply as remoteApply, Config as RemoteConfig } from '../src/remote-ops/index.ts'
+import { ManagedStore } from '../src/remote-ops/managed-store.ts'
 import { Runtime } from '../src/app/runtime.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
@@ -185,7 +188,7 @@ beforeEach(async () => {
       const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
         'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit',
         ...(remoteToolsInstalled ? ['remote_ops_inventory', 'remote_ops_inspect', 'remote_ops_resources', 'remote_ops_resource_check',
-          'remote_ops_resource_login', 'remote_ops_resource_read', 'remote_ops_resource_write'] : [])]
+          'remote_ops_resource_login', 'remote_ops_resource_read', 'remote_ops_resource_write', 'remote_ops_resource_sql'] : [])]
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
       agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
@@ -1609,11 +1612,13 @@ it('refuses an ended ticket\'s worker its tools, and restricts the main Session 
 
 it('grants installed environment resource tools to active workers but not the router', async () => {
   remoteToolsInstalled = true
-  const { ticket, sessionId } = await acceptedTicket()
+  const request = '请在2.0测试环境社区新增一条测试记录'
+  const { ticket, sessionId } = await acceptedTicket(feishu('1', `@_user_1 ${request}`,
+    { mentions: [{ id: 'ou_bot', key: '@_user_1', name: 'Test Bot' }] }))
   const rules = restricts.get(sessionId) as { allow: string[] }[]
   expect(rules[0]!.allow).toEqual(expect.arrayContaining([
     'remote_ops_inventory', 'remote_ops_inspect', 'remote_ops_resources', 'remote_ops_resource_check', 'remote_ops_resource_login', 'remote_ops_resource_read',
-    'remote_ops_resource_write',
+    'remote_ops_resource_write', 'remote_ops_resource_sql',
   ]))
   const router = restricts.get(runtime.masterId) as { allow: string[] }[]
   expect(router[0]!.allow).not.toContain('remote_ops_inspect')
@@ -1621,13 +1626,69 @@ it('grants installed environment resource tools to active workers but not the ro
   expect(router[0]!.allow).not.toContain('remote_ops_resource_login')
   expect(router[0]!.allow).not.toContain('remote_ops_resource_read')
   expect(router[0]!.allow).not.toContain('remote_ops_resource_write')
+  expect(router[0]!.allow).not.toContain('remote_ops_resource_sql')
   expect(guards.get(sessionId)!()).toBeUndefined()
   const worker = agents.get(sessionId)! as unknown as Agent
   expect(runtime.allowsWorkerWrite(worker)).toBe(true)
   expect(runtime.allowsWorkerWrite({ ...worker })).toBe(false)
+  const requestId = runtime.sessions.promptedId(`assignment:${ticket.id}`)
+  expect(runtime.workerWriteSource(worker, requestId)).toBe(request)
+  expect(runtime.workerWriteSource(worker, `dsh-superagent:assignment:${ticket.id}`)).toBeUndefined()
+  expect(runtime.workerWriteSource({ ...worker }, requestId)).toBeUndefined()
   runtime.engine.stopTicket(ticket.id)
   expect(runtime.allowsWorkerWrite(worker)).toBe(false)
+  expect(runtime.workerWriteSource(worker, requestId)).toBeUndefined()
   expect(guards.get(sessionId)!()).toBe('Ticket ended; new work needs a new authorized ticket')
+})
+
+it.each([
+  { chat_type: 'p2p', message_type: 'text', result: true },
+  { chat_type: 'group', message_type: 'text', result: false },
+  { chat_type: 'p2p', message_type: 'merge_forward', result: false },
+  { chat_type: 'p2p', message_type: 'text', is_forward: true, result: false },
+  { chat_type: 'p2p', message_type: 'text', type: '', result: false },
+] as const)('only uses an original bound Feishu private text for production: %j', async ({ result, ...event }) => {
+  const sql = 'UPDATE items SET cover = NULL WHERE id = 7'
+  const raw = `值班已确认，请把下面的修复原样落库。目标是生产V2的 user_db，影响 1 条记录。\n\n\`\`\`sql\n${sql}\n\`\`\``
+  const trigger = feishu('61', raw, { type: 'im.message.receive_v1', ...event, mentions: event.chat_type === 'group' ? [{ id: 'ou_bot' }] : [] })
+  const { ticket, sessionId } = await acceptedTicket(trigger)
+  await runtime.idle()
+  const worker = agents.get(sessionId)! as unknown as Agent
+  const id = runtime.sessions.promptedId(`assignment:${ticket.id}`)
+  expect(runtime.workerWriteSource(worker, id, MEMBER)).toBe(result ? raw : undefined)
+  expect(runtime.workerWriteSource(worker, id, 'ou_someone_else')).toBeUndefined()
+  const journal = Session.create(SessionId(sessionId))
+  const relayed = worker.inbox.nextTurn.find(message => message.id === id)
+  expect(relayed).toBeDefined()
+  Object.assign(worker, { session: journal, model: { current: () => ({ provider: 'fixture', model: 'fixture' }) } })
+  const stateDir = join(directory, 'environment-resources'), store = new ManagedStore(stateDir)
+  let view = await store.createEnvironment({ revision: 0, name: '生产V2', production: true })
+  const environment = view.environments[0]!.id
+  view = await store.createHost(environment, { revision: view.revision, host: 'fixture.invalid', name: 'fixture-host', username: 'fixture', password: 'fixture' })
+  const host = view.environments[0]!.hosts[0]!.id
+  view = await store.saveResource(environment, undefined, { revision: view.revision, type: 'postgresql',
+    name: 'fixture', database: 'user_db', host: 'fixture.invalid', username: 'fixture', password: 'fixture', allowWorker: true })
+  let execute!: (args: unknown, execution: unknown) => Promise<unknown>, dispose!: () => Promise<void>
+  const stream = vi.fn(async function* () {
+    yield { type: 'text-delta', text: '{"intent":"write"}' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  remoteApply({ get: (name: string) => name === 'orchestrator' ? runtime : name === 'llm' ? { stream } : undefined,
+    on: () => () => {}, effect: (start: () => () => Promise<void>) => { dispose = start() },
+    tools: { register: (tool: { name: string; execute: typeof execute }) => {
+      if (tool.name === 'remote_ops_resource_sql') execute = tool.execute
+      return () => {}
+    } } } as never, RemoteConfig({ stateDir, productionSql: true, productionSqlFeishuOwner: MEMBER }))
+  try {
+    journal.append('turn/start', { turn: 1 })
+    journal.append('user/message', JSON.parse(JSON.stringify(relayed)), { surfaceOp: 'append' })
+    const args = { environment, host, resource: view.environments[0]!.resources![0]!.id, sql, mode: 'write', expectedRows: 1 }
+    await expect(execute(args, { agent: worker, signal: AbortSignal.timeout(5000) }))
+      .rejects.toMatchObject({ code: result ? 'remote/untrusted' : 'database_write_not_authorized' })
+    expect(stream).toHaveBeenCalledTimes(result ? 1 : 0)
+  } finally { await dispose() }
+  runtime.engine.stopTicket(ticket.id)
+  expect(runtime.workerWriteSource(worker, id, MEMBER)).toBeUndefined()
 })
 
 it('gives an explicit ticket\'s worker a prompt without the limits of an inferred Mandate', async () => {

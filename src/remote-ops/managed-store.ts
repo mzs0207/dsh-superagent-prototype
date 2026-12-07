@@ -488,13 +488,13 @@ export class ManagedStore {
     })
   }
 
-  resourceCredentials(environmentId: string, id: string, expectedRevision: number, worker: boolean) {
+  resourceCredentials(environmentId: string, id: string, expectedRevision: number, worker: boolean, capability?: 'production-sql') {
     return this.#execute(async (state, key) => {
       assertRevision(state, expectedRevision)
       const environment = findEnvironment(state, environmentId)
       const resource = environment.resources.find(item => item.id === id)
       if (!resource) throw new RemoteManagementError(404, 'resource_not_found', 'Environment resource was not found.')
-      if (environment.production || (worker && !resource.allowWorker)) {
+      if ((environment.production && (capability !== 'production-sql' || resource.type !== 'postgresql')) || (worker && !resource.allowWorker)) {
         throw new RemoteManagementError(400, 'resource_not_allowed', 'Credential use is not enabled for this environment and session.')
       }
       return { resource: resourceView(resource), password: decrypt(key, resource, PasswordSchema) }

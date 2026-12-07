@@ -14,6 +14,16 @@ const sameFingerprint = (a: string, b: string): boolean => {
 const baseConfig = (address: ProbeAddress, limits: ProcessLimits): ConnectConfig => ({ host: address.host, port: address.port,
   readyTimeout: Math.min(15000, limits.timeoutMs), keepaliveInterval: 5000, keepaliveCountMax: 2, tryKeyboard: false })
 
+function authenticatedConfig(connection: SshConnection, limits: ProcessLimits, onMismatch: () => void): ConnectConfig {
+  return { ...baseConfig(connection, limits), username: connection.username,
+    password: connection.password, privateKey: connection.privateKey, passphrase: connection.passphrase || undefined,
+    authHandler: [connection.privateKey === undefined ? 'password' : 'publickey'], hostVerifier: (key: Buffer) => {
+      const matches = sameFingerprint(hostFingerprint(key), connection.fingerprint)
+      if (!matches) onMismatch()
+      return matches
+    } }
+}
+
 /** Performs only the key exchange, rejecting the key before any authentication is sent. */
 export async function probeHostKey(address: ProbeAddress, signal: AbortSignal, limits: ProcessLimits): Promise<string> {
   signal.throwIfAborted()
@@ -96,14 +106,57 @@ export async function runManagedSsh(connection: SshConnection, command: string |
     })
     signal.addEventListener('abort', abort, { once: true })
     try {
-      client.connect({ ...baseConfig(connection, limits), username: connection.username,
-        password: connection.password, privateKey: connection.privateKey, passphrase: connection.passphrase || undefined,
-        authHandler: [method], hostVerifier: (key: Buffer) => {
-          const matches = sameFingerprint(hostFingerprint(key), connection.fingerprint)
-          if (!matches) error = 'SSH host key changed or is not trusted; verify the fingerprint in the management page'
-          return matches
-        } })
+      client.connect(authenticatedConfig(connection, limits, () => {
+        error = 'SSH host key changed or is not trusted; verify the fingerprint in the management page'
+      }))
       if (signal.aborted) abort()
     } catch { error = 'Could not start the SSH connection'; destroy(); finish() }
   })
+}
+
+/** Open one direct TCP channel to a catalog destination; no port listener, shell or remote command. */
+export async function withManagedSshForward<T>(connection: SshConnection, destination: ProbeAddress, signal: AbortSignal,
+  limits: ProcessLimits, use: (channel: ClientChannel) => Promise<T>): Promise<T> {
+  signal.throwIfAborted()
+  FingerprintSchema.parse(connection.fingerprint)
+  const client = new Client()
+  const ready = Promise.withResolvers<ClientChannel>(), closed = Promise.withResolvers<void>()
+  let started = false, changedKey = false, channel: ClientChannel | undefined
+  const abort = () => { client.destroy() }
+  signal.addEventListener('abort', abort, { once: true })
+  client.on('error', () => {
+    ready.reject(new RemoteManagementError(400, changedKey ? 'remote/untrusted' : 'ssh_connect_failed', changedKey
+      ? 'SSH host key changed; verify the fingerprint in the management page.'
+      : 'SSH authentication or connection failed for the saved host.'))
+    client.destroy()
+  })
+  client.once('close', () => {
+    ready.reject(new RemoteManagementError(400, 'ssh_connect_failed', 'SSH closed before the database channel opened.'))
+    closed.resolve()
+  })
+  client.once('ready', () => {
+    client.forwardOut('127.0.0.1', 0, destination.host, destination.port, (error, stream) => {
+      if (error) {
+        ready.reject(new RemoteManagementError(400, 'ssh_forward_failed',
+          'The saved SSH host could not forward TCP to the saved database. Check forwarding permission and the database route from that host.'))
+        return
+      }
+      channel = stream
+      stream.on('error', () => { /* The PostgreSQL client handles and sanitizes channel errors. */ })
+      ready.resolve(stream)
+    })
+  })
+  try {
+    try { client.connect(authenticatedConfig(connection, limits, () => { changedKey = true })); started = true }
+    catch { ready.reject(new RemoteManagementError(400, 'ssh_connect_failed', 'Could not start SSH for the saved host.')) }
+    if (signal.aborted) abort()
+    const stream = await ready.promise.catch(error => { signal.throwIfAborted(); throw error })
+    signal.throwIfAborted()
+    return await use(stream)
+  } finally {
+    signal.removeEventListener('abort', abort)
+    channel?.destroy()
+    client.destroy()
+    if (started) await closed.promise
+  }
 }

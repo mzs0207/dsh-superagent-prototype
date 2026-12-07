@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, latestAssignment, liveTicket, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, key, latestAssignment, liveTicket, reasonText, runningAssignment, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -55,7 +55,7 @@ import { HindsightMemory } from './memory.ts'
 import { OptimizationLedger } from './optimization.ts'
 
 // Sources use SourceHost; environment resources also verify live Worker identity here.
-declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & Pick<Runtime, 'allowsWorkerWrite'> } }
+declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & Pick<Runtime, 'masterId' | 'allowsWorkerWrite' | 'workerWriteSource'> } }
 const now = (): string => new Date().toISOString()
 
 /**
@@ -232,9 +232,41 @@ export class Runtime extends Service implements SourceHost {
   sendReplies(): Promise<void> { return this.outbox.sent() }
   /** A Worker-shaped session ID alone does not authorize website writes. */
   allowsWorkerWrite(agent: Agent): boolean {
-    if (this.closingFlag || agent.session.header.parentSession !== undefined || this.ctx.agents.get(agent.id) !== agent) return false
+    return this.websiteWorkerTicket(agent) !== undefined
+  }
+  /** Resolve only a current Worker relay back to the original text of a person authorized on its Source. */
+  workerWriteSource(agent: Agent, requestId: string, productionOwner?: string, sameActorAs?: string): string | undefined {
+    const ticket = this.websiteWorkerTicket(agent)
+    const assignment = ticket && runningAssignment(ticket)
+    if (!ticket || !assignment) return undefined
+    const resolve = (id: string): Trigger | undefined => {
+      if (id === this.sessions.promptedId(`assignment:${ticket.id}`)) {
+        return ticket.assignments.length === 1 && ticket.mandate.strength === 'explicit' ? sourceTrigger(this, ticket) : undefined
+      }
+      const input = ticket.inputs.find(current => current.kind === 'trigger' && current.deliveredTo === assignment.id
+        && !current.context && this.sessions.promptedId(current.id) === id)
+      return input?.kind === 'trigger' ? this.store.triggers.get(input.triggerId) : undefined
+    }
+    const trigger = resolve(requestId)
+    if (!trigger?.human || !allowedSender(this.store.settings(), trigger.actor)) return undefined
+    if (sameActorAs) {
+      const actor = resolve(sameActorAs)?.actor
+      if (actor?.source !== trigger.actor.source || actor.id !== trigger.actor.id) return undefined
+    }
+    if (productionOwner) {
+      return ticket.mandate.strength === 'explicit' && trigger.source === 'feishu' && trigger.actor.source === 'feishu'
+        && trigger.actor.id === productionOwner && trigger.addressed === 'direct' && trigger.meta.direct === true
+        && trigger.meta.livePlainText === true ? trigger.text : undefined
+    }
+    // The Feishu adapter records this prefix only for a real leading mention of our bot.
+    const prefix = trigger.source === 'feishu' ? trigger.meta.leadingBotMention : undefined
+    const text = trigger.text.trimStart()
+    return typeof prefix === 'string' && text.startsWith(prefix) ? text.slice(prefix.length).trimStart() : text
+  }
+  private websiteWorkerTicket(agent: Agent): Ticket | undefined {
+    if (this.closingFlag || agent.session.header.parentSession !== undefined || this.ctx.agents.get(agent.id) !== agent) return undefined
     const id = ticketOfSession(agent.id), ticket = id ? this.store.tickets.get(id) : undefined
-    return !!ticket && liveTicket(ticket)
+    return ticket && liveTicket(ticket) ? ticket : undefined
   }
   /** Withdraw an unsent automatic blocker once work resumes, its assignment ends, or another handoff replaces it. */
   private withdrawIntervention(ticketId: string): void {

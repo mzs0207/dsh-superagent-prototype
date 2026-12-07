@@ -81,6 +81,14 @@ it('automatically summarizes opted-in commits without tools and retains the last
     remote.projects.start()
     await vi.waitFor(async () => expect(await remote.projects.view(env, id)).toMatchObject({ status: 'ready',
       summary: { commit: first, overview: expect.stringContaining('order workflow') } }))
+    const target = { environment: env, resource: id, type: 'project' } as const
+    expect(await remote.findResources(target)).not.toHaveProperty('projectSummary')
+    expect(await remote.findResources({ ...target, summary: 'overview' })).toMatchObject({
+      projectSummary: { commit: first, markdown: expect.stringContaining('order workflow') },
+    })
+    expect(await remote.findResources({ ...target, summary: 'detail' })).toMatchObject({
+      projectSummary: { commit: first, markdown: expect.stringMatching(/Docs and manifests: .*README\.md/) },
+    })
     expect(requests).toEqual([expect.objectContaining({ tools: [] })])
     expect(JSON.stringify(requests)).not.toMatch(/MUST_NOT_SEND_/)
     await writeFile(join(work, 'README.md'), '# Changed workflow')

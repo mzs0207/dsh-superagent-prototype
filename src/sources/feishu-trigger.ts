@@ -10,6 +10,7 @@ export const feishuChannel = (chatId: string, messageId: string, direct = false)
 /** A message as the live event consumer prints it; the history and topic-page paths normalize what they read into this shape. */
 const EventSchema = z.object({ message_id: z.string(), chat_id: z.string(), chat_type: z.enum(['p2p', 'group']),
   sender_id: z.string(), sender_type: z.enum(['user', 'bot']), content: z.string(), create_time: z.string(),
+  type: z.string().optional(), message_type: z.string().optional(), is_forward: z.boolean().optional(),
   mentions: z.array(z.object({ id: z.string(), key: z.string().optional(), name: z.string().optional() })).default([]),
   root_id: z.string().optional(), parent_id: z.string().optional(), thread_id: z.string().optional(), message_app_link: z.url().optional() })
 export type FeishuEvent = z.infer<typeof EventSchema>
@@ -32,14 +33,22 @@ export function feishuTrigger(input: unknown, botId: string, botAppId: string): 
   const event = EventSchema.parse(input)
   if (event.sender_id === botId || event.sender_id === botAppId) return
   const direct = event.chat_type === 'p2p'
-  const mentioned = event.mentions.some(mention => mention.id === botId || mention.id === botAppId)
+  const botMention = event.mentions.find(mention => mention.id === botId || mention.id === botAppId)
+  let leadingBotMention: string | undefined
+  if (botMention?.key && event.content.trimStart().startsWith(botMention.key)) {
+    leadingBotMention = botMention.name ? `@${botMention.name}` : botMention.key
+  }
   const thread = feishuThreadId(event.chat_id, event.root_id, event.message_id)
   return { id: feishuTriggerId(event.message_id), source: SOURCE, threads: [{ source: SOURCE, id: thread }],
     actor: { source: SOURCE, id: event.sender_id }, human: event.sender_type === 'user',
-    ...(direct ? { addressed: 'direct' as const } : mentioned ? { addressed: 'mention' as const } : {}),
+    ...(direct ? { addressed: 'direct' as const } : botMention ? { addressed: 'mention' as const } : {}),
     at: feishuTime(event.create_time), text: withMentionNames(event.content, event.mentions),
     channel: feishuChannel(event.chat_id, event.message_id, direct), ...(event.message_app_link ? { url: event.message_app_link } : {}),
-    meta: { chatId: event.chat_id, messageId: event.message_id, direct, mentioned, ...(event.root_id ? { rootId: event.root_id } : {}),
+    meta: { chatId: event.chat_id, messageId: event.message_id, direct, mentioned: !!botMention,
+      ...(direct && event.sender_type === 'user' && event.type === 'im.message.receive_v1' && event.message_type === 'text'
+        && !event.is_forward && event.mentions.length === 0
+        ? { livePlainText: true } : {}),
+      ...(leadingBotMention ? { leadingBotMention } : {}), ...(event.root_id ? { rootId: event.root_id } : {}),
       ...(event.parent_id ? { parentId: event.parent_id } : {}), ...(event.thread_id ? { threadId: event.thread_id } : {}) } }
 }
 export const feishuParent = (trigger: Trigger): string | undefined =>

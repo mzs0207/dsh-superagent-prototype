@@ -11,7 +11,7 @@ const routes = {
 const maxJson = 256 * 1024
 const maxReadChars = 16_000
 const oversizedJson = Symbol('oversized website JSON')
-type WebsiteResource = Extract<ManagedResource, { type: 'website-account' }>
+type WebsiteTarget = Pick<Extract<ManagedResource, { type: 'website-account' }>, 'origin' | 'system' | 'username' | 'communityTermsAccepted'>
 export type WebsiteReadResult = { ok: boolean; path: string; data?: unknown; text?: string; truncated?: boolean }
 export type WebsiteWriteResult = Pick<WebsiteReadResult, 'ok' | 'path' | 'data' | 'truncated'> & { status?: number }
 export interface WebsiteConnection {
@@ -107,7 +107,7 @@ function responseData(value: unknown, secrets: readonly string[]): Pick<WebsiteR
   return JSON.stringify(data).length > maxReadChars ? { truncated: true } : { data }
 }
 
-async function confirmApi(resource: WebsiteResource, login: Record<string, unknown>, password: string, signal: AbortSignal): Promise<AuthenticatedApi | undefined> {
+async function confirmApi(resource: WebsiteTarget, login: Record<string, unknown>, password: string, signal: AbortSignal): Promise<AuthenticatedApi | undefined> {
   const { origin, system } = resource
   const token = system === 'zentao' ? login.token : login.access_token
   const refresh = login.refresh_token
@@ -156,7 +156,7 @@ async function confirmApi(resource: WebsiteResource, login: Record<string, unkno
   } finally { if (!confirmed) await close() }
 }
 
-async function webLogin(resource: WebsiteResource, password: string, executable: string, signal: AbortSignal): Promise<WebsiteConnection | undefined> {
+async function webLogin(resource: WebsiteTarget, password: string, executable: string, signal: AbortSignal): Promise<WebsiteConnection | undefined> {
   const { origin, system, username } = resource
   if (system === 'community' && !resource.communityTermsAccepted) return undefined
   const { webPage, webSubmit } = routes[system]
@@ -259,7 +259,7 @@ async function webLogin(resource: WebsiteResource, password: string, executable:
 }
 
 /** Opens only the selected website's built-in authentication flow. Secrets stay in the private connection. */
-export async function openWebsite(resource: WebsiteResource, password: string, mode: WebsiteMode, executable: string,
+export async function openWebsite(resource: WebsiteTarget, password: string, mode: WebsiteMode, executable: string,
   signal: AbortSignal): Promise<WebsiteConnection | undefined> {
   if (mode === 'web') return webLogin(resource, password, executable, signal)
   const account = resource.system === 'zentao' ? { account: resource.username } : { email: resource.username }

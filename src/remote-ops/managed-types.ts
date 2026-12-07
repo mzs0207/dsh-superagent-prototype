@@ -17,6 +17,7 @@ const shared = { name: clean(100), notes: NotesSchema, allowWorker: z.boolean().
 export const PostgresResourceSchema = z.object({ ...shared, type: z.literal('postgresql'), host: AddressSchema,
   port: z.number().int().min(1).max(65535).default(5432), database: clean(100), username: clean(100),
   tls: z.boolean().default(true), ca: z.string().trim().max(32768).default('') }).strict()
+export type PostgresResource = z.output<typeof PostgresResourceSchema>
 const WebsitePath = z.string().max(1024).refine(value => {
   const path = value.split('?', 1)[0]!
   // Canonical root-relative path only: no second authority, escaped separators or dot segments.
@@ -24,9 +25,10 @@ const WebsitePath = z.string().max(1024).refine(value => {
     && !path.split('/').some(segment => segment === '.' || segment === '..')
     && !/[\s#\\\u0000-\u001f\u007f]/u.test(value)
 }, 'Use a root-relative path with an optional query string')
+const WebsiteOrigin = z.string().max(250).transform(value => value.replace(/([^/])\/$/, '$1'))
 export const WebsiteResourceSchema = z.object({ ...shared, type: z.literal('website-account'),
   system: z.enum(WEBSITE_SYSTEMS).default('oms'),
-  origin: z.string().max(250).transform(value => value.replace(/([^/])\/$/, '$1')),
+  origin: WebsiteOrigin,
   username: clean(254), communityTermsAccepted: z.literal(true).optional(),
 }).strict().superRefine((value, ctx) => {
   if (!isWebsiteAddress(value.origin, value.system)) ctx.addIssue({ code: 'custom', path: ['origin'], message: 'Invalid website address' })
@@ -44,17 +46,33 @@ export const ResourceWriteSchema = z.discriminatedUnion('type', [
 export const ResourceTypeSchema = z.enum(['linux-host', 'postgresql', 'website-account', ...CATALOG_TYPES])
 export const ResourceSearchSchema = z.object({ environment: clean(100), type: ResourceTypeSchema.optional(),
   keyword: clean(100).optional(), resource: z.uuid().optional(), summary: z.enum(['overview', 'detail']).optional() }).strict()
-  .refine(value => !value.summary || !!value.resource, 'A project summary requires an exact resource ID.')
+  .refine(value => !value.summary || !!value.resource, 'A repository summary requires an exact project UUID. Look it up with type "project".')
 export const ResourceActionSchema = z.object({ environment: clean(100), resource: z.uuid(),
   action: z.enum(['database', 'api', 'web']) }).strict()
-export const ResourceLoginSchema = z.object({ environment: clean(100), resource: z.uuid(), mode: z.enum(['api', 'web']) }).strict()
-export const ResourceSessionReadSchema = ResourceLoginSchema.extend({ path: WebsitePath })
-export const ResourceSessionWriteSchema = ResourceLoginSchema.omit({ mode: true }).extend({
+const databaseSqlFields = { environment: clean(100), host: z.uuid(), resource: z.uuid(), sql: z.string().trim().min(1).max(65_536) }
+export const DatabaseSqlSchema = z.discriminatedUnion('mode', [
+  z.object({ ...databaseSqlFields, mode: z.literal('read') }).strict(),
+  z.object({ ...databaseSqlFields, mode: z.enum(['preview', 'write']), expectedRows: z.number().int().min(0).max(1_000),
+    verifySql: databaseSqlFields.sql.optional() }).strict(),
+])
+export type DatabaseSqlRequest = z.infer<typeof DatabaseSqlSchema>
+export type DatabaseSqlMutation = Exclude<DatabaseSqlRequest, { mode: 'read' }>
+const WebsiteSessionSchema = z.object({ environment: clean(100), resource: z.uuid(), mode: z.enum(['api', 'web']) }).strict()
+const TemporaryWebsiteLoginSchema = z.object({
+  system: z.enum(WEBSITE_SYSTEMS), origin: WebsiteOrigin.optional(), username: clean(254), password: PasswordSchema.unwrap().min(1),
+}).strict().refine(value => value.system === 'zentao' || z.email().safeParse(value.username).success,
+  { path: ['username'], message: 'An email address is required' })
+export const ResourceLoginSchema = z.union([WebsiteSessionSchema, WebsiteSessionSchema.omit({ resource: true }).extend({
+  mode: z.literal('api'), temporary: TemporaryWebsiteLoginSchema,
+})])
+export type TemporaryWebsiteLogin = z.infer<typeof TemporaryWebsiteLoginSchema>
+export const ResourceSessionReadSchema = WebsiteSessionSchema.extend({ path: WebsitePath })
+export const ResourceSessionWriteSchema = WebsiteSessionSchema.omit({ mode: true }).extend({
   path: WebsitePath, method: z.enum(['POST', 'PUT', 'PATCH', 'DELETE']), body: z.string().max(65_536).optional(),
   idempotencyKey: z.uuid().optional(),
 })
 export type WebsiteWriteRequest = Omit<z.infer<typeof ResourceSessionWriteSchema>, 'environment' | 'resource'>
-export type WebsiteMode = z.infer<typeof ResourceLoginSchema>['mode']
+export type WebsiteMode = z.infer<typeof WebsiteSessionSchema>['mode']
 export const HostAuthSchema = z.enum(['password', 'private-key'])
 export const PrivateKeySecretSchema = z.object({
   privateKey: z.string().min(1).max(MAX_PRIVATE_KEY_LENGTH), passphrase: PasswordSchema,

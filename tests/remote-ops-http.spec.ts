@@ -2,6 +2,8 @@ import { EventEmitter } from 'node:events'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { createToolResultMessage, MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, expect, it, vi } from 'vitest'
 import { registerRemoteHttp } from '../src/remote-ops/http.ts'
 import { ManagedRemoteOps } from '../src/remote-ops/managed.ts'
@@ -326,6 +328,448 @@ it('keeps an OMS login for its owner only and revokes it at expiry', async () =>
   } finally { vi.unstubAllGlobals() }
 })
 
+type WriteEvent = { type: 'turn/start' | 'turn/end' }
+  | { type: 'tool/call'; data: { callId: string; name: string; arguments: string } }
+  | { type: 'tool/result'; surfaceOp: 'append'; sourceEventSeqs: number[]; data: { message: { toolCallId: string; isError: boolean; content: [{ type: 'text'; text: string }] }; error?: { code: string } } }
+  | { type: 'user/message'; time: number; data: { id: string; source: { kind: string; form?: string }; content: [{ type: 'text'; text: string }] } }
+
+function websiteAgent(id: string) {
+  const events: WriteEvent[] = [{ type: 'turn/start' }]
+  return { id, events, session: { header: {}, get seq() { return events.length },
+    isOwnSeq: (seq: number) => seq >= 0 && seq < events.length, eventAt: (seq: number) => events[seq] } }
+}
+
+function requestEvent(text: string, kind = 'user', id = 'user-request'): WriteEvent {
+  return { type: 'user/message', time: Date.now(), data: { id, source: { kind, form: 'relay' }, content: [{ type: 'text', text }] } }
+}
+
+function toolHost(stateDir: string, orchestrator: {
+  masterId: string
+  allowsWorkerWrite(agent: unknown): boolean
+  workerWriteSource?(agent: unknown, messageId: string, productionOwner?: string): string | undefined
+}, options: { llm?: unknown; productionSqlFeishuOwner?: string; productionSql?: boolean } = {}) {
+  type Agent = { id: string; session: { header: { parentSession?: string } } }
+  const tools = new Map<string, (args: unknown, execution: unknown) => Promise<unknown>>()
+  let dispose!: () => Promise<void>
+  let release!: (event: { agent: Agent }) => void
+  apply({ get: (key: string) => key === 'orchestrator' ? orchestrator : key === 'llm' ? options.llm : undefined,
+    on: (_event: string, listener: typeof release) => { release = listener; return () => {} },
+    tools: { register: (tool: { name: string; execute: (args: unknown, execution: unknown) => Promise<unknown> }) => {
+      tools.set(tool.name, tool.execute); return () => tools.delete(tool.name)
+    } },
+    effect: (effect: () => () => Promise<void>) => { dispose = effect() } } as never,
+  Config({ stateDir, productionSql: options.productionSql, productionSqlFeishuOwner: options.productionSqlFeishuOwner }))
+  return { dispose, release, run: (tool: string, args: unknown, agent: Agent, parent?: object) =>
+    tools.get(`remote_ops_resource_${tool}`)!(args, { agent, parent, signal: AbortSignal.timeout(5000) }) }
+}
+
+it('requires original database-write authority and a trusted saved SSH host before connecting', async () => {
+  const h = await host(), { environment, id: hostId } = await h.create()
+  const added = await h.call('POST', `environments/${environment}/resources`, {
+    revision: 2, type: 'postgresql', name: 'Test DB', host: 'db.example.invalid', database: 'user_db',
+    username: 'test', password: secret, allowWorker: true, tls: false,
+  })
+  expect(added.status).toBe(200)
+  const resource = added.body.environments[0]!.resources![0]!.id
+  const ordinary = websiteAgent('ordinary-sql'), worker = websiteAgent('worker-sql')
+  const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router-sql', allowsWorkerWrite: () => false })
+  const write = { environment, host: hostId, resource, mode: 'write', sql: 'UPDATE items SET cover = NULL WHERE id = 7', expectedRows: 1 }
+  try {
+    await expect(tools.run('sql', write, ordinary)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    const grant = '请在开发环境V2的 user_db 执行补数 SQL。'
+    ordinary.events.push(requestEvent(grant, 'skill'), requestEvent('请在开发环境V2的另一个库执行 SQL。'))
+    await expect(tools.run('sql', write, ordinary)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    ordinary.events.push(requestEvent('请在开发环境V2的 user_db 执行查询 SQL。'))
+    await expect(tools.run('sql', write, ordinary)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    ordinary.events.push(requestEvent(grant))
+    await expect(tools.run('sql', write, ordinary)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    await expect(tools.run('sql', { ...write, sql: 'CREATE TABLE staging()' }, ordinary)).rejects.toMatchObject({ code: 'database_statement_not_allowed' })
+    await expect(tools.run('sql', { ...write, verifySql: 'SELECT true' }, ordinary)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    await expect(tools.run('sql', { ...write, verifySql: 'UPDATE items SET cover = NULL' }, ordinary))
+      .rejects.toMatchObject({ code: 'database_statement_not_allowed' })
+    const read = { environment, host: hostId, resource, mode: 'read', sql: 'SELECT 1' }
+    await expect(tools.run('sql', read, worker)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    await expect(tools.run('sql', read, ordinary)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    expect((await h.call('PUT', `environments/${environment}`, { revision: 3, name: 'Production', production: true })).status).toBe(200)
+    await expect(tools.run('sql', read, ordinary)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+  } finally { await tools.dispose() }
+})
+
+it('reuses the original SQL authorization through an SSH clarification and repeated “继续完成任务”, but never past a cancellation', async () => {
+  const h = await host()
+  const environment = '2.0测试环境', hostname = '2.0社区测试后端服务器'
+  const env = (await h.call('POST', 'environments', { revision: 0, name: environment })).body.environments[0]!.id
+  const saved = await h.call('POST', `environments/${env}/hosts`, { revision: 1, name: hostname,
+    host: 'jump.example.invalid', username: 'qa', password: secret })
+  const added = await h.call('POST', `environments/${env}/resources`, { revision: 2, type: 'postgresql', name: 'Saved test DB',
+    host: 'db.example.invalid', database: 'user_db', username: 'qa', password: secret })
+  expect(added.status).toBe(200)
+  const write = { environment, host: saved.body.environments[0]!.hosts[0]!.id, resource: added.body.environments[0]!.resources![0]!.id,
+    mode: 'write', sql: 'UPDATE items SET cover = NULL WHERE id = 7', expectedRows: 1 }
+  const agent = websiteAgent('ordinary-sql-follow-up')
+  const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router-sql', allowsWorkerWrite: () => false })
+  const next = (text: string) => agent.events.push({ type: 'turn/end' }, { type: 'turn/start' }, requestEvent(text))
+  try {
+    agent.events.push(requestEvent('继续完成任务'))
+    await expect(tools.run('sql', write, agent)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    next('2.0测试环境的数据库账号就是有写入权限的，你直接执行sql')
+    await expect(tools.run('sql', write, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    next('2.0社区测试后端服务器 这个服务器不可以登陆吗，是需要通过这个服务器来连接数据库')
+    await expect(tools.run('sql', write, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    next('继续完成任务')
+    await expect(tools.run('sql', write, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    next('请继续完成当前任务。')
+    await expect(tools.run('sql', write, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    next('继续补数。\n使用 /tmp/same-repair.dsh.json')
+    await expect(tools.run('sql', write, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    next('先暂停，只读核对，不要执行 SQL。')
+    next('继续完成任务')
+    await expect(tools.run('sql', write, agent)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+  } finally { await tools.dispose() }
+})
+
+it('retries only the authorized failed SQL, ignoring intervening reads and refusing retries of uncertain commits', async () => {
+  const h = await host(), { environment, id: hostId } = await h.create()
+  const view = await h.call('POST', `environments/${environment}/resources`, { revision: 2, type: 'postgresql', name: 'Test PG',
+    host: 'db.example.invalid', database: 'user_db', username: 'qa', password: secret })
+  const resource = view.body.environments[0]!.resources![0]!.id
+  const preview = { environment, host: hostId, resource, mode: 'preview', sql: 'UPDATE items SET cover = NULL WHERE id = 7',
+    verifySql: 'SELECT true', expectedRows: 1 }
+  const write = { ...preview, mode: 'write' }
+  const read = { environment, host: hostId, resource, mode: 'read', sql: 'SELECT 1' }
+  const agent = websiteAgent('sql-retry')
+  const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router-sql', allowsWorkerWrite: () => false })
+  const next = (text: string) => agent.events.push({ type: 'turn/end' }, { type: 'turn/start' }, requestEvent(text))
+  const outcome = (args: unknown, text: string, isError = true, code?: string) => {
+    const seq = agent.events.length, callId = `sql-${seq}`
+    agent.events.push({ type: 'tool/call', data: { callId, name: 'remote_ops_resource_sql', arguments: JSON.stringify(args) } },
+      { type: 'tool/result', surfaceOp: 'append', sourceEventSeqs: [seq], data: { message: { toolCallId: callId, isError, content: [{ type: 'text', text }] },
+        ...(code ? { error: { code } } : {}) } })
+  }
+  try {
+    agent.events.push(requestEvent('重试'))
+    await expect(tools.run('sql', preview, agent)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    next('请在开发环境V2的 user_db 执行补数 SQL。')
+    outcome(preview, 'Error: SSH authentication or connection failed for the saved host.')
+    next('再试一下')
+    outcome(preview, 'Error: The original requester must authorize SQL changes on this test database. If the same backfill was already authorized, continue it in the original conversation.')
+    outcome(read, '{"ok":true,"mode":"read","committed":false}', false)
+    next('重试')
+    await expect(tools.run('sql', preview, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    await expect(tools.run('sql', { ...preview, expectedRows: 2 }, agent)).rejects.toMatchObject({ code: 'database_retry_not_safe' })
+    await expect(tools.run('sql', { ...preview, sql: 'UPDATE items SET cover = NULL' }, agent)).rejects.toMatchObject({ code: 'database_retry_not_safe' })
+    await expect(tools.run('sql', { ...preview, verifySql: 'SELECT false' }, agent)).rejects.toMatchObject({ code: 'database_retry_not_safe' })
+    await expect(tools.run('sql', write, agent)).rejects.toMatchObject({ code: 'database_retry_not_safe' })
+    outcome(preview, '{"ok":true,"mode":"preview","committed":false,"rowCount":1}', false)
+    await expect(tools.run('sql', write, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    outcome(write, 'Error: The COMMIT result is unknown. Read back the data before retrying.', true, 'database_commit_unknown')
+    next('再试一下')
+    outcome(read, '{"ok":true,"mode":"read","committed":false}', false)
+    await expect(tools.run('sql', write, agent)).rejects.toMatchObject({ code: 'database_commit_unknown' })
+    next('继续完成任务')
+    await expect(tools.run('sql', write, agent)).rejects.toMatchObject({ code: 'database_commit_unknown' })
+    next('先暂停，只读核对，不要执行 SQL。')
+    next('重试')
+    await expect(tools.run('sql', preview, agent)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+  } finally { await tools.dispose() }
+})
+
+it.each(['unknown', 'committed'] as const)('does not repeat a %s write within the original authorized turn', async outcome => {
+  const h = await host(), { environment, id: hostId } = await h.create()
+  const added = await h.call('POST', `environments/${environment}/resources`, { revision: 2, type: 'postgresql', name: 'Test PG',
+    host: 'db.example.invalid', database: 'user_db', username: 'qa', password: secret })
+  const resource = added.body.environments[0]!.resources![0]!.id
+  const write = { environment, host: hostId, resource, mode: 'write', sql: 'UPDATE items SET cover = NULL WHERE id = 7',
+    verifySql: 'SELECT true', expectedRows: 1 }
+  const id = SessionId('same-turn-sql'), session = Session.create(id), agent = { id, session }
+  const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router-sql', allowsWorkerWrite: () => false })
+  const record = (args: object, text: string, code?: string) => {
+    const turn = 1, step = session.seq, callId = ToolCallId(`sql-${step}`)
+    const call = session.append('tool/call', { turn, step, callId, name: 'remote_ops_resource_sql', arguments: JSON.stringify(args) })
+    session.append('tool/result', { turn, step,
+      message: createToolResultMessage({ callId, content: [{ type: 'text', text }], isError: code !== undefined }),
+      ...(code ? { error: { name: 'HarnessError', code } } : {}) }, { surfaceOp: 'append', sourceEventSeqs: [call.seq] })
+  }
+  try {
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', { id: MessageId('one-sql-grant'), role: 'user', source: { kind: 'user' },
+      content: [{ type: 'text', text: '请在开发环境V2的 user_db 执行补数 SQL。' }] }, { surfaceOp: 'append' })
+    record({ ...write, mode: 'preview' }, '{"ok":true,"mode":"preview","committed":false,"rowCount":1}')
+    await expect(tools.run('sql', write, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    if (outcome === 'unknown') {
+      record(write, 'Error: The COMMIT result is unknown. Read back the data before retrying.', 'database_commit_unknown')
+    } else {
+      record(write, '{"ok":true,"mode":"write","committed":true,"rowCount":1}')
+    }
+    record({ ...write, sql: 'UPDATE other SET flag = true WHERE id = 7' }, '{"ok":true,"mode":"write","committed":true,"rowCount":1}')
+    await expect(tools.run('sql', { ...write, expectedRows: 2 }, agent)).rejects.toMatchObject({
+      code: outcome === 'unknown' ? 'database_commit_unknown' : 'database_retry_not_safe',
+    })
+  } finally { await tools.dispose() }
+})
+
+it('uses the selected model to understand a test backfill without matching a prescribed phrase', async () => {
+  const h = await host(), { environment, id: hostId } = await h.create()
+  const added = await h.call('POST', `environments/${environment}/resources`, { revision: 2, type: 'postgresql', name: 'Test PG',
+    host: 'db.example.invalid', database: 'user_db', username: 'qa', password: secret })
+  const request = { environment, host: hostId, resource: added.body.environments[0]!.resources![0]!.id, mode: 'write',
+    sql: 'UPDATE items SET cover = NULL WHERE id = 7', expectedRows: 1 }
+  const agent = { ...websiteAgent('model-sql'), model: { current: () => ({ provider: 'selected', model: 'selected' }) } }
+  agent.events.push(requestEvent('上游确认了，麻烦把开发环境V2的 user_db 这条封面改回来。'))
+  let output = '{"intent":"grant","grant":0}'
+  const stream = vi.fn(async function* (input: { messages: { content: { text: string }[] }[]; tools: unknown[] }) {
+    expect(input.tools).toEqual([])
+    expect(input.messages[0]!.content[0]!.text).toContain('这条封面改回来')
+    expect(input.messages[0]!.content[0]!.text).not.toContain(secret)
+    yield { type: 'text-delta', text: output }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router-sql', allowsWorkerWrite: () => false }, { llm: { stream } })
+  try {
+    await expect(tools.run('sql', request, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    expect(stream).toHaveBeenCalledTimes(1)
+    output = '{"intent":"grant","grant":99}'
+    await expect(tools.run('sql', request, agent)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    output = '{"intent":"deny"}'
+    await expect(tools.run('sql', { ...request, mode: 'preview' }, agent)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    const next = (text: string) => agent.events.push({ type: 'turn/end' }, { type: 'turn/start' }, requestEvent(text))
+    const callSeq = agent.events.length, id = 'failed-preview', failed = { ...request, mode: 'preview' }
+    agent.events.push({ type: 'tool/call', data: { callId: id, name: 'remote_ops_resource_sql', arguments: JSON.stringify(failed) } },
+      { type: 'tool/result', surfaceOp: 'append', sourceEventSeqs: [callSeq],
+        data: { message: { toolCallId: id, isError: true, content: [{ type: 'text', text: 'Connection failed' }] }, error: { code: 'ssh_connect_failed' } } })
+    next('跳板机通了，刚才卡住的那一步再来一遍。')
+    output = '{"intent":"retry","grant":1}'
+    await expect(tools.run('sql', failed, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    await expect(tools.run('sql', request, agent)).rejects.toMatchObject({ code: 'database_retry_not_safe' })
+    await expect(tools.run('sql', { ...failed, expectedRows: 2 }, agent)).rejects.toMatchObject({ code: 'database_retry_not_safe' })
+    output = '{"intent":"continue","grant":1}'
+    await expect(tools.run('sql', { ...failed, sql: 'UPDATE other SET flag = true WHERE id = 7' }, agent)).rejects.toMatchObject({ code: 'database_retry_not_safe' })
+    next('暂停，先只读。')
+    next('接着处理封面。')
+    output = '{"intent":"continue","grant":3}'
+    await expect(tools.run('sql', failed, agent)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+  } finally { await tools.dispose() }
+})
+
+it('requires a native owner or bound Feishu original for the exact production mutation', async () => {
+  const h = await host(), { environment: staging, id: stagingHost } = await h.create()
+  const sharedDb = { type: 'postgresql', host: 'db.example.invalid', database: 'user_db', password: secret, allowWorker: true }
+  const added = await h.call('POST', `environments/${staging}/resources`, { ...sharedDb, revision: 2, name: 'Test PG', username: 'qa' })
+  const prod = await h.call('POST', 'environments', { revision: 3, name: '2.0生产环境', production: true })
+  const environment = prod.body.environments[1]!.id
+  const route = await h.call('POST', `environments/${environment}/hosts`, { revision: 4, name: 'Production host', host: 'jump.example.invalid',
+    username: 'prod', password: secret })
+  const registered = await h.call('POST', `environments/${environment}/resources`,
+    { ...sharedDb, revision: 5, name: 'Production PG', username: 'prod' })
+  const request = { environment, host: route.body.environments[1]!.hosts[0]!.id, resource: registered.body.environments[1]!.resources![0]!.id, mode: 'write',
+    sql: 'UPDATE items SET cover = NULL WHERE id = 7', expectedRows: 1 }
+  const model = { current: () => ({ provider: 'selected', model: 'selected' }) }
+  const agent = { ...websiteAgent('prod-sql'), model }
+  const text = `值班确认了：这次是 2.0生产环境，库是 user_db。\n按下面原样落库，实际应影响 1 条记录。\n\n\`\`\`sql\n${request.sql}\n\`\`\``
+  const author = (source: object, content = text, time = Date.now()) => {
+    agent.events.splice(1, Infinity, { type: 'user/message', time, data: { id: 'prod-request',
+      source: { kind: 'user', ...source }, content: [{ type: 'text', text: content }] } })
+  }
+  const worker = { ...websiteAgent('worker-prod'), model }
+  let trusted: string | undefined
+  let intent = 'write'
+  const stream = vi.fn(async function* ({ messages, tools }: { messages: { content: { text: string }[] }[]; tools: unknown[] }) {
+    expect(tools).toEqual([])
+    expect(messages[0]!.content[0]!.text).toContain('实际应影响 1 条记录')
+    expect(messages[0]!.content[0]!.text).not.toContain(request.sql)
+    yield { type: 'text-delta', text: JSON.stringify({ intent }) }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router', allowsWorkerWrite: () => true,
+    workerWriteSource: (current, id, owner) => current === worker && id === 'feishu-grant' && owner === 'ou_owner' ? trusted : undefined,
+  }, { productionSql: true, productionSqlFeishuOwner: 'ou_owner', llm: { stream } })
+  try {
+    author({ rpcId: 'native-owner' })
+    await expect(tools.run('sql', request, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    await expect(tools.run('sql', request, agent, {})).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    author({ rpcId: 'native-owner' }, text, 0)
+    await expect(tools.run('sql', request, agent)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    author({ rpcId: 'native-owner' })
+    await expect(tools.run('sql', { ...request, environment: staging, host: stagingHost,
+      resource: added.body.environments[0]!.resources![0]!.id }, agent)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    await expect(tools.run('sql', { ...request, sql: 'UPDATE items SET cover = NULL' }, agent)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    await expect(tools.run('sql', { ...request, expectedRows: 2 }, agent)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    await expect(tools.run('sql', { ...request, verifySql: 'SELECT true' }, agent)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    author({ rpcId: 'native-owner' }, text.replace('2.0生产环境', '开发环境V2'))
+    await expect(tools.run('sql', request, agent)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    for (const rpcId of ['superagent-mobile:copied-command', 'mobile:paired-device', 'mobile', 'mobile-prompt-fallback']) {
+      author({ rpcId })
+      await expect(tools.run('sql', request, agent)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    }
+    author({ rpcId: 'guest', principal: { kind: 'guest' } })
+    await expect(tools.run('sql', request, agent)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    author({ rpcId: 'native-owner' }, '继续执行刚才的补数')
+    await expect(tools.run('sql', request, agent)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    worker.events.push(requestEvent(text, 'dsh-superagent', 'feishu-grant'))
+    await expect(tools.run('sql', request, worker)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    trusted = text
+    await expect(tools.run('sql', request, worker)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    expect(stream).toHaveBeenCalledTimes(2)
+    intent = 'preview'
+    await expect(tools.run('sql', request, worker)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    await expect(tools.run('sql', { ...request, mode: 'preview' }, worker)).rejects.toMatchObject({ code: 'remote/untrusted' })
+  } finally { await tools.dispose() }
+})
+
+it.each(['ordinary', 'worker'] as const)('accepts a %s conversation’s natural-language request to create test data', async role => {
+  const h = await host(), { environment } = await h.create()
+  const origin = 'https://community.example.invalid', stateDir = join(h.dir, 'remote-ops')
+  const fields = { type: 'website-account', name: 'Station reference', system: 'community', origin,
+    username: 'registered@example.invalid', password: 'vault-only-secret', allowWorker: false }
+  const url = `environments/${environment}/resources`
+  expect((await h.call('POST', url, { ...fields, revision: 2 })).status).toBe(200)
+  expect((await h.call('POST', url, { ...fields, revision: 3, username: 'second@example.invalid' })).status).toBe(200)
+  const state = await readFile(join(stateDir, 'state.json'))
+  const agent = websiteAgent(role === 'worker' ? 'worker-qa' : role)
+  const other = { ...agent, id: 'other' }, router = { ...agent, id: 'orchestrator-qa' }
+  const child = { id: 'child', session: { header: { parentSession: agent.id } } }
+  let ticketOpen = true
+  let trustedWorkerText: string | undefined
+  const tools = toolHost(stateDir, { masterId: router.id, allowsWorkerWrite: current => ticketOpen && current === agent,
+    workerWriteSource: (current, id) => current === agent && id === 'worker-request' ? trustedWorkerText : undefined })
+  const account = { system: 'community', username: 'unsaved@example.invalid', password: secret }
+  const login = { environment, mode: 'api', temporary: account }
+  const path = '/api/test-data/items'
+  const calls = vi.fn(async (url: string, options: RequestInit) => {
+    expect(options.redirect).toBe('error')
+    if (url === `${origin}/api/auth/login`) {
+      expect(JSON.parse(String(options.body))).toEqual({ email: account.username, password: secret })
+      return Response.json({ user_id: 'temp-user', access_token: 'temporary-access' })
+    }
+    expect(new Headers(options.headers).get('authorization')).toBe('Bearer temporary-access')
+    if (url === `${origin}/api/users/user-profiles`) return Response.json({ id: 'temp-user' })
+    expect(url).toBe(origin + path)
+    return options.method === 'POST'
+      ? Response.json({ id: 'created', echo: secret, token: 'temporary-access' }, { status: 201 })
+      : Response.json({ id: 'created' })
+  })
+  vi.stubGlobal('fetch', calls)
+  try {
+    await expect(tools.run('login', login, router)).rejects.toThrow()
+    await expect(tools.run('login', login, child)).rejects.toThrow()
+    if (role === 'worker') {
+      ticketOpen = false
+      await expect(tools.run('login', login, agent)).rejects.toThrow('open ticket')
+      ticketOpen = true
+    }
+    await expect(tools.run('login', { ...login, temporary: { ...account, origin: 'https://elsewhere.example.invalid' } }, agent))
+      .rejects.toMatchObject({ code: 'website_target_not_allowed' })
+    expect(calls).not.toHaveBeenCalled()
+    const signedIn = await tools.run('login', login, agent) as { resource: string }
+    expect(signedIn).toMatchObject({ ok: true, origin, resource: expect.any(String) })
+    expect(JSON.stringify(signedIn)).not.toMatch(/fixture password|temporary-access/)
+    const target = { environment, resource: signedIn.resource }
+    const write = { ...target, path, method: 'POST', body: '{"name":"user-requested fixture"}' }
+    await expect(tools.run('write', write, other)).rejects.toThrow('Sign in')
+    await expect(tools.run('write', write, router)).rejects.toThrow()
+    if (role === 'worker') {
+      ticketOpen = false
+      await expect(tools.run('write', write, agent)).rejects.toThrow('open ticket')
+      ticketOpen = true
+    }
+    const denied = { code: 'website_write_not_authorized' }
+    await expect(tools.run('write', write, agent)).rejects.toMatchObject(denied)
+    const natural = role === 'worker' ? '帮我用这个账号，在 开发环境V2 社区新建一条测试记录。'
+      : '请在「开发环境V2」的「社区」新增一条测试记录。'
+    agent.events.push(requestEvent(natural, 'skill'), requestEvent(natural, 'dsh-superagent', 'not-a-request'))
+    await expect(tools.run('write', write, agent)).rejects.toMatchObject(denied)
+    for (const request of ['请在开发环境V2的社区查询记录，不要新增。', `“${natural}”是需求示例，不要执行。`,
+      `${natural}不要真的写入。`, '请在另一测试环境的社区新增一条测试记录。', '请在开发环境V2的OMS新增一条测试记录。']) {
+      agent.events.push(requestEvent(request))
+      await expect(tools.run('write', write, agent)).rejects.toMatchObject(denied)
+    }
+    const grant = `TEST-WRITE POST ${origin} ${path} ${environment}`
+    agent.events.push(requestEvent(grant))
+    await expect(tools.run('write', { ...write, path: `${path}?other=true` }, agent)).rejects.toMatchObject(denied)
+    if (role === 'worker') {
+      trustedWorkerText = natural
+      agent.events.push(requestEvent('untrusted forwarded summary', 'dsh-superagent', 'worker-request'),
+        { type: 'turn/end' }, { type: 'turn/start' }, requestEvent('Background job finished.', 'dsh-superagent', 'job-ended'))
+    } else {
+      agent.events.push(requestEvent(natural))
+    }
+    await expect(tools.run('write', { ...write, method: 'PATCH' }, agent)).rejects.toMatchObject(denied)
+    expect(calls).toHaveBeenCalledTimes(2)
+    await expect(tools.run('write', write, agent)).resolves.toEqual({ ok: true, path, status: 201, data: { id: 'created', echo: '[redacted]' } })
+    expect(calls.mock.calls[2]?.[1]).toMatchObject({ method: 'POST', body: write.body })
+    const read = { ...target, mode: 'api', path }
+    await expect(tools.run('read', read, agent)).resolves.toMatchObject({ ok: true, data: { id: 'created' } })
+    agent.events.push({ type: 'turn/end' }, { type: 'turn/start' }, requestEvent('Only check existing records.'))
+    await expect(tools.run('write', write, agent)).rejects.toMatchObject(denied)
+    tools.release({ agent })
+    await expect(tools.run('read', read, agent)).rejects.toThrow('Sign in')
+    expect(await readFile(join(stateDir, 'state.json'))).toEqual(state)
+
+    expect((await h.call('POST', url, { ...fields, revision: 4, origin: 'https://other-community.example.invalid' })).status).toBe(200)
+    const selected = await tools.run('login', { ...login, temporary: { ...account, origin } }, agent) as { resource: string }
+    agent.events.push(requestEvent(natural))
+    await expect(tools.run('write', { ...write, resource: selected.resource }, agent)).rejects.toMatchObject(denied)
+    expect((await h.call('PUT', `environments/${environment}`, { revision: 5, name: 'Production', production: true })).status).toBe(200)
+    await expect(tools.run('login', login, agent)).rejects.toMatchObject({ code: 'website_target_not_allowed' })
+    expect(calls).toHaveBeenCalledTimes(6)
+  } finally { await tools.dispose(); vi.unstubAllGlobals() }
+})
+
+it('replaces repeated temporary logins without consuming another login slot', async () => {
+  const h = await host(), { environment } = await h.create()
+  const origin = 'https://community.example.invalid'
+  const temporary = { system: 'community', username: 'unsaved@example.invalid', password: secret }
+  const created = await h.call('POST', `environments/${environment}/resources`, { ...temporary, revision: 2,
+    type: 'website-account', name: 'Reference', origin })
+  expect(created.status).toBe(200)
+  const owner = {}, signal = AbortSignal.timeout(5000), login = { environment, mode: 'api', temporary }
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url.endsWith('/login')) return Response.json({ user_id: 'fixture', access_token: 'fixture-access' })
+    return Response.json({ id: 'fixture' })
+  })
+  try {
+    const first = await h.remote.login(login, owner, signal, false)
+    const someOtherSessions = [{}, {}, {}]
+    for (const another of someOtherSessions) await expect(h.remote.login(login, another, signal, false)).resolves.toMatchObject({ ok: true })
+    const replacement = await h.remote.login({ ...login, temporary: { ...temporary, origin } }, owner, signal, false)
+    expect(replacement).toMatchObject({ ok: true })
+    expect(replacement.resource).not.toBe(first.resource)
+    const read = { environment, mode: 'api', path: '/api/items' }
+    await expect(h.remote.readSession({ ...read, resource: first.resource }, owner, signal, false)).rejects.toThrow('Sign in')
+    await expect(h.remote.readSession({ ...read, resource: replacement.resource }, owner, signal, false)).resolves.toMatchObject({ ok: true })
+    await expect(h.remote.login(login, {}, signal, false)).rejects.toMatchObject({ code: 'resource_busy' })
+  } finally { vi.unstubAllGlobals() }
+})
+
+it('does not write with a saved account if the same website is also registered in production', async () => {
+  const h = await host(), { environment } = await h.create()
+  const origin = 'https://community.example.invalid'
+  const fields = { type: 'website-account', name: 'Community', system: 'community', origin, password: secret }
+  const saved = await h.call('POST', `environments/${environment}/resources`, { ...fields, revision: 2, username: 'qa@example.invalid' })
+  expect(saved.status).toBe(200)
+  const resource = saved.body.environments[0]!.resources![0]!.id
+  const added = await h.call('POST', 'environments', { revision: 3, name: 'Production', production: true })
+  expect(added.status).toBe(200)
+  const production = added.body.environments.find(env => env.production)!.id
+  expect((await h.call('POST', `environments/${production}/resources`, { ...fields, revision: 4, username: 'prod@example.invalid' })).status).toBe(200)
+  const owner = {}, signal = AbortSignal.timeout(5000)
+  const read = { environment, resource, mode: 'api', path: '/api/items' }
+  const writes: string[] = []
+  vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+    if (url === `${origin}/api/auth/login`) return Response.json({ user_id: 'qa', access_token: 'fixture-access' })
+    if (url === `${origin}/api/users/user-profiles`) return Response.json({ id: 'qa' })
+    if (options.method === 'POST') { writes.push(url); return Response.json({ id: 'created' }, { status: 201 }) }
+    return Response.json({ items: [] })
+  })
+  try {
+    await expect(h.remote.login({ environment, resource, mode: 'api' }, owner, signal, false)).resolves.toMatchObject({ ok: true })
+    await expect(h.remote.writeSession({ environment, resource, path: read.path, method: 'POST', body: '{}' }, owner, signal, () => true))
+      .rejects.toMatchObject({ code: 'website_target_not_allowed' })
+    expect(writes).toEqual([])
+    await expect(h.remote.readSession(read, owner, signal, false)).resolves.toMatchObject({ ok: true, data: { items: [] } })
+  } finally { vi.unstubAllGlobals() }
+})
+
 it.each([
   { system: 'oms', install: '', loginPath: '/api/oms/auth/login', identity: '/api/oms/me',
     auth: { authorization: 'Bearer fixture-access' }, login: { state: 'AUTHENTICATED', operator_id: 'qa', access_token: 'fixture-access' },
@@ -344,27 +788,17 @@ it.each([
   const saved = await h.call('POST', base, { ...fields, revision: 2, password: secret, allowWorker: true })
   expect(saved.status).toBe(200)
   const resource = saved.body.environments[0]!.resources![0]!.id
-  const worker = { id: 'worker-qa', session: { header: {} } }
+  const worker = websiteAgent('worker-qa')
   let ticketOpen = true
-  const tools = new Map<string, (args: unknown, execution: unknown) => Promise<unknown>>()
-  let dispose!: () => Promise<void>
-  apply({ get: (key: string) => key === 'orchestrator' ? { allowsWorkerWrite: (agent: unknown) => ticketOpen && agent === worker } : undefined,
-    on: () => () => {},
-    tools: { register: (tool: { name: string; execute: (args: unknown, execution: unknown) => Promise<unknown> }) => {
-      tools.set(tool.name, tool.execute); return () => tools.delete(tool.name)
-    } },
-    effect: (effect: () => () => Promise<void>) => { dispose = effect() } } as never, Config({ stateDir: join(h.dir, 'remote-ops') }))
-  const signal = AbortSignal.timeout(5000)
-  const run = (tool: string, args: unknown, agent = worker) => {
-    const execute = tools.get(`remote_ops_resource_${tool}`)
-    expect(execute, `${tool} tool is registered`).toBeDefined()
-    return execute!(args, { agent, signal })
-  }
+  const { run: invoke, dispose } = toolHost(join(h.dir, 'remote-ops'),
+    { masterId: 'orchestrator-qa', allowsWorkerWrite: agent => ticketOpen && agent === worker })
+  const run = (tool: string, args: unknown, agent = worker) => invoke(tool, args, agent)
   const idempotencyKey = '75e77d56-4d51-4dfa-93f6-519fcdb48652'
   const receipt = { claim_id: 'claim-7', version: 2, phone: '555-0101', design_token: 'test-design', secret_note: 'fixture note' }
   const login = { environment, resource, mode: 'api' }
   const body = JSON.stringify({ title: 'updated by the worker' })
   const write = { environment, resource, method: fixture.method, path: fixture.path, body, idempotencyKey }
+  worker.events.push(requestEvent(`TEST-WRITE ${fixture.method} ${origin} ${fixture.path} ${environment}`))
   const writes: unknown[] = []
   vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
     expect(options.redirect).toBe('error')
@@ -382,7 +816,6 @@ it.each([
   try {
     const ordinary = { ...worker, id: 'ordinary' }
     expect(await run('login', login, ordinary)).toMatchObject({ ok: true })
-    await expect(run('write', write, ordinary)).rejects.toThrow('Worker')
     await expect(run('write', write)).rejects.toThrow('Sign in')
     expect(await run('login', login)).toMatchObject({ ok: true })
     await expect(run('write', { ...write, path: fixture.forbidden })).rejects.toThrow('not allowed')

@@ -32,6 +32,20 @@ it('projects are linked by stable IDs; common metadata is visible but credential
   await expect(remote.check({ environment: prod, resource: database, action: 'database' }, new AbortController().signal, false)).rejects.toMatchObject({ code: 'resource_not_found' })
 })
 
+it('rejects a Linux host or missing project UUID when a repository summary is requested', async () => {
+  const remote = await setup(), { store } = remote
+  const { revision, environments } = await store.view()
+  const environment = environments.find(env => env.shared)!.id
+  const view = await store.createHost(environment, { revision, host: 'host.example.invalid', name: 'Host', username: 'user', password: 'fixture' })
+  const resource = view.environments.find(env => env.id === environment)!.hosts[0]!.id
+  await expect(remote.findResources({ environment, resource, summary: 'detail' })).rejects.toMatchObject({
+    code: 'project_summary_requires_project',
+    message: expect.stringContaining('project UUID'),
+  })
+  await expect(remote.findResources({ environment, summary: 'overview' })).rejects.toThrow('exact project UUID')
+  expect(await remote.findResources({ environment, resource })).toMatchObject({ resources: [{ id: resource, type: 'linux-host' }] })
+})
+
 it('keeps incoming relationship references when moving a project, but does not start scans on a copy', async () => {
   const { store } = await setup()
   let view = await store.createEnvironment({ revision: 0, name: 'Services' })
