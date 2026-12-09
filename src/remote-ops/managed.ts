@@ -10,7 +10,8 @@ import { checkResource, isWebsiteApiPath, isWebsiteReadPath, openWebsite, type W
   type WebsiteWriteResult } from './resource-checks.ts'
 import { DatabaseSqlSchema, RemoteManagementError, ProbeSchema, TrustSchema, ResourceActionSchema, ResourceLoginSchema, ResourceSearchSchema,
   ResourceSessionReadSchema, ResourceSessionWriteSchema, type ConnectionTest, type HostKeyProbe, type ManagedEnvironment, type ManagedHost,
-  type DatabaseSqlMutation, type ManagedView, type PostgresResource, type TemporaryWebsiteLogin, type WebsiteMode, type WebsiteWriteRequest } from './managed-types.ts'
+  type DatabaseSqlMutation, type DatabaseSqlPlan, type DatabaseSqlRequest, type ManagedView, type PostgresResource, type TemporaryWebsiteLogin,
+  type WebsiteMode, type WebsiteWriteRequest } from './managed-types.ts'
 import { ProjectRefresh, type SummaryRuntime } from './project-refresh.ts'
 import { assertDatabaseStatement, executeTunneledSql } from './database-sql.ts'
 
@@ -37,13 +38,18 @@ interface WebsiteLease extends WebsiteOpening {
 export type WebsiteWriteTarget = Pick<WebsiteWriteRequest, 'method' | 'path'> & {
   environment: ManagedEnvironment; selector: string; origin: string; system: WebsiteSystem
 }
-export type DatabaseWriteTarget = { environment: ManagedEnvironment; database: PostgresResource & { id: string }; request: DatabaseSqlMutation }
+export type DatabaseWriteTarget = { environment: ManagedEnvironment; database: PostgresResource & { id: string }; request: DatabaseSqlMutation; revision: number }
 
 function selectEnvironment(view: ManagedView, selector: string): ManagedEnvironment {
   const key = normalizeName(selector)
   const environment = view.environments.find(item => [item.id, item.name, ...item.aliases].some(value => normalizeName(value) === key))
   if (!environment) throw new RemoteManagementError(404, 'remote/not-found', 'Remote environment not found; create it in the environment management page')
   return environment
+}
+
+function requireTrustedFingerprint(host: ManagedHost): string {
+  if (!host.hostKeyFingerprint) throw new RemoteManagementError(400, 'remote/untrusted', 'SSH host fingerprint is not trusted')
+  return host.hostKeyFingerprint
 }
 
 function registeredInProduction(view: ManagedView, origin: string): boolean {
@@ -136,8 +142,7 @@ export class ManagedRemoteOps {
     return { configured: true, source: 'managed', readOnly: true, environments: view.environments.map(environment => ({
       id: environment.id, label: environment.name, aliases: environment.aliases, production: environment.production,
       ...(environment.shared && { shared: true }),
-      servers: environment.hosts.map(host => ({ id: host.id, label: host.name, trusted: !!host.hostKeyFingerprint,
-        projects: host.projects.map(project => ({ id: project.id, ...(project.label ? { label: project.label } : {}) })) })),
+      servers: environment.hosts.map(host => ({ id: host.id, label: host.name, trusted: !!host.hostKeyFingerprint })),
     })) }
   }
   async findResources(input: unknown) {
@@ -157,7 +162,7 @@ export class ManagedRemoteOps {
       }))
     const resources = [
       ...environment.hosts.map(host => ({ id: host.id, name: host.name, type: 'linux-host' as const, notes: host.notes ?? '',
-        trusted: !!host.hostKeyFingerprint, projects: host.projects.map(project => project.id) })),
+        trusted: !!host.hostKeyFingerprint })),
       ...(environment.resources ?? []).map(resource => resource.type === 'postgresql'
         ? { id: resource.id, name: resource.name, type: resource.type, notes: resource.notes, allowWorker: resource.allowWorker,
             host: resource.host, port: resource.port, database: resource.database }
@@ -200,10 +205,8 @@ export class ManagedRemoteOps {
       return checkResource(resource, password, request.action, this.browserExecutable, active)
     })
   }
-  async databaseSql(input: unknown, signal: AbortSignal, authorizeWrite: (target: DatabaseWriteTarget, signal: AbortSignal) => Promise<boolean>,
-    productionSql: boolean, liveWorker?: () => boolean) {
-    const request = DatabaseSqlSchema.parse(input)
-    assertDatabaseStatement(request)
+  private async databaseRoute(request: DatabaseSqlRequest | DatabaseSqlPlan, productionSql: boolean, liveWorker?: () => boolean) {
+    assertDatabaseStatement(request.mode === 'plan' ? { ...request, mode: 'write' } : request)
     const view = await this.store.view()
     const environment = selectEnvironment(view, request.environment)
     const database = environment.resources?.find(resource => resource.id === request.resource)
@@ -214,29 +217,46 @@ export class ManagedRemoteOps {
     if ((!environment.production && view.environments.some(item => item.production && item.resources?.some(resource =>
       resource.type === 'postgresql' && normalizeName(resource.host) === normalizeName(database.host)
       && resource.port === database.port && resource.database === database.database)))
-      || (environment.production && (!productionSql || request.mode === 'read'))) {
-      throw new RemoteManagementError(400, 'resource_not_allowed', 'SQL execution is not enabled for this production database or route.')
+      || (environment.production && (!productionSql || request.mode === 'read')) || (request.mode === 'plan' && !environment.production)) {
+      throw new RemoteManagementError(400, 'resource_not_allowed', 'SQL execution or planning is not enabled for this database or route.')
     }
-    const requireAccess = async (active: AbortSignal) => {
+    const requireWorker = () => {
       if (liveWorker && (!liveWorker() || !database.allowWorker)) {
         throw new RemoteManagementError(400, 'resource_not_allowed', 'The Worker needs an open ticket and permission to use this database.')
       }
-      if (request.mode !== 'read' && !await authorizeWrite({ environment, database, request }, active)) {
+    }
+    return { environment, database, host, revision: view.revision, requireWorker }
+  }
+
+  async productionSqlPlan(request: DatabaseSqlPlan, liveWorker?: () => boolean) {
+    const { environment, database, host, revision, requireWorker } = await this.databaseRoute(request, true, liveWorker)
+    requireWorker()
+    requireTrustedFingerprint(host)
+    return { environmentId: environment.id, environment: environment.name, database: database.database,
+      resource: database.id, host: host.name, revision }
+  }
+
+  async databaseSql(input: unknown, signal: AbortSignal, authorizeWrite: (target: DatabaseWriteTarget, signal: AbortSignal) => Promise<boolean>,
+    productionSql: boolean, liveWorker?: () => boolean) {
+    const request = DatabaseSqlSchema.parse(input)
+    const { environment, database, host, revision, requireWorker } = await this.databaseRoute(request, productionSql, liveWorker)
+    const requireAccess = async (active: AbortSignal) => {
+      requireWorker()
+      if (request.mode !== 'read' && !await authorizeWrite({ environment, database, request, revision }, active)) {
         throw new RemoteManagementError(400, 'database_write_not_authorized', environment.production
-          ? 'The production owner must send an explicit command naming the environment, database and exact row count, followed by the exact SQL in a fenced sql block.'
+          ? 'Prepare a production SQL plan and have the owner confirm the same plan ID and action in this conversation.'
           : 'The original requester must authorize SQL changes on this test database. If the same backfill was already authorized, continue it in the original conversation.')
       }
     }
     await requireAccess(this.signal(signal))
-    const fingerprint = host.hostKeyFingerprint
-    if (!fingerprint) throw new RemoteManagementError(400, 'remote/untrusted', 'SSH host fingerprint is not trusted')
+    const fingerprint = requireTrustedFingerprint(host)
     const linked = AbortSignal.any([this.signal(signal), AbortSignal.timeout(LIMITS.timeoutMs)])
     return this.runner.withSlot(linked, async active => {
-      const { host: verified, revision: _, ...sshSecret } = await this.store.credentials(environment.id, host.id, view.revision)
-      const { password } = await this.store.resourceCredentials(environment.id, database.id, view.revision, liveWorker !== undefined,
+      const { host: verified, revision: _, ...sshSecret } = await this.store.credentials(environment.id, host.id, revision)
+      const { password } = await this.store.resourceCredentials(environment.id, database.id, revision, liveWorker !== undefined,
         environment.production ? 'production-sql' : undefined)
       const beforeOperation = async () => {
-        if ((await this.store.view()).revision !== view.revision) throw new RemoteManagementError(409, 'remote/conflict', 'Configuration changed; SQL was not committed.')
+        if ((await this.store.view()).revision !== revision) throw new RemoteManagementError(409, 'remote/conflict', 'Configuration changed; SQL was not committed.')
         await requireAccess(active)
       }
       return withManagedSshForward({ host: verified.host, port: verified.port, username: verified.username,
@@ -384,7 +404,7 @@ export class ManagedRemoteOps {
     if (!environment.hosts.length) throw new RemoteManagementError(400, 'remote/empty', 'This environment has no hosts')
     const inventory: Inventory = InventorySchema.parse({ version: 1, environments: [{ id: environment.id, label: environment.name,
       aliases: environment.aliases, production: environment.production, servers: environment.hosts.map(host => ({ id: host.id,
-        label: host.name, host: host.host, port: host.port, user: host.username, projects: host.projects })) }] })
+        label: host.name, host: host.host, port: host.port, user: host.username })) }] })
     const targets = planInspection(inventory, request)
     // Check every selected trust state and command before starting any connection.
     for (const target of targets) {

@@ -32,7 +32,9 @@ const SecretSchema = z.object({
 }).strict()
 const StoredHostSchema = HostWriteSchema.omit({ revision: true, password: true, privateKey: true, passphrase: true }).extend({
   id: z.string().uuid(), auth: HostAuthSchema, hostKeyFingerprint: FingerprintSchema.nullable(), secret: SecretSchema,
-}).strict()
+  // Stored hosts keep their credentials and trust; retire Compose settings on the next normal save.
+  projects: z.unknown().optional(),
+}).strict().transform(({ projects: _, ...host }) => host)
 const resourceSecret = { id: z.uuid(), secret: SecretSchema }
 const StoredResourceSchema = z.union([
   PostgresResourceSchema.extend(resourceSecret),
@@ -75,7 +77,7 @@ function findHost(state: State, environmentId: string, hostId: string): StoredHo
   if (!host) throw new RemoteManagementError(404, 'host_not_found', 'Remote host was not found.')
   return host
 }
-function assertCollections({ environments }: { environments: (Omit<PortableEnvironment, 'hosts'> & { hosts: Pick<StoredHost, 'id' | 'projects'>[] })[] }): void {
+function assertCollections({ environments }: { environments: (Omit<PortableEnvironment, 'hosts'> & { hosts: Pick<StoredHost, 'id'>[] })[] }): void {
   const environmentNames = new Set<string>()
   const resourceIds = new Set<string>()
   const projectIds = new Set<string>()
@@ -99,12 +101,6 @@ function assertCollections({ environments }: { environments: (Omit<PortableEnvir
       const hostId = normalizeName(host.id)
       if (resourceIds.has(hostId)) throw invalid()
       resourceIds.add(hostId)
-      const projects = new Set<string>()
-      for (const project of host.projects) {
-        const id = normalizeName(project.id)
-        if (projects.has(id)) throw new RemoteManagementError(400, 'duplicate_project', 'Project identifiers must be unique on each host.')
-        projects.add(id)
-      }
     }
   }
   for (const relation of relations) {
@@ -115,7 +111,7 @@ function assertCollections({ environments }: { environments: (Omit<PortableEnvir
 }
 function hostView(host: StoredHost): ManagedHost {
   return { id: host.id, type: 'linux-host', notes: host.notes, name: host.name, host: host.host, port: host.port, username: host.username,
-    auth: host.auth, hasPassword: host.auth === 'password', hostKeyFingerprint: host.hostKeyFingerprint, projects: structuredClone(host.projects) }
+    auth: host.auth, hasPassword: host.auth === 'password', hostKeyFingerprint: host.hostKeyFingerprint }
 }
 function resourceView({ secret: _, ...resource }: StoredResource): ManagedResource {
   return { ...resource, hasPassword: true }

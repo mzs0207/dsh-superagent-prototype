@@ -8,14 +8,7 @@
       "servers": [
         {
           "id": "dev-1",
-          "host": "community-dev",
-          "projects": [
-            {
-              "id": "community",
-              "directory": "/srv/community",
-              "files": ["compose.yml", "compose.dev.yml"]
-            }
-          ]
+          "host": "community-dev"
         }
       ]
     },
@@ -26,14 +19,7 @@
       "servers": [
         {
           "id": "test-1",
-          "host": "community-test",
-          "projects": [
-            {
-              "id": "community",
-              "directory": "/srv/community",
-              "files": ["docker-compose-test.yml"]
-            }
-          ]
+          "host": "community-test"
         }
       ]
     },
@@ -45,27 +31,11 @@
       "servers": [
         {
           "id": "prod-1",
-          "host": "community-prod-1",
-          "projects": [
-            {
-              "id": "community",
-              "directory": "/opt/community",
-              "files": ["docker-compose-prod.yml"],
-              "projectName": "community"
-            }
-          ]
+          "host": "community-prod-1"
         },
         {
           "id": "prod-2",
-          "host": "community-prod-2",
-          "projects": [
-            {
-              "id": "community",
-              "directory": "/opt/community",
-              "files": ["docker-compose-prod.yml"],
-              "projectName": "community"
-            }
-          ]
+          "host": "community-prod-2"
         }
       ]
     },
@@ -76,15 +46,7 @@
       "servers": [
         {
           "id": "dev-v2-1",
-          "host": "community-dev-v2",
-          "projects": [
-            {
-              "id": "community",
-              "directory": "/srv/community-v2",
-              "files": ["compose.yml"],
-              "profiles": ["backend"]
-            }
-          ]
+          "host": "community-dev-v2"
         }
       ]
     }

@@ -166,7 +166,7 @@ export class RemoteOps {
         }
       } finally { release() }
       results.push({ environment: target.environment.id, production: target.environment.production ?? false, server: target.server.id,
-        ...(target.project ? { project: target.project.id } : {}), action: request.action, ...result })
+        ...(request.container && { container: request.container }), action: request.action, ...result })
       // Never continue fan-out after cancellation, including a transport's own cancellation result.
       if (signal.aborted || result.cancelled) break
     }

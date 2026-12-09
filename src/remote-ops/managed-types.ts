@@ -1,7 +1,6 @@
 /** Shared public management contract. Browser code must import types only: never bundle vault/SSH code. */
 import { z } from 'zod'
 import { isIP } from 'node:net'
-import { ProjectSchema } from './inventory.ts'
 import { isWebsiteAddress, MAX_PRIVATE_KEY_LENGTH, WEBSITE_SYSTEMS } from './api.ts'
 import { CATALOG_TYPES, type CatalogResource } from './catalog-types.ts'
 
@@ -50,13 +49,17 @@ export const ResourceSearchSchema = z.object({ environment: clean(100), type: Re
 export const ResourceActionSchema = z.object({ environment: clean(100), resource: z.uuid(),
   action: z.enum(['database', 'api', 'web']) }).strict()
 const databaseSqlFields = { environment: clean(100), host: z.uuid(), resource: z.uuid(), sql: z.string().trim().min(1).max(65_536) }
+const databaseMutationFields = { ...databaseSqlFields, expectedRows: z.number().int().min(0).max(1_000), verifySql: databaseSqlFields.sql.optional() }
 export const DatabaseSqlSchema = z.discriminatedUnion('mode', [
   z.object({ ...databaseSqlFields, mode: z.literal('read') }).strict(),
-  z.object({ ...databaseSqlFields, mode: z.enum(['preview', 'write']), expectedRows: z.number().int().min(0).max(1_000),
-    verifySql: databaseSqlFields.sql.optional() }).strict(),
+  z.object({ ...databaseMutationFields, mode: z.enum(['preview', 'write']), planId: z.string().regex(/^P[0-9a-f]{12}$/u).optional() }).strict(),
 ])
 export type DatabaseSqlRequest = z.infer<typeof DatabaseSqlSchema>
 export type DatabaseSqlMutation = Exclude<DatabaseSqlRequest, { mode: 'read' }>
+export const DatabaseSqlToolSchema = z.union([
+  DatabaseSqlSchema, z.object({ ...databaseMutationFields, mode: z.literal('plan') }).strict(),
+])
+export type DatabaseSqlPlan = Extract<z.output<typeof DatabaseSqlToolSchema>, { mode: 'plan' }>
 const WebsiteSessionSchema = z.object({ environment: clean(100), resource: z.uuid(), mode: z.enum(['api', 'web']) }).strict()
 const TemporaryWebsiteLoginSchema = z.object({
   system: z.enum(WEBSITE_SYSTEMS), origin: WebsiteOrigin.optional(), username: clean(254), password: PasswordSchema.unwrap().min(1),
@@ -82,8 +85,7 @@ export type SshSecret = { password: string; privateKey?: never; passphrase?: nev
 export const HostWriteSchema = z.object({ revision: RevisionSchema, name: clean(100), host: AddressSchema,
   port: z.number().int().min(1).max(65535).default(22), username: clean(100).regex(/^[A-Za-z0-9_][A-Za-z0-9_.-]*\$?$/),
   auth: HostAuthSchema.optional(), password: PasswordSchema,
-  privateKey: PrivateKeySecretSchema.shape.privateKey.optional(), passphrase: PasswordSchema, notes: NotesSchema,
-  projects: z.array(ProjectSchema).max(50).default([]) }).strict()
+  privateKey: PrivateKeySecretSchema.shape.privateKey.optional(), passphrase: PasswordSchema, notes: NotesSchema }).strict()
 export const DeleteSchema = z.object({ revision: RevisionSchema }).strict()
 export const RecordTransferSchema = z.object({ revision: RevisionSchema, destination: z.uuid(), mode: z.enum(['copy', 'move']) }).strict()
 export type RecordTransfer = z.input<typeof RecordTransferSchema>
@@ -95,7 +97,6 @@ export type HostWrite = z.input<typeof HostWriteSchema>
 export type ResourceWrite = z.input<typeof ResourceWriteSchema>
 export type ManagedResource = (z.output<typeof PostgresResourceSchema> | z.output<typeof WebsiteResourceSchema>) & { id: string; hasPassword: true }
 export type ResourceAction = z.infer<typeof ResourceActionSchema>['action']
-export type ManagedProject = z.infer<typeof ProjectSchema>
 export interface ManagedHost {
   id: string
   type?: 'linux-host'
@@ -107,7 +108,6 @@ export interface ManagedHost {
   auth: z.infer<typeof HostAuthSchema>
   hasPassword: boolean
   hostKeyFingerprint: string | null
-  projects: ManagedProject[]
 }
 export interface ManagedEnvironment {
   id: string; name: string; aliases: string[]; production: boolean; shared?: true

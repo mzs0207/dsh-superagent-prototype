@@ -55,7 +55,7 @@ import { HindsightMemory } from './memory.ts'
 import { OptimizationLedger } from './optimization.ts'
 
 // Sources use SourceHost; environment resources also verify live Worker identity here.
-declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & Pick<Runtime, 'masterId' | 'allowsWorkerWrite' | 'workerWriteSource'> } }
+declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & Pick<Runtime, 'masterId' | 'allowsWorkerWrite' | 'workerWriteSource' | 'workerProductionSqlNotice'> } }
 const now = (): string => new Date().toISOString()
 
 /**
@@ -236,6 +236,25 @@ export class Runtime extends Service implements SourceHost {
   }
   /** Resolve only a current Worker relay back to the original text of a person authorized on its Source. */
   workerWriteSource(agent: Agent, requestId: string, productionOwner?: string, sameActorAs?: string): string | undefined {
+    const result = this.workerWriteTrigger(agent, requestId, productionOwner, sameActorAs)
+    if (!result) return undefined
+    const { trigger } = result
+    if (productionOwner) return trigger.text
+    // The Feishu adapter records this prefix only for a real leading mention of our bot.
+    const prefix = trigger.source === 'feishu' ? trigger.meta.leadingBotMention : undefined
+    const text = trigger.text.trimStart()
+    return typeof prefix === 'string' && text.startsWith(prefix) ? text.slice(prefix.length).trimStart() : text
+  }
+  /** Deliver the plugin-generated plan only to the bound owner's verified private thread. */
+  workerProductionSqlNotice(agent: Agent, requestId: string, owner: string, planId: string, text: string): boolean {
+    if (!owner) return false
+    const result = this.workerWriteTrigger(agent, requestId, owner)
+    const channel = result?.trigger.channel
+    if (!result || channel?.source !== 'feishu' || channel.address.direct !== 'true') return false
+    this.outbox.send({ id: key('production-sql-plan', result.ticket.id, planId), channel, ticketId: result.ticket.id, kind: 'notice', text })
+    return true
+  }
+  private workerWriteTrigger(agent: Agent, requestId: string, productionOwner?: string, sameActorAs?: string) {
     const ticket = this.websiteWorkerTicket(agent)
     const assignment = ticket && runningAssignment(ticket)
     if (!ticket || !assignment) return undefined
@@ -250,18 +269,14 @@ export class Runtime extends Service implements SourceHost {
     const trigger = resolve(requestId)
     if (!trigger?.human || !allowedSender(this.store.settings(), trigger.actor)) return undefined
     if (sameActorAs) {
-      const actor = resolve(sameActorAs)?.actor
-      if (actor?.source !== trigger.actor.source || actor.id !== trigger.actor.id) return undefined
+      const previous = resolve(sameActorAs)
+      if (!previous || previous.actor.source !== trigger.actor.source || previous.actor.id !== trigger.actor.id
+        || (productionOwner && previous.threads[0]?.id !== trigger.threads[0]?.id)) return undefined
     }
-    if (productionOwner) {
-      return ticket.mandate.strength === 'explicit' && trigger.source === 'feishu' && trigger.actor.source === 'feishu'
-        && trigger.actor.id === productionOwner && trigger.addressed === 'direct' && trigger.meta.direct === true
-        && trigger.meta.livePlainText === true ? trigger.text : undefined
-    }
-    // The Feishu adapter records this prefix only for a real leading mention of our bot.
-    const prefix = trigger.source === 'feishu' ? trigger.meta.leadingBotMention : undefined
-    const text = trigger.text.trimStart()
-    return typeof prefix === 'string' && text.startsWith(prefix) ? text.slice(prefix.length).trimStart() : text
+    if (productionOwner && !(ticket.mandate.strength === 'explicit' && trigger.source === 'feishu' && trigger.actor.source === 'feishu'
+      && trigger.actor.id === productionOwner && trigger.addressed === 'direct' && trigger.meta.direct === true
+      && trigger.meta.livePlainText === true)) return undefined
+    return { ticket, trigger }
   }
   private websiteWorkerTicket(agent: Agent): Ticket | undefined {
     if (this.closingFlag || agent.session.header.parentSession !== undefined || this.ctx.agents.get(agent.id) !== agent) return undefined

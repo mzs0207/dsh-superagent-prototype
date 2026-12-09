@@ -10,16 +10,13 @@ const text = (max: number) => z.string().min(1).max(max)
   .refine(value => !controls.test(value), 'Control characters are not allowed')
   .refine(value => value.trim().length > 0, 'A nonempty value is required')
 
-/** Normalize human-facing selectors, not paths, hostnames or Compose names. */
+/** Normalize human-facing selectors, not paths or hostnames. */
 export function normalizeName(value: string): string {
   return value.normalize('NFKC').trim().toLowerCase()
 }
 
 const NameSchema = text(200).transform(value => value.trim())
 const PathSchema = text(4096)
-const RemoteDirectorySchema = PathSchema.refine(value => value.startsWith('/'), 'A remote absolute POSIX directory is required')
-const ComposeFileSchema = PathSchema.refine(value => value !== '-' && !/^(?:[A-Za-z][A-Za-z0-9+.-]*:|git@)/.test(value),
-  'Compose files must be filesystem paths, not stdin or URLs')
 const LocalPathSchema = PathSchema.refine(value => value.startsWith('/') || value.startsWith('~/'),
   'An absolute local path or ~/ is required')
 const HostSchema = text(253).refine(value => /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(value)
@@ -35,15 +32,6 @@ function uniqueIds(rows: { id: string }[], ctx: z.RefinementCtx, path: (string |
   })
 }
 
-export const ProjectSchema = z.object({
-  id: NameSchema,
-  label: NameSchema.optional(),
-  directory: RemoteDirectorySchema,
-  files: z.array(ComposeFileSchema).max(100).optional(),
-  projectName: z.string().min(1).max(200).regex(/^[a-z0-9][a-z0-9_-]*$/).optional(),
-  profiles: z.array(z.string().min(1).max(200).regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/)).max(100).optional(),
-}).strict()
-
 const ServerSchema = z.object({
   id: NameSchema,
   label: NameSchema.optional(),
@@ -52,8 +40,9 @@ const ServerSchema = z.object({
   user: z.string().min(1).max(200).regex(/^[A-Za-z0-9_][A-Za-z0-9_.-]*\$?$/).optional(),
   identityFile: LocalPathSchema.optional(),
   sudo: z.boolean().optional(),
-  projects: z.array(ProjectSchema).max(1000),
-}).strict().superRefine((server, ctx) => uniqueIds(server.projects, ctx, ['projects']))
+  // Accept old inventory files without using or exposing their Compose settings.
+  projects: z.unknown().optional(),
+}).strict().transform(({ projects: _, ...server }) => server)
 
 const EnvironmentSchema = z.object({
   id: NameSchema,
@@ -86,7 +75,6 @@ export const InventorySchema = z.object({
 export type Inventory = z.infer<typeof InventorySchema>
 export type Environment = Inventory['environments'][number]
 export type Server = Environment['servers'][number]
-export type Project = Server['projects'][number]
 
 /** Reopen each time; bound the actual read as well as the initial stat (files can grow). */
 export async function readInventory(path: string): Promise<Inventory> {
@@ -125,10 +113,6 @@ export function inventoryView(inventory: Inventory) {
       servers: environment.servers.map(server => ({
         id: server.id,
         ...(server.label === undefined ? {} : { label: server.label }),
-        projects: server.projects.map(project => ({
-          id: project.id,
-          ...(project.label === undefined ? {} : { label: project.label }),
-        })),
       })),
     })),
   }

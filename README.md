@@ -10,7 +10,7 @@ Repository hosting defaults to **Automatic**: configure GitHub **or** GitLab, no
 
 Optional [ZenTao intake](docs/006-deployment.md#zentao-assigned-bugs-optional) handles assigned bugs through reproduction, verified repair, a `develop` MR merge, fix-only cherry-pick to `test`, Jenkins deployment and live verification. Blocked or nonexistent bugs receive an evidence note and remain paused until an operator retries. Other Sources retain their existing merge policy.
 
-Optional [multi-environment SSH / Docker Compose diagnostics](docs/010-remote-ops.md): group Linux servers under arbitrary environments (including development V2), configure multiple Compose projects, and collect bounded status/log/resource evidence per server with a native read-only DSH plugin. Includes an **Environments & hosts** UI with password-only SSH, encrypted credential storage, explicit host-fingerprint trust and connection tests; legacy inventories retain OpenSSH config/key/agent support. Complements existing interactive SSH plugins without switching the current workspace.
+Optional [multi-environment SSH / Docker diagnostics](docs/010-remote-ops.md): group Linux hosts under named environments and collect bounded container, log and resource output using read-only commands. **Environment Resources** manages encrypted SSH credentials, explicit host-fingerprint trust and connection tests. No Compose configuration is required; legacy inventories retain OpenSSH support.
 
 Mobile access is separate: install and configure [dsh-mobile-plugin](https://github.com/WNLUO/dsh-mobile-plugin) in DeepSeek Harness. This repository does not ship a mobile gateway or Android app.
 
@@ -37,7 +37,7 @@ Read the numbered documents in order; each builds only on the ones before it.
 - [006 Deployment](docs/006-deployment.md): manual setup, configuration, upgrades and troubleshooting
 - [007 Architecture](docs/007-architecture.md)
 - [008 Cookbook](docs/008-cookbook.md): adding a Source
-- [010 Remote diagnostics](docs/010-remote-ops.md): environment/server/Compose inventory, SSH setup, fixed read-only tools and production boundaries
+- [010 Remote diagnostics](docs/010-remote-ops.md): environment and host records, SSH setup, fixed read-only Docker commands and production boundaries
 
 ## Development
 

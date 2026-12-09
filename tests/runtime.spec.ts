@@ -11,6 +11,8 @@ import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { apply as remoteApply, Config as RemoteConfig } from '../src/remote-ops/index.ts'
 import { ManagedStore } from '../src/remote-ops/managed-store.ts'
+import * as managedSsh from '../src/remote-ops/managed-ssh.ts'
+import { RemoteManagementError } from '../src/remote-ops/managed-types.ts'
 import { Runtime } from '../src/app/runtime.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
@@ -1647,9 +1649,9 @@ it.each([
   { chat_type: 'p2p', message_type: 'merge_forward', result: false },
   { chat_type: 'p2p', message_type: 'text', is_forward: true, result: false },
   { chat_type: 'p2p', message_type: 'text', type: '', result: false },
-] as const)('only uses an original bound Feishu private text for production: %j', async ({ result, ...event }) => {
+] as const)('only stages a production plan from live owner text and confirms it by reply in the same Worker: %j', async ({ result, ...event }) => {
   const sql = 'UPDATE items SET cover = NULL WHERE id = 7'
-  const raw = `值班已确认，请把下面的修复原样落库。目标是生产V2的 user_db，影响 1 条记录。\n\n\`\`\`sql\n${sql}\n\`\`\``
+  const raw = '修复生产 V2 缺失的作品封面'
   const trigger = feishu('61', raw, { type: 'im.message.receive_v1', ...event, mentions: event.chat_type === 'group' ? [{ id: 'ou_bot' }] : [] })
   const { ticket, sessionId } = await acceptedTicket(trigger)
   await runtime.idle()
@@ -1660,7 +1662,7 @@ it.each([
   const journal = Session.create(SessionId(sessionId))
   const relayed = worker.inbox.nextTurn.find(message => message.id === id)
   expect(relayed).toBeDefined()
-  Object.assign(worker, { session: journal, model: { current: () => ({ provider: 'fixture', model: 'fixture' }) } })
+  Object.assign(worker, { session: journal })
   const stateDir = join(directory, 'environment-resources'), store = new ManagedStore(stateDir)
   let view = await store.createEnvironment({ revision: 0, name: '生产V2', production: true })
   const environment = view.environments[0]!.id
@@ -1669,11 +1671,7 @@ it.each([
   view = await store.saveResource(environment, undefined, { revision: view.revision, type: 'postgresql',
     name: 'fixture', database: 'user_db', host: 'fixture.invalid', username: 'fixture', password: 'fixture', allowWorker: true })
   let execute!: (args: unknown, execution: unknown) => Promise<unknown>, dispose!: () => Promise<void>
-  const stream = vi.fn(async function* () {
-    yield { type: 'text-delta', text: '{"intent":"write"}' }
-    yield { type: 'finish', reason: { kind: 'stop' } }
-  })
-  remoteApply({ get: (name: string) => name === 'orchestrator' ? runtime : name === 'llm' ? { stream } : undefined,
+  remoteApply({ get: (name: string) => name === 'orchestrator' ? runtime : undefined,
     on: () => () => {}, effect: (start: () => () => Promise<void>) => { dispose = start() },
     tools: { register: (tool: { name: string; execute: typeof execute }) => {
       if (tool.name === 'remote_ops_resource_sql') execute = tool.execute
@@ -1682,10 +1680,40 @@ it.each([
   try {
     journal.append('turn/start', { turn: 1 })
     journal.append('user/message', JSON.parse(JSON.stringify(relayed)), { surfaceOp: 'append' })
-    const args = { environment, host, resource: view.environments[0]!.resources![0]!.id, sql, mode: 'write', expectedRows: 1 }
-    await expect(execute(args, { agent: worker, signal: AbortSignal.timeout(5000) }))
-      .rejects.toMatchObject({ code: result ? 'remote/untrusted' : 'database_write_not_authorized' })
-    expect(stream).toHaveBeenCalledTimes(result ? 1 : 0)
+    const args = { environment, host, resource: view.environments[0]!.resources![0]!.id, sql, mode: 'plan', expectedRows: 1 }
+    const call = (request: object) => execute(request, { agent: worker, signal: AbortSignal.timeout(5000) })
+    if (!result) {
+      await expect(call(args)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+      expect(vi.mocked(Commands.prototype.lark).mock.calls.flatMap(([a]) => a)).not.toContainEqual(expect.stringContaining(sql))
+    } else {
+      await expect(call(args)).rejects.toMatchObject({ code: 'remote/untrusted' })
+      await runtime.sendReplies()
+      expect(vi.mocked(Commands.prototype.lark).mock.calls.flatMap(([a]) => a)).not.toContainEqual(expect.stringContaining(sql))
+      await store.trustHost(environment, host, view.revision, `SHA256:${'A'.repeat(43)}`)
+      const forward = vi.spyOn(managedSsh, 'withManagedSshForward').mockRejectedValue(
+        new RemoteManagementError(400, 'ssh_connect_failed', 'Fixture SSH connection failed'))
+      const plan = await call(args) as { planId: string; commands: { write: string } }
+      await runtime.sendReplies()
+      expect(vi.mocked(Commands.prototype.lark).mock.calls.map(([a]) => a)).toContainEqual(expect.arrayContaining([
+        '--reply-in-thread', '--message-id', 'om_61', expect.stringContaining(sql),
+      ]))
+      const request = { ...args, mode: 'write', planId: plan.planId }
+      await expect(call(request)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+      const confirmation = feishu('62', plan.commands.write, {
+        chat_type: 'p2p', type: 'im.message.receive_v1', message_type: 'text', mentions: [], root_id: 'om_61',
+      })
+      await receive(confirmation)
+      const input = runtime.store.tickets.get(ticket.id)!.inputs.find(item => item.kind === 'trigger' && item.triggerId === confirmation.id)!
+      expect(input).toMatchObject({ deliveredTo: expect.any(String) })
+      const reply = [...worker.inbox.nextTurn, ...worker.inbox.nextStep].find(m => m.id === runtime.sessions.promptedId(input.id))
+      expect(reply).toBeDefined()
+      journal.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+      journal.append('turn/start', { turn: 2 })
+      journal.append('user/message', JSON.parse(JSON.stringify(reply)), { surfaceOp: 'append' })
+      await expect(call(request)).rejects.toMatchObject({ code: 'ssh_connect_failed' })
+      await expect(call(request)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+      expect(forward).toHaveBeenCalledTimes(1)
+    }
   } finally { await dispose() }
   runtime.engine.stopTicket(ticket.id)
   expect(runtime.workerWriteSource(worker, id, MEMBER)).toBeUndefined()

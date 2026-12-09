@@ -1,6 +1,6 @@
 /** Environment inventory management; credential inputs are cleared on submission or unmount. */
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type FormEvent } from 'react'
-import type { ConnectionTest, HostKeyProbe, HostWrite, ManagedEnvironment, ManagedHost, ManagedProject, ManagedResource,
+import type { ConnectionTest, HostKeyProbe, HostWrite, ManagedEnvironment, ManagedHost, ManagedResource,
   ManagedView, RecordTransfer, ResourceAction, ResourceWrite } from './managed-types.ts'
 import { Button, Icon, Input, Tag } from '../client/controls.tsx'
 import { Field, Fields } from '../client/settings-kit.tsx'
@@ -130,13 +130,6 @@ function EnvironmentEditor({ environment, revision, actions, onCancel }: {
   </form>
 }
 
-type ProjectDraft = Omit<ManagedProject, 'files' | 'profiles'> & { files: string; profiles: string }
-const projectDraft = (project: ManagedProject): ProjectDraft => ({ ...project, files: project.files?.join('\n') ?? '',
-  profiles: project.profiles?.join('\n') ?? '' })
-const projectWrite = ({ files, profiles, projectName, ...project }: ProjectDraft): ManagedProject => ({ ...project,
-  ...lines(files).length ? { files: lines(files) } : {}, ...projectName ? { projectName } : {},
-  ...lines(profiles).length ? { profiles: lines(profiles) } : {} })
-
 function PrivateKeyFields({ id, label, required }: { id?: string; label?: string; required: boolean }) {
   const t = useContext(Language)
   const fields = useRef<HTMLDivElement>(null)
@@ -165,15 +158,12 @@ function HostEditor({ host, environment, revision, actions, onCancel }: {
   const [port, setPort] = useState(String(host?.port ?? 22))
   const [username, setUsername] = useState(host?.username ?? '')
   const [auth, setAuth] = useState<ManagedHost['auth']>(host?.auth ?? 'password')
-  const [projects, setProjects] = useState(() => host?.projects.map(projectDraft) ?? [])
   const form = useRef<HTMLFormElement>(null)
   useEffect(() => {
     const input = form.current?.querySelector<HTMLInputElement>('input[name="password"]')
     return () => { if (input) { input.value = ''; input.defaultValue = '' } }
   }, [auth])
   const needsCredential = host?.auth !== auth
-  const setProject = (index: number, change: Partial<ProjectDraft>) => setProjects(previous => previous.map((project, at) => at === index
-    ? { ...project, ...change } : project))
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (actions.disabled) return
@@ -185,7 +175,7 @@ function HostEditor({ host, environment, revision, actions, onCancel }: {
     if (needsCredential && !(auth === 'password' ? password : privateKey)) return
     const body: HostWrite = { revision, name, host: address, port: Number(port), username, auth,
       ...(notes || host?.notes ? { notes } : {}), ...(password && { password }), ...(privateKey && { privateKey }),
-      ...(passphrase && { passphrase }), projects: projects.map(projectWrite) }
+      ...(passphrase && { passphrase }) }
     // Clear only credentials; non-secret fields must survive a rejected request.
     form.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[name="password"], [name="privateKey"], [name="passphrase"]')
       .forEach(input => { input.value = '' })
@@ -217,29 +207,6 @@ function HostEditor({ host, environment, revision, actions, onCancel }: {
       <Field label={t('remoteNotes')} note={t('remoteNotesHint')}><textarea className="dt-textarea" maxLength={2000}
         value={notes} onChange={event => setNotes(event.target.value)} /></Field>
       <Hint>{t('remoteCredentialHint')}</Hint>
-      <Section title={t('remoteProjects')} count={projects.length} action={<Button size="sm" icon={<Icon name="plus" />}
-        onClick={() => setProjects(previous => [...previous, { id: '', directory: '', files: '', profiles: '' }])}>{t('remoteAddProject')}</Button>}>
-        <Hint>{t('remoteProjectsHint')}</Hint>
-        {projects.map((project, index) => <div key={index} className="dt-card dt-remote-project">
-          <div className="dt-subhead"><span>{t('remoteProjectNumber', { number: index + 1 })}</span>
-            <Button size="sm" icon={<Icon name="trash" size={14} />} aria-label={t('remoteRemoveProject', { number: index + 1 })}
-              onClick={() => setProjects(previous => previous.filter((_, at) => at !== index))}>{t('remove')}</Button></div>
-          <div className="dt-grid3">
-            <Field label={t('remoteProjectId')}><Input required value={project.id} onChange={event => setProject(index,
-              { id: event.target.value })} /></Field>
-            <Field label={t('remoteProjectDirectory')}><Input required value={project.directory} spellCheck={false}
-              onChange={event => setProject(index, { directory: event.target.value })} /></Field>
-            <Field label={t('remoteProjectFiles')} note={t('remoteOnePerLine')}><textarea className="dt-textarea" rows={2} value={project.files}
-              onChange={event => setProject(index, { files: event.target.value })} /></Field>
-          </div>
-          <details><summary>{t('remoteAdvanced')}</summary><div className="dt-remote-advanced">
-            <Field label={t('remoteProjectName')}><Input value={project.projectName ?? ''} onChange={event => setProject(index,
-              { projectName: event.target.value })} /></Field>
-            <Field label={t('remoteProjectProfiles')} note={t('remoteOnePerLine')}><textarea className="dt-textarea" rows={2}
-              value={project.profiles} onChange={event => setProject(index, { profiles: event.target.value })} /></Field>
-          </div></details>
-        </div>)}
-      </Section>
       <div className="dt-actions"><Button type="submit" variant="primary">{t('save')}</Button><Button onClick={onCancel}>{t('cancel')}</Button></div>
     </Fields>
   </form>
@@ -321,12 +288,6 @@ function HostCard({ host, environment, revision, actions, onEdit, onTransfer }: 
     {error && <p className="dt-error" role="alert">{error}</p>}
     {result && <p className={result.ok === true ? 'dt-hint' : 'dt-error'} role="status">{t(result.ok === true
       ? 'remoteTestOk' : 'remoteTestFailed', { duration: result.durationMs })}</p>}
-    <Section title={t('remoteProjects')} count={host.projects.length}>
-      {host.projects.length ? <ul className="dt-plain-list">{host.projects.map(project => <li key={project.id}>
-        <strong>{project.label ?? project.id}</strong><span className="dt-mono"> · {project.directory}</span>
-        {!!project.files?.length && <div className="dt-hint dt-mono">{project.files.join(' · ')}</div>}
-      </li>)}</ul> : <Hint>{t('remoteNoProjects')}</Hint>}
-    </Section>
   </article>
 }
 

@@ -446,7 +446,7 @@ The independent remote-ops tool plugin preserves legacy inventoryFile/OpenSSH mo
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 | `src/remote-ops/index.ts` | Independent DSH plugin: locks the managed vault, registers its management page and read-only tools, drains work before releasing the lock |
-| `src/remote-ops/inventory.ts` | Bounded, dynamically read JSON environment/server/Compose inventory; strict schemas, normalized exact selectors and credential-free discovery |
+| `src/remote-ops/inventory.ts` | Bounded, dynamically read JSON environment/server inventory; strict schemas, normalized exact selectors and credential-free discovery |
 | `src/remote-ops/commands.ts` | All-target preflight, fixed read-only Docker/Linux commands, shell-data quoting and hardened noninteractive OpenSSH argv |
 | `src/remote-ops/runner.ts` | Bounded stdout/stderr, timeout/cancellation/process-group cleanup, shared connection slots for tests/probes/diagnostics, managed transport adapter and per-server evidence without workspace switching |
 | `src/remote-ops/managed-types.ts` | Strict public UI write schemas, password-free environment/host DTOs and non-sensitive errors; browser consumers import types only |
@@ -506,7 +506,7 @@ The Source entries under `src/sources` are built by `tsdown.config.ts` and expor
 | `tests/remote-ops-http.spec.ts` | Same-origin remote CRUD, secret-free GET/errors, trust-token expiry/revision/single-use, managed tools, disconnect/disposal cancellation and vault drain-on-stop |
 | `tests/remote-ops-catalog.spec.ts` | Shared scope, stable cross-environment project links, referential integrity and atomic credential-free portability |
 | `tests/remote-ops-repository.spec.ts` | Real Git fixtures for full scans, commit-diff updates and reusable unchanged layers |
-| `tests/panel-remote.spec.tsx` | Environment and host CRUD, optional Compose projects, password clearing/non-persistence, CAS conflict, fingerprint confirmation, actual connection status and response isolation |
+| `tests/panel-remote.spec.tsx` | Environment and host CRUD, password clearing/non-persistence, CAS conflict, fingerprint confirmation, actual connection status and response isolation |
 | `tests/conversations.spec.ts` | Desktop conversation status, result acknowledgements and Feishu task context, retired gateway route rejection, and ticket-engine stopping |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |

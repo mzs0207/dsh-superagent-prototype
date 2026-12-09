@@ -6,8 +6,8 @@ import { EnvironmentWriteSchema, HostWriteSchema, PostgresResourceSchema, Privat
 
 const id = { id: z.uuid() }
 const PortableHost = HostWriteSchema.omit({ revision: true, password: true, privateKey: true, passphrase: true }).extend({
-  ...id, auth: z.literal('private-key').optional(),
-})
+  ...id, auth: z.literal('private-key').optional(), projects: z.unknown().optional(),
+}).transform(({ projects: _, ...host }) => host)
 const PortableResource = z.discriminatedUnion('type', [PostgresResourceSchema.omit({ allowWorker: true }).extend(id),
   z.object(WebsiteResourceSchema.shape).omit({ allowWorker: true, communityTermsAccepted: true }).extend(id).strict()
     .refine(({ id: _, ...fields }) => WebsiteResourceSchema.safeParse(fields).success),

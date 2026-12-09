@@ -22,7 +22,7 @@ const FINGERPRINT = `SHA256:${'a'.repeat(43)}`
 const shared = { id: SHARED_ENVIRONMENT, name: '公用环境', aliases: [], production: false, shared: true, hosts: [] }
 const hostInput = (revision: number, overrides: Partial<HostWrite> = {}): HostWrite => ({
   revision, name: '诊断节点', host: 'app.example.invalid', username: 'diagnostic', password: PASSWORD,
-  projects: [{ id: 'community', label: '社区', directory: '/srv/community' }], ...overrides,
+  ...overrides,
 })
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'remote-ops-store-'))
@@ -86,7 +86,7 @@ describe('managed remote store CRUD and CAS', () => {
     const { store, directory, view, environmentId, hostId } = await populated()
     const host = view.environments[0]!.hosts[0]!
     expect(host).toMatchObject({ id: hostId, name: '诊断节点', port: 22, username: 'diagnostic', auth: 'password',
-      hasPassword: true, hostKeyFingerprint: null, projects: [{ id: 'community', directory: '/srv/community' }] })
+      hasPassword: true, hostKeyFingerprint: null })
     noSecrets(view)
     noSecrets(await store.view())
     const reopened = new ManagedStore(directory)
@@ -104,7 +104,7 @@ describe('managed remote store CRUD and CAS', () => {
       await failure(store.createHost(id, hostInput(view.revision, { password })), 400, 'password_required')
     }
     for (const overrides of [{ password: `${PASSWORD}\u0000` }, { password: 'x'.repeat(4097) }, { host: PASSWORD },
-      { username: PASSWORD }, { port: 0 }, { projects: [{ id: 'a', directory: 'relative' }] }, { command: PASSWORD }]) {
+      { username: PASSWORD }, { port: 0 }, { projects: [] }, { command: PASSWORD }]) {
       const error = await failure(store.createHost(id, hostInput(view.revision, overrides)), 400, 'invalid_input')
       expect(error.message).toBe('Invalid remote management input.')
     }
@@ -133,11 +133,11 @@ describe('managed remote store CRUD and CAS', () => {
     expect((await store.credentials(environmentId, hostId, view.revision)).password).toBe(opaque)
   })
 
-  it('keeps the host-key pin for name/username/password/project edits but clears it for address or port changes', async () => {
+  it('keeps the host-key pin for name/username/password edits but clears it for address or port changes', async () => {
     const { store, environmentId, hostId, view } = await populated()
     let current = await store.trustHost(environmentId, hostId, view.revision, FINGERPRINT)
     noSecrets(current)
-    current = await store.updateHost(environmentId, hostId, hostInput(current.revision, { username: 'other', name: '改名', password: 'new-fixture', projects: [] }))
+    current = await store.updateHost(environmentId, hostId, hostInput(current.revision, { username: 'other', name: '改名', password: 'new-fixture' }))
     expect(current.environments[0]!.hosts[0]!.hostKeyFingerprint).toBe(FINGERPRINT)
     current = await store.updateHost(environmentId, hostId, hostInput(current.revision, { host: 'other.example.invalid', password: '' }))
     expect(current.environments[0]!.hosts[0]!.hostKeyFingerprint).toBeNull()
@@ -176,13 +176,27 @@ describe('managed remote store CRUD and CAS', () => {
     expect((await store.view()).environments[1]!.name).toBe('任意环境')
   })
 
-  it('enforces normalized project ids per host while allowing the same project on other hosts', async () => {
-    const { store, environmentId, view } = await populated()
-    const duplicate = [{ id: 'app', directory: '/srv/app' }, { id: ' ＡＰＰ ', directory: '/srv/other' }]
-    await failure(store.createHost(environmentId, hostInput(view.revision, { projects: duplicate })), 400, 'duplicate_project')
-    const second = await store.createHost(environmentId, hostInput(view.revision, { name: 'second' }))
-    expect(second.environments[0]!.hosts).toHaveLength(2)
-    expect(new Set(second.environments[0]!.hosts.map(host => host.id)).size).toBe(2)
+  it('ignores old Compose settings on vault read and import without changing SSH trust or ciphertext', async () => {
+    const { store, statePath, directory, environmentId, hostId, view } = await populated()
+    const trusted = await store.trustHost(environmentId, hostId, view.revision, FINGERPRINT)
+    const state = await stored(statePath)
+    const oldProjects = [{ id: 'app', directory: '/srv/app', files: ['compose.yml'] }]
+    const oldHost = state.environments[0].hosts[0]
+    oldHost.projects = oldProjects
+    await rewrite(statePath, state)
+    const reopened = new ManagedStore(directory)
+    const exported = await reopened.exportCatalog()
+    expect(exported.environments[0]!.hosts[0]).not.toHaveProperty('projects')
+    const oldExport = structuredClone(exported)
+    Object.assign(oldExport.environments[0]!.hosts[0]!, { projects: oldProjects })
+    expect(await reopened.previewImport(oldExport)).toMatchObject({ added: 0, passwords: [] })
+    const credentials = await reopened.credentials(environmentId, hostId, trusted.revision)
+    expect(credentials).toMatchObject({ password: PASSWORD, host: { id: hostId, hostKeyFingerprint: FINGERPRINT } })
+    expect(credentials.host).not.toHaveProperty('projects')
+    expect(await stored(statePath)).toEqual(state)
+    await reopened.updateHost(environmentId, hostId, hostInput(trusted.revision, { name: '改名', password: undefined }))
+    const { projects: _retired, ...previous } = oldHost
+    expect((await stored(statePath)).environments[0].hosts[0]).toEqual({ ...previous, name: '改名' })
   })
 
   it('serializes writes, rejects stale CAS, keeps the queue usable after failures and checks credentials revisions', async () => {

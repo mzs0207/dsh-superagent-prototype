@@ -118,14 +118,14 @@ it('returns fixed authentication failure text without the secret or server proto
 })
 it('preserves remote exit status and bounds combined output while draining', async () => {
   const local = await sshServer({ output: 'x'.repeat(4096), code: 7 })
-  const value = await runManagedSsh(local, "'docker' 'compose' 'ps'", signal(), limits)
+  const value = await runManagedSsh(local, "'docker' 'ps'", signal(), limits)
   expect(value).toMatchObject({ ok: false, exitCode: 7, truncated: true })
   expect(Buffer.byteLength(value.stdout) + Buffer.byteLength(value.stderr)).toBe(128)
-  expect(local.commands).toEqual(["'docker' 'compose' 'ps'"])
+  expect(local.commands).toEqual(["'docker' 'ps'"])
 })
 it('terminates timed-out commands and fully closes the connection', async () => {
   const local = await sshServer({ hang: true })
-  const value = await runManagedSsh(local, "'docker' 'compose' 'ps'", signal(), { ...limits, timeoutMs: 300 })
+  const value = await runManagedSsh(local, "'docker' 'ps'", signal(), { ...limits, timeoutMs: 300 })
   expect(value).toMatchObject({ ok: false, timedOut: true })
   expect(value.durationMs).toBeLessThan(2000)
 })

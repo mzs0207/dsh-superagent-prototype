@@ -13,8 +13,8 @@ const result = (extra: Partial<ProcessResult> = {}): ProcessResult => ({ ok: tru
   truncated: false, timedOut: false, cancelled: false, durationMs: 1, ...extra })
 const local = (code: string) => ({ executable: process.execPath, args: ['-e', code] })
 const inventory = () => ({ version: 1, environments: [{ id: 'dev-v2', label: '开发环境V2', aliases: ['开发V2'], servers: [
-  { id: 'web-1', host: 'one.example.invalid', projects: [{ id: 'community', directory: '/opt/community' }] },
-  { id: 'web-2', host: 'two.example.invalid', projects: [{ id: 'community', directory: '/opt/community' }] },
+  { id: 'web-1', host: 'one.example.invalid' },
+  { id: 'web-2', host: 'two.example.invalid' },
 ] }] })
 async function fixture() {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-remote-ops-')); dirs.push(dir)
@@ -81,7 +81,7 @@ it('checks all servers sequentially, labels evidence, preserves a failure and re
   const ops = service(file, transport)
   const value = await ops.inspect({ environment: '开发环境V2', action: 'status' }, new AbortController().signal)
   expect(value).toMatchObject({ ok: false, requestedServers: 2, completedServers: 2, results: [
-    { environment: 'dev-v2', server: 'web-1', project: 'community', exitCode: 255, ok: false },
+    { environment: 'dev-v2', server: 'web-1', exitCode: 255, ok: false },
     { environment: 'dev-v2', server: 'web-2', ok: true },
   ] })
   expect(calls).toHaveLength(2)
@@ -93,12 +93,12 @@ it('checks all servers sequentially, labels evidence, preserves a failure and re
   expect(await ops.inspect({ environment: 'dev-v2', action: 'containers' }, new AbortController().signal)).toMatchObject({ requestedServers: 1 })
   await ops.stop()
 })
-it('validates every target before starting any process', async () => {
-  const file = await fixture(), next = inventory(), transport = vi.fn<Transport>()
-  next.environments[0]!.servers[1]!.projects.push({ id: 'other', directory: '/opt/other' })
-  await writeFile(file, JSON.stringify(next))
+it('rejects an invalid server or Docker request before starting any process', async () => {
+  const file = await fixture(), transport = vi.fn<Transport>()
   const ops = service(file, transport)
-  await expect(ops.inspect({ environment: 'dev-v2', action: 'status' }, new AbortController().signal)).rejects.toThrow()
+  await expect(ops.inspect({ environment: 'dev-v2', server: 'missing', action: 'status' }, new AbortController().signal)).rejects.toThrow()
+  await expect(ops.inspect({ environment: 'dev-v2', action: 'logs' }, new AbortController().signal)).rejects.toThrow()
+  await expect(ops.inspect({ environment: 'dev-v2', action: 'top', container: '--help' }, new AbortController().signal)).rejects.toThrow()
   await expect(ops.inspect({ environment: 'prod', action: 'containers' }, new AbortController().signal)).rejects.toThrow()
   await expect(ops.inspect({ environment: 'dev-v2', action: 'restart' }, new AbortController().signal)).rejects.toThrow()
   expect(transport).not.toHaveBeenCalled()
