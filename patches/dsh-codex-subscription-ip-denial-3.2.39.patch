@@ -1,0 +1,240 @@
+--- a/src/http-failure.js
++++ b/src/http-failure.js
+@@ -2,19 +2,18 @@
+ let logAuthFailure
+ export const setAuthFailureLogger = fn => { logAuthFailure = fn }
+
+-// A 401 means the sign-in is no longer accepted. A 403 can also come from the network
+-// layer in front of ChatGPT (Cloudflare's browser check, a proxy or VPN exit that is
+-// blocked), which says nothing about the sign-in, so look at who answered first.
++// Known access restrictions take precedence over generic 401/403 advice.
+ export const SIGN_IN_RENEW = 'ChatGPT sign-in needs to be renewed'
+ export const ACCESS_DENIED = 'ChatGPT denied this request (HTTP 403). Check account access or contact OpenAI Support; signing in again may not resolve it.'
++export const IP_DENIED = 'Codex rejected the current outbound IP. Retry later or check the approved network route.'
+ export const DEVICE_LIMIT = 'ChatGPT does not allow this paid account on this device. Use another permitted account you own or contact OpenAI Support. Signing out or resetting usage does not clear this restriction.'
+ export const PURCHASE_LIMIT = 'ChatGPT blocked this purchase because too many subscriptions are associated with this card or device. Contact OpenAI Support if this is unexpected.'
+
+-const PUBLIC_ACCESS_MESSAGES = new Set([ACCESS_DENIED, DEVICE_LIMIT, PURCHASE_LIMIT])
++const PUBLIC_ACCESS_MESSAGES = new Set([ACCESS_DENIED, IP_DENIED, DEVICE_LIMIT, PURCHASE_LIMIT])
+ export const isAccessFailureMessage = message => PUBLIC_ACCESS_MESSAGES.has(message)
+ export const isRestrictionFailureMessage = message => message === DEVICE_LIMIT || message === PURCHASE_LIMIT
+
+-// Only wording verified in OpenAI's Help Center / desktop checkout, never inferred wire codes.
++// Match known provider wording; never infer a restriction from an opaque wire code.
+ // https://help.openai.com/en/articles/20001559-understanding-card-and-device-limits-in-chatgpt
+ // Do not surface arbitrary response text (which may contain credentials or personal data).
+ export function restrictionMessage(value) {
+@@ -27,6 +26,7 @@
+   if (typeof text !== 'string') return undefined
+   text = text.trim().replace(/\s+/gu, ' ')
+   if (PUBLIC_ACCESS_MESSAGES.has(text)) return text
++  if (/^Your IP is not authorized to make this request[.!]?$/iu.test(text)) return IP_DENIED
+   if (/^Device limit reached[.!]?$/iu.test(text)) return DEVICE_LIMIT
+   if (/^Too many subscriptions associated with this card or device\. We can[’']t complete this purchase\.$/u.test(text)) return PURCHASE_LIMIT
+   return undefined
+@@ -51,6 +51,9 @@
+   } catch { return undefined }
+   finally { void reader?.cancel().catch(() => {}) }
+ }
++
++export const isCodexIpDenial = async response => response.status === 401 && await responseRestrictionMessage(response) === IP_DENIED
++
+ export const REQUEST_BLOCKED = 'ChatGPT blocked this request before it reached your account (HTTP 403); your sign-in is fine, try again later or check your network, proxy or VPN'
+
+ const CHALLENGE_MARKERS = /just a moment|cf-chl|_cf_chl_opt|attention required|enable javascript and cookies|challenge-platform/iu
+--- a/src/model-retry-hint.js
++++ b/src/model-retry-hint.js
+@@ -1,6 +1,6 @@
+ import { AsyncLocalStorage } from 'node:async_hooks'
+ import * as dshLlm from '@deepseek-ai/dsh-llm'
+-import { restrictionMessage, ACCESS_DENIED, SIGN_IN_RENEW } from './http-failure.js'
++import { restrictionMessage, ACCESS_DENIED, IP_DENIED, SIGN_IN_RENEW } from './http-failure.js'
+
+ // Codex can report overload inside a successful SSE/WebSocket transport. Match
+ // complete messages that explicitly invite a retry.
+@@ -39,7 +39,8 @@
+         ?? (responseStatus === 403 ? ACCESS_DENIED : responseStatus === 401 ? SIGN_IN_RENEW : undefined)
+       if (restriction !== undefined) {
+         const { providerRetryAfterMs: _delay, ...failure } = original
+-        return { ...failure, message: restriction, code: 'AUTH', ...(responseStatus === undefined ? {} : { status: responseStatus }) }
++        return { ...failure, message: restriction, code: restriction === IP_DENIED ? 'CODEX_IP_DENIED' : 'AUTH',
++          ...(responseStatus === undefined ? {} : { status: responseStatus }) }
+       }
+       if (outputStarted || ['ABORTED', 'AUTH', 'INVALID_REQUEST', 'QUOTA', 'ACCOUNT_QUOTA', 'QUOTA_EXCEEDED'].includes(original.code) || (typeof dshLlm.isQuotaExceededError === 'function' && dshLlm.isQuotaExceededError(original.message))) return original
+       const status = responseStatus ?? original.status
+--- a/src/oauth-network.js
++++ b/src/oauth-network.js
+@@ -2,8 +2,10 @@
+ import { createDiagnosticEvents } from './diagnostic-events.js'
+ import { createModelAttempt } from './model-attempt.js'
+ import { diagnosticLog } from './diagnostic-log.js'
++import { isCodexIpDenial } from './http-failure.js'
+ import { request as httpsRequest } from 'node:https'
+ import { AsyncLocalStorage } from 'node:async_hooks'
++import timers from 'node:timers/promises'
+ import { promisify } from 'node:util'
+ import { zstdDecompress } from 'node:zlib'
+
+@@ -16,6 +18,7 @@
+ const CODEX_AUTH_HOST = 'auth.openai.com'
+ const CODEX_SUBSCRIPTION_HOST = 'chatgpt.com'
+ const CODEX_MODEL_SSE_PATH = '/backend-api/codex/responses'
++const CODEX_IP_RETRY_DELAY_MS = 15_000
+ const CODEX_WEBSOCKET_LIMIT_HEADER = 'x-codex-websocket-max-message-bytes'
+ export const CODEX_WEBSOCKET_MESSAGE_TOO_LARGE = 'WebSocket request exceeds the advertised message size limit'
+ const wireBytes = message => {
+@@ -239,9 +242,8 @@
+   const proxyFetch = scopedOptions.fetchThroughProxy ?? fetchThroughProxy
+   const target = new URL(typeof input === 'string' || input instanceof URL ? input : input.url)
+   if (target.protocol !== 'https:' || !allowedHosts.has(target.hostname)) return fetchBeforeScope(input, init)
+-  const dedicatedProxy = target.origin === `https://${CODEX_SUBSCRIPTION_HOST}` && target.pathname === CODEX_MODEL_SSE_PATH
+-    ? scopedOptions.modelSseProxy
+-    : undefined
++  const modelSse = target.origin === `https://${CODEX_SUBSCRIPTION_HOST}` && target.pathname === CODEX_MODEL_SSE_PATH
++  const dedicatedProxy = modelSse ? scopedOptions.modelSseProxy : undefined
+   let route
+   if (dedicatedProxy) {
+     route = { url: normalizeProxy(dedicatedProxy), source: 'model-proxy' }
+@@ -253,14 +255,13 @@
+     }
+     route = await proxy
+   }
+-  const hostModelFetch = scopedOptions.requestFetch && target.origin === `https://${CODEX_SUBSCRIPTION_HOST}`
+-    && target.pathname === CODEX_MODEL_SSE_PATH && !dedicatedProxy
++  const hostModelFetch = scopedOptions.requestFetch && modelSse && !dedicatedProxy
+   if (hostModelFetch || dedicatedProxy) scopedOptions.onModelFetchPath?.(hostModelFetch ? 'host-fetch' : 'dedicated-proxy')
+   scopedOptions.onRoute?.(hostModelFetch ? 'host' : route.source)
+   try { scopedOptions.onTransport?.('sse') } catch {}
+   let response
+   try {
+-    if (scopedOptions.requestFetch && target.origin === `https://${CODEX_SUBSCRIPTION_HOST}` && target.pathname === CODEX_MODEL_SSE_PATH) {
++    if (scopedOptions.requestFetch && modelSse) {
+       const decoded = await uncompressedModelRequest(input, init)
+       if (decoded !== init) scopedOptions.onModelRequestCompression?.('zstd-decoded')
+       init = decoded
+@@ -301,6 +302,17 @@
+     throw error
+   }
+   if (hostModelFetch || dedicatedProxy) scopedOptions.onModelHttpStatus?.(response.status)
++  // Only replay an explicitly rejected model POST before its response reaches the SDK.
++  // Reuse this scope's proxy decision and original replayable body; do not renew credentials.
++  if (scopedOptions.modelAttempt && scopedOptions.requestFetch && modelSse && !scope.ipDenialRetried
++      && !(input instanceof Request) && init?.method?.toUpperCase() === 'POST'
++      && (typeof init.body === 'string' || init.body instanceof Uint8Array) && await isCodexIpDenial(response)) {
++    scope.ipDenialRetried = true
++    void response.body?.cancel().catch(() => {})
++    diagnosticLog.warn('model', 'Codex rejected the current outbound IP (HTTP 401); retrying in 15 seconds')
++    await timers.setTimeout(CODEX_IP_RETRY_DELAY_MS, undefined, { signal: init.signal })
++    return fetchInCodexScope(scope, fetchBeforeScope, input, init)
++  }
+   return scopedOptions.transformResponse?.(response, target) ?? response
+ }
+
+--- /dev/null
++++ b/tests/codex-ip-denial.test.mjs
+@@ -0,0 +1,105 @@
++import assert from 'node:assert/strict'
++import test from 'node:test'
++import timers from 'node:timers/promises'
++import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
++import { createCodexNetworkTransport } from '../src/oauth-network.js'
++import { openaiCodexSubscriptionProvider } from '../src/pi-ai-runtime.js'
++
++const url = 'https://chatgpt.com/backend-api/codex/responses'
++const denied = 'Your IP is not authorized to make this  request.'
++const refusal = (message = denied) => Response.json({ error: { message } }, { status: 401 })
++function complete() {
++  const pending = { id: 'message', type: 'message', role: 'assistant', content: [] }
++  const output = { ...pending, status: 'completed', content: [{ type: 'output_text', text: 'Recovered.', annotations: [] }] }
++  const events = [
++    { type: 'response.created', response: { id: 'fixture' } },
++    { type: 'response.output_item.added', output_index: 0, item: pending },
++    { type: 'response.content_part.added', output_index: 0, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } },
++    { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'Recovered.' },
++    { type: 'response.output_item.done', output_index: 0, item: output },
++    { type: 'response.done', response: { id: 'fixture', status: 'completed', output: [output], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
++  ]
++  return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } })
++}
++const token = `e30.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'fixture' } })).toString('base64url')}.fixture`
++
++function captureDelay(t, beforeWait = () => {}) {
++  const observed = [], sleep = timers.setTimeout
++  t.mock.method(timers, 'setTimeout', async (ms, value, options) => {
++    if (ms !== 15_000) return sleep(ms, value, options)
++    observed.push(ms)
++    beforeWait()
++    options.signal.throwIfAborted()
++    return value
++  })
++  return observed
++}
++
++async function modelTurn(t, send) {
++  t.mock.method(globalThis, 'fetch', send)
++  const transport = createCodexNetworkTransport({ env: { HTTPS_PROXY: 'http://127.0.0.1:7890' }, platform: 'test' })
++  const provider = openaiCodexSubscriptionProvider({ runNetwork: transport.run, beginModelAttempt: transport.beginModelAttempt })
++  const profiles = new Map([['openai-codex', { provider: 'openai-codex', piProvider: provider, configuredMaxTokens: new Map(), modelErrors: new Map(), transport: 'sse', streamIdleTimeoutMs: 30_000 }]])
++  const adapter = provider.wrapRetryAdapter(new PiAiAdapter({ profiles: () => profiles, resolveApiKey: async () => token }))
++  for await (const event of adapter.stream({ provider: 'openai-codex', model: 'gpt-5.6-luna', messages: [{ role: 'user', content: [{ type: 'text', text: 'fixture' }] }] })) {
++    if (event.type === 'finish') return event.reason
++  }
++  assert.fail('no terminal model event')
++}
++
++for (const recover of [true, false]) {
++  test(recover ? 'waits and resends the identical model request once' : 'keeps the second IP denial terminal and distinct from login expiry', async t => {
++    const calls = []
++    const waits = captureDelay(t, () => assert.equal(calls.length, 1, 'no duplicate before the wait'))
++    const reason = await modelTurn(t, async (input, init) => {
++      calls.push({ url: String(input), method: init.method, headers: [...new Headers(init.headers)], body: init.body, proxied: !!init.dispatcher })
++      return recover && calls.length === 2 ? complete() : refusal()
++    })
++    assert.deepEqual(waits, [15_000])
++    assert.equal(calls.length, 2)
++    assert.equal(calls[0].url, url)
++    assert.equal(calls[0].proxied, true)
++    assert.deepEqual(calls[1], calls[0])
++    if (recover) assert.notEqual(reason.kind, 'error', JSON.stringify(reason.failure))
++    else {
++      assert.equal(reason.kind, 'error')
++      assert.equal(reason.failure.status, 401)
++      assert.equal(reason.failure.code, 'CODEX_IP_DENIED')
++      assert.match(reason.failure.message, /current outbound IP/)
++    }
++  })
++}
++
++test('unrelated 401 remains an authentication failure with no replay', async t => {
++  const waits = captureDelay(t)
++  let calls = 0
++  const reason = await modelTurn(t, async () => { calls++; return refusal('The access token expired') })
++  assert.equal(calls, 1)
++  assert.deepEqual(waits, [])
++  assert.equal(reason.failure.code, 'AUTH')
++  assert.equal(reason.failure.message, 'ChatGPT sign-in needs to be renewed')
++})
++
++test('cancelling during the wait prevents another model request', async t => {
++  const abort = new AbortController()
++  const waits = captureDelay(t, () => abort.abort())
++  let calls = 0
++  const network = createCodexNetworkTransport({ env: {}, platform: 'test' })
++  await assert.rejects(network.run('model', fetch => fetch(url, { method: 'POST', body: '{}', signal: abort.signal }), {
++    requestFetch: true, modelAttempt: true, fallbackFetch: async () => { calls++; return refusal() },
++  }), { name: 'AbortError' })
++  assert.deepEqual(waits, [15_000])
++  assert.equal(calls, 1)
++})
++
++test('another endpoint or a consumed request stream is not replayed', async t => {
++  const waits = captureDelay(t)
++  let calls = 0
++  const network = createCodexNetworkTransport({ env: {}, platform: 'test' })
++  const options = { requestFetch: true, modelAttempt: true, fallbackFetch: async () => { calls++; return refusal() } }
++  const status = async (target, body) => (await network.run('model', fetch => fetch(target, { method: 'POST', body }), options)).status
++  assert.equal(await status('https://chatgpt.com/backend-api/wham/usage', '{}'), 401)
++  assert.equal(await status(url, new ReadableStream()), 401)
++  assert.deepEqual(waits, [])
++  assert.equal(calls, 2)
++})

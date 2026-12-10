@@ -71,6 +71,7 @@ const ERROR_CODES: Readonly<Record<string, string>> = {
   ETIMEDOUT: 'timeout', ECONNRESET: 'network', ECONNREFUSED: 'network', EAI_AGAIN: 'network', ENOTFOUND: 'network', EPIPE: 'network',
   PREPARE_FAILED: 'prepare-failed', SUBAGENT_CATALOG_UNAVAILABLE: 'catalog-unavailable',
   AUTH: 'authentication-failed',
+  CODEX_IP_DENIED: 'codex-ip-denied',
   [FEISHU_RATE_LIMIT]: 'rate-limited',
 }
 /** Visit at most 64 entries (including repeats), retaining at most eight allowlisted diagnostics. */
@@ -89,7 +90,8 @@ export function optimizationFailure(error: unknown): FailureObservation {
     const code = typeof candidate === 'string' && Object.hasOwn(ERROR_CODES, candidate) ? candidate : undefined
     const status = typeof row.status === 'number' && Number.isInteger(row.status) && row.status >= 400 && row.status <= 599 ? row.status : undefined
     let reason = code ? ERROR_CODES[code]! : 'unknown'
-    if (login) reason = 'auth-required'
+    if (code === 'CODEX_IP_DENIED') reason = 'codex-ip-denied'
+    else if (login) reason = 'auth-required'
     else if (status === 401 || code === 'AUTH') reason = 'authentication-failed'
     else if (status === 429) reason = 'rate-limited'
     else if (status === 408 || name === 'TimeoutError') reason = 'timeout'
@@ -103,7 +105,8 @@ export function optimizationFailure(error: unknown): FailureObservation {
     }
   }
   visit(error)
-  const specific = errors.find(row => row.reason === 'auth-required')
+  const specific = errors.find(row => row.reason === 'codex-ip-denied')
+    ?? errors.find(row => row.reason === 'auth-required')
     ?? errors.find(row => row.reason === 'authentication-failed')
     ?? errors.find(row => row.reason !== 'unknown' && row.reason !== 'type-error')
   return { reason: specific?.reason ?? errors.find(row => row.reason !== 'unknown')?.reason ?? 'unknown', errors }

@@ -78,7 +78,7 @@ export function transient(error: unknown): boolean {
     if (!PASSING.test(text)) return false
   }
   const { reason } = optimizationFailure(error)
-  return reason !== 'auth-required' && reason !== 'authentication-failed'
+  return reason !== 'auth-required' && reason !== 'authentication-failed' && reason !== 'codex-ip-denied'
 }
 /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
 const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
@@ -465,7 +465,8 @@ export class DshExecutor implements Executor {
   private failed(ticketId: string, error: unknown, phase: 'startup' | 'execution' = 'execution'): void {
     const { reason } = optimizationFailure(error)
     let summary: string
-    if (reason === 'auth-required') summary = RENEW_LOGIN
+    if (reason === 'codex-ip-denied') summary = 'Codex rejected the current outbound IP (HTTP 401). Retry later or check the approved network route.'
+    else if (reason === 'auth-required') summary = RENEW_LOGIN
     else if (reason === 'authentication-failed') {
       summary = phase === 'startup'
         ? 'Worker startup authentication failed. Check the credentials used during worker startup, then retry the ticket.'

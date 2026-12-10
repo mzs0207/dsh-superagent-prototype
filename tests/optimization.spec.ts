@@ -247,6 +247,24 @@ it('classifies generic 401 responses without telling the operator to sign in aga
   expect(JSON.stringify(items)).not.toContain('API key rejected')
 })
 
+it('keeps an exhausted Codex IP denial distinct from credential errors and never restarts the Worker', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('codex-ip-denied', 'Repair the parser'))
+  const error = Object.assign(new Error('Upstream HTTP 503 with private diagnostic', {
+    cause: { code: 'CODEX_IP_DENIED', status: 401, message: 'private upstream response' },
+  }), { status: 503 })
+  h.ctx.emit('agent/error', { agent: h.agents.get(sessionId), error } as never)
+  await h.runtime.idle()
+  const { items } = (await h.api('GET', 'optimization/records')).body
+  expect(items).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: 'worker-failure', component: 'execution', reason: 'codex-ip-denied' }),
+  ]))
+  expect(items).not.toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'worker-retry' })]))
+  expect(h.runtime.store.tickets.get(ticket.id)?.assignments.at(-1)?.report).toMatchObject({
+    state: 'failed', summary: expect.stringContaining('Codex rejected the current outbound IP'),
+  })
+  expect(JSON.stringify(items)).not.toContain('private upstream response')
+})
+
 it('reports a launch 401 without implying the model provider rejected its credentials', async () => {
   vi.spyOn(h.runtime.sessions, 'ensure').mockRejectedValueOnce(Object.assign(new Error('Workspace credentials rejected'), { status: 401 }))
   const { ticket } = await h.acceptedTicket(feishu('launch-credentials', 'Repair the parser'))
