@@ -40,18 +40,18 @@
 
 ### 数据库、网站账号和备注
 
-- **新增数据库**：填写 PostgreSQL 地址、端口、库名和最小权限账号。新记录默认关闭 **使用 TLS**；旧记录继续启用 TLS。启用后验证服务器证书，不自动回退明文；私有证书链可填写可信 CA PEM。关闭后，SSH 主机到数据库这一段不加密，仅用于可信内网。设置页的连接检查仍只直连执行 `SELECT 1`。
+- **新增数据库**：填写 PostgreSQL 地址、端口、数据库列表和最小权限账号。每行一个库名；同一地址、端口及账号共用一份密码。旧单库记录可直接编辑补充库名，无需重录密码；不同端点或账号使用不同记录。新记录默认关闭 **使用 TLS**；旧记录继续启用 TLS。启用后验证服务器证书，不自动回退明文；私有证书链可填写可信 CA PEM。关闭后，SSH 主机到数据库这一段不加密，仅用于可信内网。非生产设置页可选库，连接检查仅直连执行 `SELECT 1`。
 - **新增网站账号**：显式选择 **OMS、WorksBase 社区、禅道**，再填站点地址、账号和密码。OMS 和社区用邮箱；禅道用用户名，支持 `/zentao` 等安装子路径。其余站点填根地址，不带登录路径、查询参数或账号。旧账号默认 OMS，原 ID 和凭据不变。更改登录系统或站点须重新输入密码，避免把旧凭据发给不同系统。
   HTTPS 保持支持；HTTP 仅接受 RFC 1918 私网 IPv4（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`，可带端口）。HTTP 会明文传输密码和登录令牌，仅用于可信内网。
 - Web 检查依赖 Chromium。可在本项目安装匹配的 `pnpm exec playwright-core install chromium`，或在插件配置中指定可信 Chromium 的绝对路径 `browserExecutable`。API 和 PostgreSQL 检查不需要启动浏览器。
   社区 Web 登录需要账号持有人先阅读该站条款和隐私政策，并在资源表单确认；API 登录无需此选项。社区清理只丢弃本地登录态，不调用会注销所有设备的接口。
-- 每条资源可填最多 2000 字符的**备注**，只写用途、角色或访问前提，不写密码、令牌、连接串中的秘密或执行指令。备注会用于会话检索，不进入 Hindsight。更改数据库或网站登录目标时必须重新确认密码。生产环境禁用新增类型的凭据检查；Worker 需单条资源显式启用，子代理不能代用凭据。
+- 每条资源可填最多 2000 字符的**备注**，只写用途、角色或访问前提，不写密码、令牌、连接串中的秘密或执行指令。备注会用于会话检索，不进入 Hindsight。编辑时，密码留空沿用已保存的密码；更改数据库端点、CA、账号或网站登录目标时需重新输入。生产环境禁用连接检查；Worker 需单条资源显式启用，数据库记录的授权覆盖该记录所列各库，子代理不能代用凭据。
 
-普通会话和获授权 Worker 使用 `remote_ops_resources` 按环境、类型、资源 ID 或名称/备注关键词定位资源。`remote_ops_resource_check` 对明确的资源做一次性检查，`action` 为 `database`、`web` 或 `api`。`inventoryFile` 仍只覆盖 SSH 旧工具，不覆盖托管资源。
+普通会话和获授权 Worker 使用 `remote_ops_resources` 按环境、类型、资源 ID 或名称、备注、库名关键词定位资源。`remote_ops_resource_check` 对明确的资源做一次性检查，`action` 为 `database`、`web` 或 `api`。多库记录必须另传该记录列出的 `database`；单库记录可省略。`inventoryFile` 仍只覆盖 SSH 旧工具，不覆盖托管资源。
 
 #### 通过已登记 SSH 主机执行 SQL
 
-普通会话和获授权的 Worker 可用 `remote_ops_resource_sql`：传环境名或别名 `environment`、同环境中的 SSH 主机 UUID `host` 和数据库资源 UUID `resource`。两项凭据及主机指纹都从台账复用；不必配置远程工作区。SSH 服务须允许转发到该数据库地址，工具不启动 Shell、不会监听本地端口。
+普通会话和获授权的 Worker 可用 `remote_ops_resource_sql`：传环境名或别名 `environment`、同环境中的 SSH 主机 UUID `host` 和数据库资源 UUID `resource`。多库记录必须显式传登记的 `database`；单库记录可省略。两项凭据及主机指纹都从台账复用；不必配置远程工作区。SSH 服务须允许转发到该数据库地址，工具不启动 Shell、不会监听本地端口。
 
 - `mode: "read"`：传一条 `SELECT` 或 `WITH`，在 PostgreSQL 只读事务中执行。
 - `mode: "preview"` / `"write"`：传一条 `INSERT`、`UPDATE` 或 `DELETE`，并指定准确的 `expectedRows`（0–1000）。可选 `verifySql` 在同一事务中执行一条 `SELECT`，必须恰好返回一个布尔真值，否则回滚。预演总是回滚；写入只在行数、结果校验和授权均通过时提交。`psql` 元命令、事务控制或多语句脚本不直接执行；将原脚本的前置条件放入单条 DML，把后置校验传入 `verifySql`。
@@ -104,7 +104,7 @@ OMS 限 `/api/oms/`、社区限 `/api/`（不含 OMS）、禅道限 `/api.php/v1
 
 - 一个环境可登记多台 Linux 主机，支持自定义名称和中文别名。
 - 同一对话按环境逐台采集，返回每台服务器的目标、退出码、输出、耗时、超时和截断状态，不修改当前工作目录/远程工作区。
-- SSH 诊断仅固定只读动作；**没有任意命令、容器 exec、重启、部署、删除、配置或环境变量查询**。PostgreSQL 工具单独使用绑定台账数据库的临时 SSH 通道，不提供通用端口转发或 Shell。
+- SSH 诊断仅允许固定只读动作；`file_sha256` 使用受限 `docker exec` 计算容器文件指纹，不开放任意命令、交互终端、重启、部署、删除、配置或环境变量查询。PostgreSQL 工具单独使用绑定台账数据库的临时 SSH 通道，不提供通用端口转发或 Shell。
 - 当前已安装的第三方 [dsh-remote](https://github.com/flymysql/dsh-remote) 仍负责交互式 SSH、密码登录、终端和远程工作区。本插件不读取其机器注册文件或密码，不依赖内部连接池，也不会自动导入旧 skill 中的真实服务器地址。
 - UI 管理的主机使用加密保存的密码或私钥；可选旧台账使用本机 OpenSSH 身份：密钥、ssh-agent、`~/.ssh/config`、ProxyJump、Kerberos 等。仅保存在 dsh-remote 中的凭据不会自动复用；需要 OTP 或交互式终端时继续使用原插件。
 
@@ -219,7 +219,7 @@ Host bastion
 }
 ```
 
-不传 `server` 表示该环境内全部服务器，按配置顺序逐台执行；指定则只查这一台。先用 `containers` 或 `status` 查到实际容器名或 ID，再对对应服务器执行 `logs` / `top`，不要猜测容器名。
+除 `file_sha256` 外，不传 `server` 表示该环境内全部服务器，按配置顺序逐台执行。先用 `containers` 或 `status` 查到实际容器名或 ID，再对对应服务器执行 `logs`、`top` 或 `file_sha256`，不要猜测容器名。
 
 | action | 用途 | 参数 |
 | --- | --- | --- |
@@ -227,11 +227,14 @@ Host bastion
 | `logs` | `docker logs`，带时间戳，不持续跟随 | `container` 必填，`tail` 1..1000（默认 100），可选 `since` |
 | `images` | `docker image ls`，列出主机本地镜像 | — |
 | `top` | `docker top`，查看指定容器内进程 | `container` 必填 |
+| `file_sha256` | `docker exec` 计算运行中容器里的文件 SHA-256，不返回文件内容 | `server`、`container`、绝对文件 `path` 必填 |
 | `containers` | `docker ps --all --no-trunc` | — |
 | `resources` | 内核、负载、磁盘、内存 | — |
 | `docker_version` | `docker version` | — |
 
 `since` 支持 `30m`、`2h` 等时间段或 RFC3339 时间。旧的 `project` 和 `services` 参数不再接受。
+
+核对容器代码：例如「检查测试环境的 `api-1` 容器里 `/app/service.py` 是否与本地 `services/api/service.py` 一致」。Agent 应使用 `file_sha256` 获取容器文件指纹，再用 `sha256sum -- services/api/service.py` 校验本地文件；若对照部署提交，取对应 Git blob 的字节而不是工作区。文本指纹不一致时，可在本地把 `CRLF` 转为 `LF`，再分别计算纯 `LF` 和纯 `CRLF` 版本的指纹，不修改文件。命中任一变体即可确认差异仅为换行；若均不命中，只能确认字节不同，不能排除远端混用换行格式。相同指纹只证明该文件字节一致，不证明整个版本或已加载进程一致。容器需有 `sh`、`sha256sum` 和 `timeout`；路径不存在、不是普通文件或执行失败时不能判断一致。
 
 每台结果明确 `ok/exitCode/signal/stdout/stderr/durationMs/truncated/timedOut/cancelled`。一台出错会保留失败并继续其他台，整体 `ok=false`；取消则停止后续采集。输出超限继续排空而不无限缓存，并设置 truncated；日志截断时应缩短时间范围，不能把截断结果当完整日志。SSH 超时或取消会终止本地 SSH 并等待其退出；断开连接不保证远端命令立即死亡，所以没有长期 follow 命令。DSH 原生日志记录工具调用和结果，本插件不另存一份敏感日志。
 

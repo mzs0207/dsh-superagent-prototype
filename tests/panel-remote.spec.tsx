@@ -294,7 +294,7 @@ it('lets an operator enable database TLS without re-entering the stored password
   expect(tls().checked).toBe(false)
   await type(input(zh.remoteResourceName), 'QA Database')
   await type(input(zh.remoteAddress), 'db.example.invalid')
-  await type(input(zh.remoteDbName), 'app')
+  await type(field(zh.remoteDbName), 'app')
   await type(input(zh.remoteDbUsername), 'reader')
   await type(area(zh.remoteDbCa), 'fixture CA')
   await type(input(zh.remoteResourcePassword), 'fixture-credential')
@@ -306,6 +306,28 @@ it('lets an operator enable database TLS without re-entering the stored password
   await click(zh.save)
   expect(requests('PUT').at(-1)?.body).toMatchObject({ tls: true, ca: 'fixture CA' })
   expect(requests('PUT').at(-1)?.body).not.toHaveProperty('password')
+})
+
+it('edits a shared PostgreSQL record with a list of databases and a blank saved password', async () => {
+  const db = { id: 'db-a', type: 'postgresql' as const, name: 'QA Database', host: 'db.example.invalid', port: 5432,
+    database: 'app', username: 'reader', allowWorker: false, hasPassword: true as const, notes: '', tls: false, ca: '' }
+  seed([{ ...environment('staging', []), resources: [db] }])
+  await mount()
+  await click(zh.remoteEditResource)
+  const password = input(zh.remoteResourcePassword)
+  expect(password.value).toBe('')
+  expect(password.required).toBe(false)
+  expect(text()).toContain('留空则沿用已保存的密码')
+  await type(area(zh.remoteDbName), 'resource_db\napp\noms_db\napp')
+  await click(zh.save)
+  expect(requests('PUT').at(-1)?.body).toMatchObject({ database: 'resource_db', additionalDatabases: ['app', 'oms_db'] })
+  expect(requests('PUT').at(-1)?.body).not.toHaveProperty('password')
+  await click(zh.remoteEditResource)
+  await type(input(zh.remoteAddress), 'other.example.invalid')
+  await click(zh.save)
+  expect(document.activeElement).toBe(input(zh.remoteResourcePassword))
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain('请重新输入密码')
+  expect(requests('PUT')).toHaveLength(1)
 })
 
 it('records a website account separately from host fields and displays its notes without its password', async () => {

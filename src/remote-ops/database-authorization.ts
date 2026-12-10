@@ -16,10 +16,13 @@ export async function databaseIntent(llm: Pick<LlmRuntime, 'stream'>, model: Mod
   messages: readonly string[], signal: AbortSignal): Promise<z.infer<typeof Decision>> {
   const { environment, database, request } = target
   const { mode, sql, verifySql, expectedRows } = request
+  const selected = request.database ?? database.database
+  const siblings = database.additionalDatabases ? [database.database, ...database.additionalDatabases].filter(name => name !== selected) : []
   // Don't classify a truncated message or operation: the omitted text could revoke or narrow permission.
   const input = JSON.stringify({ messages, environment: [environment.name, ...environment.aliases, environment.id],
-    database: [database.name, database.database, database.id],
-    otherDatabases: environment.resources?.flatMap(r => r.type === 'postgresql' && r.id !== database.id ? [r.name, r.database] : []) ?? [],
+    database: siblings.length ? [selected] : [database.name, selected, database.id],
+    otherDatabases: [...siblings, ...environment.resources?.flatMap(r => r.type === 'postgresql' && r.id !== database.id
+      ? [r.name, r.database, ...r.additionalDatabases ?? []] : []) ?? []],
     operation: { mode, sql, verifySql, expectedRows } })
   return Decision.safeParse(await classify(llm, model, SYSTEM, input, signal)).data ?? { intent: 'deny' }
 }

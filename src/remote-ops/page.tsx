@@ -6,7 +6,8 @@ import { Button, Icon, Input, Tag } from '../client/controls.tsx'
 import { Field, Fields } from '../client/settings-kit.tsx'
 import type { T } from '../client/text.ts'
 import { Hint, Section } from '../client/widgets.tsx'
-import { isWebsiteAddress, MAX_PRIVATE_KEY_LENGTH, REMOTE_API, WEBSITE_SYSTEMS, type RemoteApi, type RemoteRequest, type WebsiteSystem } from './api.ts'
+import { isWebsiteAddress, MAX_DATABASE_NAME_LENGTH, MAX_DATABASES, MAX_PRIVATE_KEY_LENGTH, REMOTE_API, resourceLoginChanged,
+  WEBSITE_SYSTEMS, type RemoteApi, type RemoteRequest, type WebsiteSystem } from './api.ts'
 import type { CatalogResource, CatalogWrite } from './catalog-types.ts'
 import type { ProjectSummaryView } from './project-refresh.ts'
 import type { ImportPreview } from './portable.ts'
@@ -295,8 +296,9 @@ function ResourceEditor({ type, resource, environment, revision, actions, onCanc
   type: ManagedResource['type']; resource?: ManagedResource; environment: string; revision: number; actions: Actions; onCancel: () => void
 }) {
   const t = useContext(Language), form = useRef<HTMLFormElement>(null)
-  const originFeedback = useId()
+  const originFeedback = useId(), passwordFeedback = useId()
   const [invalidOrigin, setInvalidOrigin] = useState(false)
+  const [passwordMissing, setPasswordMissing] = useState(false)
   const pg = resource?.type === 'postgresql' ? resource : undefined
   const web = resource?.type === 'website-account' ? resource : undefined
   const [system, setSystem] = useState<WebsiteSystem>(web?.system ?? 'oms')
@@ -320,19 +322,33 @@ function ResourceEditor({ type, resource, environment, revision, actions, onCanc
     const data = new FormData(event.currentTarget)
     const field = (name: string) => String(data.get(name) ?? '')
     const password = field('password')
-    if (!resource && !password) return
-    const input = event.currentTarget.elements.namedItem('password') as HTMLInputElement
-    input.value = ''
+    const databases = type === 'postgresql' ? [...new Set(lines(field('database')))] : []
+    if (type === 'postgresql' && (!databases.length || databases.length > MAX_DATABASES
+      || databases.some(name => name.length > MAX_DATABASE_NAME_LENGTH))) {
+      const list = event.currentTarget.elements.namedItem('database') as HTMLTextAreaElement
+      list.setCustomValidity(t('remoteDbNamesInvalid', { count: MAX_DATABASES, length: MAX_DATABASE_NAME_LENGTH }))
+      list.reportValidity()
+      return
+    }
     const fields = { revision, name: field('name'), username: field('username'), notes: field('notes'),
       allowWorker: data.has('allowWorker'), ...(password ? { password } : {}) }
-    const body: ResourceWrite = type === 'postgresql'
-      ? { ...fields, type, host: field('host'), port: Number(field('port')), database: field('database'), tls: data.has('tls'), ca: field('ca') }
+    const body = (type === 'postgresql'
+      ? { ...fields, type, host: field('host'), port: Number(field('port')), database: databases[0]!,
+          ...(databases.length > 1 && { additionalDatabases: databases.slice(1) }), tls: data.has('tls'), ca: field('ca') }
       : { ...fields, type, system, origin: field('origin'),
-          ...(system === 'community' && termsAccepted ? { communityTermsAccepted: true } : {}) }
+          ...(system === 'community' && termsAccepted ? { communityTermsAccepted: true } : {}) }) satisfies ResourceWrite
+    const input = event.currentTarget.elements.namedItem('password') as HTMLInputElement
+    if (!password && resource && resourceLoginChanged(resource, body)) {
+      setPasswordMissing(true)
+      input.focus()
+      return
+    }
+    input.value = ''
     void actions.commit(() => resource ? call('PUT remote/environments/:environment/resources/:resource', { environment, resource: resource.id, body })
       : call('POST remote/environments/:environment/resources', { environment, body }))
   }
-  return <form ref={form} className="dt-form dt-card" aria-label={t(title)} onSubmit={submit} autoComplete="off">
+  return <form ref={form} className="dt-form dt-card" aria-label={t(title)} onSubmit={submit}
+    onChange={() => { if (passwordMissing) setPasswordMissing(false) }} autoComplete="off">
     <Fields disabled={actions.disabled}>
       <h3 className="dt-block-title">{t(title)} <Tag>{t(type === 'postgresql' ? 'remotePostgres' : 'remoteWebsite')}</Tag></h3>
       <Field label={t('remoteResourceName')}><Input name="name" required maxLength={100} defaultValue={resource?.name} /></Field>
@@ -341,7 +357,12 @@ function ResourceEditor({ type, resource, environment, revision, actions, onCanc
           <Field label={t('remoteAddress')}><Input name="host" required maxLength={253} defaultValue={pg?.host} /></Field>
           <Field label={t('remoteDbPort')}><Input name="port" type="number" required min={1} max={65535} defaultValue={pg?.port ?? 5432} /></Field>
         </div>
-        <Field label={t('remoteDbName')}><Input name="database" required maxLength={100} defaultValue={pg?.database} /></Field>
+        <Field label={t('remoteDbName')} note={t('remoteDbNamesHint')}>
+          <textarea className="dt-textarea" name="database" rows={3} required spellCheck={false}
+            maxLength={MAX_DATABASES * (MAX_DATABASE_NAME_LENGTH + 1) - 1}
+            defaultValue={pg && [pg.database, ...pg.additionalDatabases ?? []].join('\n')}
+            onChange={event => event.currentTarget.setCustomValidity('')} />
+        </Field>
         <Field label={t('remoteDbUsername')}><Input name="username" required maxLength={100} defaultValue={pg?.username} /></Field>
         <label className="dt-remote-check"><input type="checkbox" name="tls" defaultChecked={pg?.tls ?? false} />{t('remoteDbTls')}</label>
         <Hint>{t('remoteDbTlsHint')}</Hint>
@@ -368,8 +389,11 @@ function ResourceEditor({ type, resource, environment, revision, actions, onCanc
         {system === 'community' && <label className="dt-remote-check"><input type="checkbox" checked={termsAccepted}
           onChange={event => setTermsAccepted(event.target.checked)} />{t('remoteCommunityTerms')}</label>}
       </>}
-      <Field label={t('remoteResourcePassword')} note={t('remoteResourcePasswordRequired')}>
-        <Input name="password" type="password" required={!resource} maxLength={4096} autoComplete="new-password" />
+      <Field label={t('remoteResourcePassword')} note={<span id={passwordFeedback} role={passwordMissing ? 'alert' : undefined}
+        className={passwordMissing ? 'dt-error' : undefined}>{t(passwordMissing ? 'remoteResourcePasswordChange'
+          : resource ? 'remoteResourcePasswordKeep' : 'remoteResourcePasswordRequired')}</span>}>
+        <Input name="password" type="password" required={!resource} maxLength={4096} autoComplete="new-password"
+          aria-describedby={passwordFeedback} aria-invalid={passwordMissing || undefined} />
       </Field>
       <Field label={t('remoteNotes')} note={t('remoteNotesHint')}><textarea className="dt-textarea" name="notes" rows={3} maxLength={2000}
         defaultValue={resource?.notes} /></Field>
@@ -386,11 +410,18 @@ function ResourceCard({ resource, environment, revision, actions, onEdit, onTran
   const [pending, setPending] = useState<ResourceAction>()
   const [result, setResult] = useState<ConnectionTest>()
   const [error, setError] = useState<string>()
+  const [selected, setSelected] = useState<string>()
+  const additionalDatabases = resource.type === 'postgresql' ? resource.additionalDatabases : undefined
+  const database = resource.type === 'postgresql' && additionalDatabases
+    ? selected && additionalDatabases.includes(selected) ? selected : resource.database
+    : undefined
   const params = { environment: environment.id, resource: resource.id }
   const check = async (action: ResourceAction) => {
     if (pending || actions.disabled || environment.production) return
     setPending(action); setError(undefined); setResult(undefined)
-    try { setResult(await call('POST remote/environments/:environment/resources/:resource/check', { ...params, body: { revision, action } })) }
+    try { setResult(await call('POST remote/environments/:environment/resources/:resource/check', {
+      ...params, body: { revision, action, ...(database && { database }) },
+    })) }
     catch (failure) {
       setError(failureText(t, failure))
       if (failure instanceof RemoteRequestError && failure.status === 409) actions.conflict()
@@ -400,10 +431,17 @@ function ResourceCard({ resource, environment, revision, actions, onEdit, onTran
   const termsRequired = resource.type === 'website-account' && resource.system === 'community' && !resource.communityTermsAccepted
   return <article className="dt-card dt-remote-host" aria-label={resource.name}>
     <div className="dt-card-head"><div className="dt-row-main"><h3 className="dt-block-title">{resource.name}</h3>
-      <span className="dt-hint dt-mono">{resource.type === 'postgresql' ? `${resource.host}:${resource.port}/${resource.database}`
+      <span className="dt-hint dt-mono">{resource.type === 'postgresql'
+        ? `${resource.host}:${resource.port} / ${[resource.database, ...resource.additionalDatabases ?? []].join(', ')}`
         : `${resource.origin} · ${resource.username}`}</span></div>
       <Tag>{resource.type === 'postgresql' ? t('remotePostgres') : t(`remoteSite.${resource.system}`)}</Tag></div>
     {resource.notes && <Hint>{resource.notes}</Hint>}
+    {resource.type === 'postgresql' && additionalDatabases && !environment.production && <Field label={t('remoteDbCheckName')}>
+      <select className="dt-select" value={database} disabled={disabled}
+        onChange={event => { setSelected(event.target.value); setResult(undefined); setError(undefined) }}>
+        {[resource.database, ...additionalDatabases].map(name => <option key={name} value={name}>{name}</option>)}
+      </select>
+    </Field>}
     <div className="dt-actions">
       {resource.type === 'postgresql' ? <Button size="sm" disabled={disabled || environment.production}
         onClick={() => { void check('database') }}>{t('remoteTest')}</Button> : <>

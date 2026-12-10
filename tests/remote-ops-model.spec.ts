@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -176,6 +177,16 @@ describe('remote-ops inspection planning', () => {
     }
   })
 
+  it('accepts a file checksum only for a named host, container and absolute file path', () => {
+    const check = { ...request(), action: 'file_sha256', server: 'node-1', container: 'api-1', path: '/app/source.py' }
+    expect(InspectSchema.safeParse(check).success).toBe(true)
+    for (const fields of [{ server: undefined }, { container: undefined }, { path: undefined }, { path: 'relative.py' },
+      { path: '/app/' }, { path: '/app/a\nb' }, { path: '/app/a\u0000b' }, { command: 'cat' }, { args: ['--privileged'] }]) {
+      expect(InspectSchema.safeParse({ ...check, ...fields }).success).toBe(false)
+    }
+    expect(InspectSchema.safeParse({ ...request(), path: '/app/source.py' }).success).toBe(false)
+  })
+
   it('accepts bounded log durations or full RFC3339 timestamps, never free shell text or local dates', () => {
     for (const since of ['30m', '2h', '60s', '2026-11-13T01:02:03Z', '2026-11-13T09:02:03+08:00', '2026-11-13T01:02:03.123Z']) {
       expect(InspectSchema.safeParse(request({ action: 'logs', container: 'api-1', since })).success, since).toBe(true)
@@ -218,6 +229,19 @@ describe('remote-ops SSH invocation', () => {
       [request({ action: 'docker_version' }), "'version'"],
     ]
     for (const [inspection, suffix] of cases) expect(remote(data, inspection)).toBe(`'docker' ${suffix}`)
+  })
+
+  it('executes a fixed checksum with a literal filename and without transferring file content', async () => {
+    const directory = await temporaryDirectory()
+    const path = join(directory, "source ' $(false); draft.py"), source = 'print("checksum fixture")\n'
+    await writeFile(path, source)
+    await writeFile(join(directory, 'docker'), '#!/bin/sh\n[ "$1" = exec ] && [ "$2" = api-1 ] || exit 19\nshift 2\nexec "$@"\n', { mode: 0o700 })
+    const check = InspectSchema.parse({ ...request(), server: 'node-1', action: 'file_sha256', container: 'api-1', path })
+    const options = { env: { ...process.env, PATH: `${directory}:${process.env.PATH}` }, encoding: 'utf8' as const, timeout: 3000 }
+    const digest = createHash('sha256').update(source).digest('hex')
+    expect(execFileSync('/bin/sh', ['-c', remote(inventory(), check)], options)).toBe(`${digest}  -\n`)
+    expect(() => execFileSync('/bin/sh', ['-c', remote(inventory(), { ...check, path: directory })],
+      { ...options, stdio: 'pipe' })).toThrow()
   })
 
   it('uses only noninteractive sudo for Docker when explicitly configured', () => {

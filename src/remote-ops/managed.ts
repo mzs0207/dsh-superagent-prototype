@@ -40,6 +40,29 @@ export type WebsiteWriteTarget = Pick<WebsiteWriteRequest, 'method' | 'path'> & 
 }
 export type DatabaseWriteTarget = { environment: ManagedEnvironment; database: PostgresResource & { id: string }; request: DatabaseSqlMutation; revision: number }
 
+function hasDatabase(resource: PostgresResource, database: string): boolean {
+  return resource.database === database || resource.additionalDatabases?.includes(database) === true
+}
+
+function selectDatabase(resource: PostgresResource, database?: string): string {
+  if (database === undefined) {
+    if (resource.additionalDatabases) {
+      throw new RemoteManagementError(400, 'database_required', 'This connection has multiple databases. Specify a configured database name.')
+    }
+    return resource.database
+  }
+  if (!hasDatabase(resource, database)) {
+    throw new RemoteManagementError(400, 'database_not_configured', 'That database is not configured on this connection.')
+  }
+  return database
+}
+
+function registeredProductionDatabase(view: ManagedView, target: PostgresResource, database: string): boolean {
+  const host = normalizeName(target.host)
+  return view.environments.some(env => env.production && env.resources?.some(resource =>
+    resource.type === 'postgresql' && resource.port === target.port && normalizeName(resource.host) === host && hasDatabase(resource, database)))
+}
+
 function selectEnvironment(view: ManagedView, selector: string): ManagedEnvironment {
   const key = normalizeName(selector)
   const environment = view.environments.find(item => [item.id, item.name, ...item.aliases].some(value => normalizeName(value) === key))
@@ -165,12 +188,15 @@ export class ManagedRemoteOps {
         trusted: !!host.hostKeyFingerprint })),
       ...(environment.resources ?? []).map(resource => resource.type === 'postgresql'
         ? { id: resource.id, name: resource.name, type: resource.type, notes: resource.notes, allowWorker: resource.allowWorker,
-            host: resource.host, port: resource.port, database: resource.database }
+            host: resource.host, port: resource.port, database: resource.database,
+            ...(resource.additionalDatabases && { additionalDatabases: resource.additionalDatabases }) }
         : { id: resource.id, name: resource.name, type: resource.type, notes: resource.notes, allowWorker: resource.allowWorker,
             origin: resource.origin, system: resource.system }),
       ...catalog,
     ].filter(resource => (!request.resource || resource.id === request.resource) && (!request.type || resource.type === request.type)
-      && (!keyword || `${resource.name}\n${resource.notes}`.normalize('NFKC').toLowerCase().includes(keyword)))
+      && (!keyword || `${resource.name}\n${resource.notes}`.normalize('NFKC').toLowerCase().includes(keyword)
+        || (resource.type === 'postgresql' && (normalizeName(resource.database).includes(keyword)
+          || resource.additionalDatabases?.some(name => normalizeName(name).includes(keyword))))))
     let projectSummary
     if (request.summary) {
       const resource = request.resource
@@ -196,13 +222,22 @@ export class ManagedRemoteOps {
     const environment = selectEnvironment(view, request.environment)
     const target = environment.resources?.find(resource => resource.id === request.resource)
     if (!target) throw new RemoteManagementError(404, 'resource_not_found', 'Environment resource was not found.')
-    if ((target.type === 'postgresql') !== (request.action === 'database')) {
+    if ((target.type === 'postgresql') !== (request.action === 'database')
+      || (target.type !== 'postgresql' && request.database !== undefined)) {
       throw new RemoteManagementError(400, 'resource_type_mismatch', 'This operation does not match the resource type.')
+    }
+    let database: string | undefined
+    if (target.type === 'postgresql') {
+      database = selectDatabase(target, request.database)
+      if (!environment.production && registeredProductionDatabase(view, target, database)) {
+        throw new RemoteManagementError(400, 'resource_not_allowed', 'Connection checks cannot target a registered production database.')
+      }
     }
     return this.runner.withSlot(this.signal(signal), async active => {
       const { resource, password } = await this.store.resourceCredentials(environment.id, target.id, view.revision, worker)
       active.throwIfAborted()
-      return checkResource(resource, password, request.action, this.browserExecutable, active)
+      return checkResource(resource.type === 'postgresql' && database !== undefined && database !== resource.database
+        ? { ...resource, database } : resource, password, request.action, this.browserExecutable, active)
     })
   }
   private async databaseRoute(request: DatabaseSqlRequest | DatabaseSqlPlan, productionSql: boolean, liveWorker?: () => boolean) {
@@ -214,9 +249,8 @@ export class ManagedRemoteOps {
     if (!host || database?.type !== 'postgresql') {
       throw new RemoteManagementError(404, 'resource_not_found', 'Choose a saved SSH host and PostgreSQL resource from the same environment.')
     }
-    if ((!environment.production && view.environments.some(item => item.production && item.resources?.some(resource =>
-      resource.type === 'postgresql' && normalizeName(resource.host) === normalizeName(database.host)
-      && resource.port === database.port && resource.database === database.database)))
+    const databaseName = selectDatabase(database, request.database)
+    if ((!environment.production && registeredProductionDatabase(view, database, databaseName))
       || (environment.production && (!productionSql || request.mode === 'read')) || (request.mode === 'plan' && !environment.production)) {
       throw new RemoteManagementError(400, 'resource_not_allowed', 'SQL execution or planning is not enabled for this database or route.')
     }
@@ -225,21 +259,21 @@ export class ManagedRemoteOps {
         throw new RemoteManagementError(400, 'resource_not_allowed', 'The Worker needs an open ticket and permission to use this database.')
       }
     }
-    return { environment, database, host, revision: view.revision, requireWorker }
+    return { environment, database, databaseName, host, revision: view.revision, requireWorker }
   }
 
   async productionSqlPlan(request: DatabaseSqlPlan, liveWorker?: () => boolean) {
-    const { environment, database, host, revision, requireWorker } = await this.databaseRoute(request, true, liveWorker)
+    const { environment, database, databaseName, host, revision, requireWorker } = await this.databaseRoute(request, true, liveWorker)
     requireWorker()
     requireTrustedFingerprint(host)
-    return { environmentId: environment.id, environment: environment.name, database: database.database,
+    return { environmentId: environment.id, environment: environment.name, database: databaseName,
       resource: database.id, host: host.name, revision }
   }
 
   async databaseSql(input: unknown, signal: AbortSignal, authorizeWrite: (target: DatabaseWriteTarget, signal: AbortSignal) => Promise<boolean>,
     productionSql: boolean, liveWorker?: () => boolean) {
     const request = DatabaseSqlSchema.parse(input)
-    const { environment, database, host, revision, requireWorker } = await this.databaseRoute(request, productionSql, liveWorker)
+    const { environment, database, databaseName, host, revision, requireWorker } = await this.databaseRoute(request, productionSql, liveWorker)
     const requireAccess = async (active: AbortSignal) => {
       requireWorker()
       if (request.mode !== 'read' && !await authorizeWrite({ environment, database, request, revision }, active)) {
@@ -259,10 +293,11 @@ export class ManagedRemoteOps {
         if ((await this.store.view()).revision !== revision) throw new RemoteManagementError(409, 'remote/conflict', 'Configuration changed; SQL was not committed.')
         await requireAccess(active)
       }
+      const connection = database.database === databaseName ? database : { ...database, database: databaseName }
       return withManagedSshForward({ host: verified.host, port: verified.port, username: verified.username,
-        ...sshSecret, fingerprint }, database, active, LIMITS, async channel => {
+        ...sshSecret, fingerprint }, connection, active, LIMITS, async channel => {
         await beforeOperation()
-        return executeTunneledSql(channel, database, password, request, active, beforeOperation)
+        return executeTunneledSql(channel, connection, password, request, active, beforeOperation)
       })
     })
   }

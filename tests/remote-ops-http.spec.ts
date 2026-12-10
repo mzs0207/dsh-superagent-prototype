@@ -255,6 +255,52 @@ it('defaults new databases to plaintext and preserves TLS on records created bef
   expect((await h.remote.store.resourceCredentials(environment, id, 5, false)).password).toBe(secret)
 })
 
+it('edits the databases on an existing PostgreSQL endpoint without replacing its credential', async () => {
+  const h = await host(), { environment, id: hostId } = await h.create()
+  const root = `environments/${environment}/resources`
+  const fields = { type: 'postgresql', name: 'Shared instance', host: 'db.example.invalid', database: 'user_db', username: 'reader' }
+  const created = await h.call('POST', root, { ...fields, revision: 2, password: secret })
+  const resource = created.body.environments[0]!.resources![0]!.id
+  const path = `${root}/${resource}`
+  const multi = { ...fields, database: 'resource_db', additionalDatabases: ['user_db', 'oms_db'], revision: 3 }
+  expect(await h.call('PUT', path, multi)).toMatchObject({ status: 200, body: { revision: 4, environments: [{
+    resources: [{ id: resource, database: 'resource_db', additionalDatabases: ['user_db', 'oms_db'] }],
+  }, shared] } })
+  expect((await h.remote.store.resourceCredentials(environment, resource, 4, false)).password).toBe(secret)
+  expect(await h.call('PUT', path, { ...multi, revision: 4, host: 'another.example.invalid' }))
+    .toMatchObject({ status: 400, body: { code: 'password_required' } })
+  expect(await h.call('PUT', path, { ...multi, revision: 4, additionalDatabases: ['resource_db'] }))
+    .toMatchObject({ status: 400 })
+  expect(await h.remote.findResources({ environment, type: 'postgresql', keyword: 'oms_db' })).toMatchObject({
+    resources: [{ id: resource, database: 'resource_db', additionalDatabases: ['user_db', 'oms_db'] }],
+  })
+  const operation = { environment, resource, host: hostId, mode: 'read', sql: 'SELECT current_database()' }
+  const signal = AbortSignal.timeout(3000)
+  await expect(h.remote.databaseSql(operation, signal, async () => false, false)).rejects.toMatchObject({ code: 'database_required' })
+  await expect(h.remote.databaseSql({ ...operation, database: 'not_registered' }, signal, async () => false, false))
+    .rejects.toMatchObject({ code: 'database_not_configured' })
+  await expect(h.remote.databaseSql({ ...operation, database: 'oms_db' }, signal, async () => false, false))
+    .rejects.toMatchObject({ code: 'remote/untrusted' })
+  expect(await h.call('POST', `${path}/check`, { revision: 4, action: 'database', database: 'not_registered' }))
+    .toMatchObject({ status: 400, body: { code: 'database_not_configured' } })
+  const exported = await h.remote.store.exportCatalog()
+  expect(exported.environments.find(item => item.id === environment)?.resources)
+    .toMatchObject([{ id: resource, database: 'resource_db', additionalDatabases: ['user_db', 'oms_db'] }])
+  expect((await h.remote.store.previewImport(exported)).added).toBe(0)
+  expect(JSON.stringify(exported)).not.toContain(secret)
+})
+
+it('keeps a website password when editing metadata or adding the canonical trailing slash', async () => {
+  const h = await host(), { environment } = await h.create()
+  const root = `environments/${environment}/resources`
+  const fields = { type: 'website-account', name: 'OMS', origin: 'https://oms.example.invalid', username: 'test@example.invalid' }
+  const created = await h.call('POST', root, { ...fields, revision: 2, password: secret })
+  const resource = created.body.environments[0]!.resources![0]!.id
+  expect(await h.call('PUT', `${root}/${resource}`, { ...fields, origin: `${fields.origin}/`, notes: 'New notes', revision: 3, password: '' }))
+    .toMatchObject({ status: 200, body: { revision: 4 } })
+  expect((await h.remote.store.resourceCredentials(environment, resource, 4, false)).password).toBe(secret)
+})
+
 it('authorizes official OMS login only after the Worker is enabled and never returns the test tokens', async () => {
   const h = await host(), { environment } = await h.create()
   const origin = 'https://oms.example.invalid', username = 'test@example.invalid'
@@ -552,15 +598,19 @@ it.each([['unknown', false], ['committed', false], ['unknown', true], ['committe
 it('uses the selected model to understand a test backfill without matching a prescribed phrase', async () => {
   const h = await host(), { environment, id: hostId } = await h.create()
   const added = await h.call('POST', `environments/${environment}/resources`, { revision: 2, type: 'postgresql', name: 'Test PG',
-    host: 'db.example.invalid', database: 'user_db', username: 'qa', password: secret })
+    host: 'db.example.invalid', database: 'user_db', additionalDatabases: ['resource_db'], username: 'qa', password: secret })
   const request = { environment, host: hostId, resource: added.body.environments[0]!.resources![0]!.id, mode: 'write',
-    sql: 'UPDATE items SET cover = NULL WHERE id = 7', expectedRows: 1 }
+    database: 'user_db', sql: 'UPDATE items SET cover = NULL WHERE id = 7', expectedRows: 1 }
   const agent = { ...websiteAgent('model-sql'), model: { current: () => ({ provider: 'selected', model: 'selected' }) } }
   agent.events.push(requestEvent('上游确认了，麻烦把开发环境V2的 user_db 这条封面改回来。'))
   let output = '{"intent":"grant","grant":0}'
   const stream = vi.fn(async function* (input: { messages: { content: { text: string }[] }[]; tools: unknown[] }) {
     expect(input.tools).toEqual([])
     expect(input.messages[0]!.content[0]!.text).toContain('这条封面改回来')
+    const scope = JSON.parse(input.messages[0]!.content[0]!.text)
+    expect(scope).toMatchObject(scope.database.includes('resource_db')
+      ? { database: ['resource_db'], otherDatabases: ['user_db'] }
+      : { database: ['user_db'], otherDatabases: ['resource_db'] })
     expect(input.messages[0]!.content[0]!.text).not.toContain(secret)
     yield { type: 'text-delta', text: output }
     yield { type: 'finish', reason: { kind: 'stop' } }
@@ -581,6 +631,7 @@ it('uses the selected model to understand a test backfill without matching a pre
     next('跳板机通了，刚才卡住的那一步再来一遍。')
     output = '{"intent":"retry","grant":1}'
     await expect(tools.run('sql', failed, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    await expect(tools.run('sql', { ...failed, database: 'resource_db' }, agent)).rejects.toMatchObject({ code: 'database_retry_not_safe' })
     await expect(tools.run('sql', request, agent)).rejects.toMatchObject({ code: 'database_retry_not_safe' })
     await expect(tools.run('sql', { ...failed, expectedRows: 2 }, agent)).rejects.toMatchObject({ code: 'database_retry_not_safe' })
     output = '{"intent":"continue","grant":1}'
@@ -594,7 +645,8 @@ it('uses the selected model to understand a test backfill without matching a pre
 
 it('binds native-owner production confirmations to one immutable, single-use plan without the model', async () => {
   const h = await host(), { environment: staging, id: stagingHost } = await h.create()
-  const sharedDb = { type: 'postgresql', host: 'db.example.invalid', database: 'user_db', password: secret, allowWorker: true }
+  const sharedDb = { type: 'postgresql', host: 'db.example.invalid', database: 'user_db', additionalDatabases: ['resource_db'],
+    password: secret, allowWorker: true }
   const added = await h.call('POST', `environments/${staging}/resources`, { ...sharedDb, revision: 2, name: 'Test PG', username: 'qa' })
   const prod = await h.call('POST', 'environments', { revision: 3, name: '2.0生产环境', production: true })
   const environment = prod.body.environments[1]!.id
@@ -603,7 +655,7 @@ it('binds native-owner production confirmations to one immutable, single-use pla
   const registered = await h.call('POST', `environments/${environment}/resources`,
     { ...sharedDb, revision: 5, name: 'Production PG', username: 'prod' })
   const request = { environment, host: route.body.environments[1]!.hosts[0]!.id, resource: registered.body.environments[1]!.resources![0]!.id, mode: 'write',
-    sql: 'UPDATE items SET cover = NULL WHERE id = 7', expectedRows: 1 }
+    database: 'resource_db', sql: 'UPDATE items SET cover = NULL WHERE id = 7', expectedRows: 1 }
   const agent = websiteAgent('prod-sql')
   const author = (source: object, ...blocks: string[]) => {
     agent.events.push({ type: 'turn/end' }, { type: 'turn/start' }, { type: 'user/message', time: Date.now(), data: {
@@ -625,8 +677,9 @@ it('binds native-owner production confirmations to one immutable, single-use pla
     await expect(tools.run('sql', stage, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
     expect(forward).not.toHaveBeenCalled()
     const trusted = await h.remote.store.trustHost(environment, request.host, registered.body.revision, fingerprint)
-    const { planId } = await tools.run('sql', stage, agent) as { planId: string }
-    expect(planId).toMatch(/^P[0-9a-f]{12}$/)
+    const plan = await tools.run('sql', stage, agent) as { planId: string; database: string }
+    const { planId } = plan
+    expect(plan).toMatchObject({ planId: expect.stringMatching(/^P[0-9a-f]{12}$/), database: 'resource_db' })
     const write = { ...stage, mode: 'write', planId }, preview = { ...write, mode: 'preview' }
     const confirmation = `提交 ${planId}`
     for (const rpcId of ['mobile:paired-device', 'superagent-mobile:legacy', 'mobile-prompt-fallback']) {
@@ -646,11 +699,13 @@ it('binds native-owner production confirmations to one immutable, single-use pla
     author(owner, confirmation)
     await expect(tools.run('sql', write, websiteAgent('other-session'))).rejects.toMatchObject(denied)
     await expect(tools.run('sql', { ...write, expectedRows: 2 }, agent)).rejects.toMatchObject(denied)
+    await expect(tools.run('sql', { ...write, database: 'user_db' }, agent)).rejects.toMatchObject(denied)
     await expect(tools.run('sql', { ...write, sql: 'UPDATE items SET cover = NULL' }, agent)).rejects.toMatchObject(denied)
     await expect(tools.run('sql', { ...write, verifySql: 'SELECT false' }, agent)).rejects.toMatchObject(denied)
     await expect(tools.run('sql', write, agent)).rejects.toMatchObject({ code: 'ssh_connect_failed' })
     await expect(tools.run('sql', write, agent)).rejects.toMatchObject(denied)
     expect(forward).toHaveBeenCalledTimes(2)
+    expect(forward.mock.calls[0]?.[1]).toMatchObject({ database: 'resource_db' })
     author(owner, '准备另一笔生产修复')
     const next = await tools.run('sql', stage, agent) as { planId: string }
     expect((await h.call('PUT', `environments/${environment}`, { revision: trusted.revision, name: '2.0生产环境', production: true })).status).toBe(200)

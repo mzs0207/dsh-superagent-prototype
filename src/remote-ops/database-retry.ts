@@ -61,10 +61,11 @@ function* mutationsSince(session: Session, grantSeq: number): Generator<Mutation
   }
 }
 
-function sameDatabase(previous: DatabaseSqlMutation, target: DatabaseWriteTarget): boolean {
+function sameDatabase(previous: DatabaseSqlMutation, { environment, database, request }: DatabaseWriteTarget): boolean {
   const selector = normalizeName(previous.environment)
-  const { environment, request } = target
+  // Older calls did not record the database name; block possible duplicate/unknown writes conservatively.
   return previous.resource === request.resource
+    && (previous.database === undefined || previous.database === (request.database ?? database.database))
     && [environment.id, environment.name, ...environment.aliases].some(value => normalizeName(value) === selector)
 }
 
@@ -86,6 +87,7 @@ export function requireSafeDatabaseContinuation(session: Session, target: Databa
   }
   if (!requiresRetryEvidence && (!bindPrevious || !previous)) return
   if (previous && sameDatabase(previous.request, target) && previous.request.host === request.host
+    && (previous.request.database !== undefined || target.database.additionalDatabases === undefined)
     && previous.request.sql === request.sql && previous.request.verifySql === request.verifySql && previous.request.expectedRows === request.expectedRows) {
     if (bindPrevious && previous.request.mode === request.mode) return
     if (previous.outcome === 'retryable' && previous.request.mode === request.mode) return

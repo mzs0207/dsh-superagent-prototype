@@ -11,7 +11,7 @@ import {
   RecordTransferSchema, type RecordTransfer,
   type HostCredentials, type HostWrite, type ManagedHost, type ManagedResource, type ManagedView, type PrivateKeySecret, type ResourceWrite,
 } from './managed-types.ts'
-import { MAX_PRIVATE_KEY_LENGTH } from './api.ts'
+import { MAX_PRIVATE_KEY_LENGTH, resourceLoginChanged } from './api.ts'
 import { CatalogWriteSchema, SHARED_ENVIRONMENT, StoredCatalogSchema, type CatalogResource, type CatalogWrite,
   type StoredCatalog, type StoredProject } from './catalog-types.ts'
 import { repositoryMarkdown, RepositorySnapshotSchema, type RepositorySnapshot } from './repository.ts'
@@ -37,7 +37,7 @@ const StoredHostSchema = HostWriteSchema.omit({ revision: true, password: true, 
 }).strict().transform(({ projects: _, ...host }) => host)
 const resourceSecret = { id: z.uuid(), secret: SecretSchema }
 const StoredResourceSchema = z.union([
-  PostgresResourceSchema.extend(resourceSecret),
+  PostgresResourceSchema.safeExtend(resourceSecret),
   // Old vaults may still have these fields. Ignore them on read and omit them on the next save.
   WebsiteResourceSchema.safeExtend({ ...resourceSecret, role: z.unknown().optional(), apiPaths: z.unknown().optional(),
     webPaths: z.unknown().optional() }).transform(({ role: _, apiPaths: _api, webPaths: _web, ...resource }) => resource),
@@ -317,11 +317,9 @@ export class ManagedStore {
       } else {
         if (!previous) throw new RemoteManagementError(404, 'resource_not_found', 'Environment resource was not found.')
         if (previous.type !== fields.type) throw invalid()
-        const changedTarget = fields.username !== previous.username || (fields.type === 'postgresql' && previous.type === 'postgresql'
-          ? fields.host !== previous.host || fields.port !== previous.port || fields.database !== previous.database || fields.ca !== previous.ca
-          : fields.type === 'website-account' && previous.type === 'website-account'
-            && (fields.origin !== previous.origin || fields.system !== previous.system))
-        if (changedTarget && !password) throw new RemoteManagementError(400, 'password_required', 'Re-enter the password when changing a login target.')
+        if (!password && resourceLoginChanged(previous, fields)) {
+          throw new RemoteManagementError(400, 'password_required', 'Re-enter the password when changing a login target.')
+        }
         resources[index] = { ...fields, id, secret: password ? encrypt(key, id, password) : previous.secret }
       }
       return this.#commit(state)

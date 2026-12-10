@@ -7,6 +7,9 @@ const SelectorSchema = z.string().min(1).max(200)
   .refine(value => value.trim().length > 0, 'A nonempty selector is required')
   .transform(value => value.trim())
 const ContainerSchema = z.string().min(1).max(200).regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/u)
+const FilePathSchema = z.string().min(2).max(4096).refine(value =>
+  value.startsWith('/') && !value.endsWith('/') && !/[\u0000-\u001f\u007f-\u009f]/u.test(value),
+  'Use an absolute path to a file inside the container')
 const TimestampSchema = z.iso.datetime({ offset: true }).refine(value =>
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value), 'A full RFC3339 timestamp is required')
 const DurationSchema = z.string().regex(/^[1-9]\d{0,8}[smh]$/).refine(value => {
@@ -18,8 +21,9 @@ const SinceSchema = z.union([DurationSchema, TimestampSchema])
 export const InspectSchema = z.object({
   environment: SelectorSchema,
   server: SelectorSchema.optional(),
-  action: z.enum(['status', 'logs', 'images', 'top', 'containers', 'resources', 'docker_version']),
+  action: z.enum(['status', 'logs', 'images', 'top', 'containers', 'resources', 'docker_version', 'file_sha256']),
   container: ContainerSchema.optional(),
+  path: FilePathSchema.optional(),
   // Apply 100 only when building logs; a schema-wide default would invalidate other actions.
   tail: z.number().int().min(1).max(1000).optional(),
   since: SinceSchema.optional(),
@@ -29,10 +33,18 @@ export const InspectSchema = z.object({
       if (request[field] !== undefined) ctx.addIssue({ code: 'custom', path: [field], message: `${field} is only allowed for logs` })
     }
   }
-  const needsContainer = request.action === 'logs' || request.action === 'top'
+  const fileCheck = request.action === 'file_sha256'
+  const needsContainer = request.action === 'logs' || request.action === 'top' || fileCheck
   if (needsContainer !== (request.container !== undefined)) {
     ctx.addIssue({ code: 'custom', path: ['container'],
-      message: needsContainer ? 'A container name or ID is required' : 'container is only allowed for logs or top' })
+      message: needsContainer ? 'A container name or ID is required' : 'container is only allowed for logs, top or file_sha256' })
+  }
+  if (fileCheck && request.server === undefined) {
+    ctx.addIssue({ code: 'custom', path: ['server'], message: 'Select one server for a container file checksum' })
+  }
+  if (fileCheck !== (request.path !== undefined)) {
+    ctx.addIssue({ code: 'custom', path: ['path'],
+      message: fileCheck ? 'A container file path is required' : 'path is only allowed for file_sha256' })
   }
 })
 
@@ -84,6 +96,10 @@ function remoteCommand(target: InspectionTarget, request: InspectRequest): strin
     case 'images': return command([...prefix, 'image', 'ls'])
     case 'docker_version': return command([...prefix, 'version'])
     case 'top': return command([...prefix, 'top', request.container!])
+    // The script is fixed. Pass the filename as data and bound runtime even if the SSH session disconnects.
+    case 'file_sha256': return command([...prefix, 'exec', request.container!, 'timeout', '-k', '2s', '10s', 'sh', '-c',
+      '[ -f "$1" ] || { printf "%s\\n" "Not a regular file or not accessible" >&2; exit 1; }; exec sha256sum < "$1"',
+      'file_sha256', request.path!])
     case 'logs': return command([...prefix, 'logs', '--timestamps', '--tail', String(request.tail ?? 100),
       ...(request.since === undefined ? [] : ['--since', request.since]), request.container!])
   }

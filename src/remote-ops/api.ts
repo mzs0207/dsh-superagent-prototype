@@ -1,4 +1,4 @@
-import type { ManagedView, EnvironmentWrite, HostWrite, HostKeyProbe, ConnectionTest, PrivateKeySecret, RecordTransfer, ResourceAction, ResourceWrite } from './managed-types.ts'
+import type { ManagedView, EnvironmentWrite, HostWrite, HostKeyProbe, ConnectionTest, PrivateKeySecret, RecordTransfer, ResourceCheck, ResourceWrite } from './managed-types.ts'
 import type { CatalogWrite } from './catalog-types.ts'
 import type { ProjectSummaryView } from './project-refresh.ts'
 import type { ImportPreview, PortableBundle } from './portable.ts'
@@ -6,9 +6,28 @@ import type { ImportPreview, PortableBundle } from './portable.ts'
 export const REMOTE_PAGE = '/environment-resources'
 export const REMOTE_API = `${REMOTE_PAGE}/api/`
 export const MAX_PRIVATE_KEY_LENGTH = 16_384
+export const MAX_DATABASES = 50
+export const MAX_DATABASE_NAME_LENGTH = 100
 
 export const WEBSITE_SYSTEMS = ['oms', 'community', 'zentao'] as const
 export type WebsiteSystem = typeof WEBSITE_SYSTEMS[number]
+
+type ResourceLogin = { username: string } & (
+  { type: 'postgresql'; host: string; port: number; ca?: string }
+  | { type: 'website-account'; origin: string; system?: WebsiteSystem }
+)
+
+/** Only a change to the saved login target requires re-entering the credential. */
+export function resourceLoginChanged(saved: ResourceLogin, next: ResourceLogin): boolean {
+  if (saved.username !== next.username.trim()) return true
+  if (saved.type === 'postgresql' && next.type === 'postgresql') {
+    return saved.host !== next.host.trim() || saved.port !== next.port || (saved.ca ?? '') !== (next.ca?.trim() ?? '')
+  }
+  if (saved.type === 'website-account' && next.type === 'website-account') {
+    return saved.origin !== next.origin.replace(/\/$/u, '') || (saved.system ?? 'oms') !== (next.system ?? 'oms')
+  }
+  return true
+}
 
 /** HTTPS or literal private IPv4 HTTP. ZenTao can additionally live under an installation path. */
 export function isWebsiteAddress(value: string, system: WebsiteSystem): boolean {
@@ -41,7 +60,9 @@ export interface RemoteApi {
   'POST remote/environments/:environment/resources': { body: ResourceWrite; response: ManagedView }
   'PUT remote/environments/:environment/resources/:resource': { body: ResourceWrite; response: ManagedView }
   'DELETE remote/environments/:environment/resources/:resource': { body: { revision: number }; response: ManagedView }
-  'POST remote/environments/:environment/resources/:resource/check': { body: { revision: number; action: ResourceAction }; response: ConnectionTest }
+  'POST remote/environments/:environment/resources/:resource/check': {
+    body: Omit<ResourceCheck, 'environment' | 'resource'> & { revision: number }; response: ConnectionTest
+  }
   'POST remote/environments/:environment/catalog': { body: CatalogWrite; response: ManagedView }
   'PUT remote/environments/:environment/catalog/:resource': { body: CatalogWrite; response: ManagedView }
   'DELETE remote/environments/:environment/catalog/:resource': { body: { revision: number }; response: ManagedView }

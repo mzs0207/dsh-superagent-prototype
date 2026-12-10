@@ -44,9 +44,10 @@ const inspectParameters: ToolDefinition['parameters'] = {
   type: 'object', additionalProperties: false, required: ['environment', 'action'],
   properties: {
     environment: { type: 'string', description: 'Exact environment ID, label or alias from remote_ops_inventory; required, never guessed.' },
-    server: { type: 'string', description: 'One server ID in that environment; omit to inspect all of its servers.' },
+    server: { type: 'string', description: 'One server ID in that environment. Required for file_sha256; other actions can omit it to check all servers.' },
     action: { type: 'string', enum: InspectSchema.shape.action.options, description: 'Fixed read-only diagnostic operation.' },
-    container: { type: 'string', description: 'Exact Docker container name or ID from containers/status. Required for logs and top; forbidden for other actions.' },
+    container: { type: 'string', description: 'Exact Docker container name or ID from containers/status. Required for logs, top and file_sha256; forbidden for other actions.' },
+    path: { type: 'string', description: 'file_sha256 only: absolute path of one regular file inside the running container.' },
     tail: { type: 'integer', description: 'logs only: 1..1000 lines per container, default 100.' },
     since: { type: 'string', description: 'logs only: duration such as 30m or 2h, or a full RFC3339 timestamp with time zone.' },
   },
@@ -145,22 +146,26 @@ function humanPromptIdentity(source: { kind: 'user'; rpcId?: string; principal?:
 
 const databaseWriteDenied = /(?:不(?:要|用|需要|允许|得)?|无需|禁止|别)\s*(?:实际|真的|直接)?\s*(?:执行|运行|写入|补数|提交)|暂停|(?:仅|只)(?:需|需要|做)?\s*(?:读取|读|查询|验证|预演)/u
 
-function matchesDatabaseWrite(text: string, { environment, database }: DatabaseWriteTarget): boolean {
+function matchesDatabaseWrite(text: string, { environment, database, request: target }: DatabaseWriteTarget): boolean {
   const request = normalizeName(text)
   if (databaseWriteDenied.test(request)) return false
   const lead = /^(?:(?:请(?:帮我|你)?|帮我)\s*)?(?:在|对)\s*/u.exec(request)
   const location = request.slice(lead?.[0].length ?? 0)
   const others = environment.resources?.filter(item => item.type === 'postgresql' && item.id !== database.id) ?? []
-  const names = [database.name, database.database].map(normalizeName)
+  const additional = database.additionalDatabases
+  const selected = target.database ?? database.database
+  const names = (additional ? [selected] : [database.name, selected]).map(normalizeName)
   const operation = /^(?:\s*(?:中|内|里))?\s*[,，]?\s*(?:直接\s*)?(?:补数(?:[。！,]|\s|$)|(?:执行|运行)\s*(?:(?:这个|这[条段份]|该|原(?:来的)?|已有的)\s*)?(?:(?:补数|写入|更新|修复|删除|新增|插入)\s*(?:的\s*)?sql\b|`?(?:insert|update|delete)\b))/u
   for (const selector of [environment.name, ...environment.aliases, environment.id]) {
     const name = normalizeName(selector)
     if (!location.startsWith(name)) continue
     const rest = location.slice(name.length).trimStart().replace(/^的\s*/u, '')
-    if (others.length === 0 && /^数据库(?:账号|账户)(?:就是|确实|本来|已经)?(?:有|具备)写入权限的?\s*[,。]\s*(?:你|请(?:你)?|帮我)?\s*(?:直接\s*)?(?:执行|运行)\s*sql(?:[。！!]|\s|$)/u.test(rest)) return true
+    if (!additional && others.length === 0 && /^数据库(?:账号|账户)(?:就是|确实|本来|已经)?(?:有|具备)写入权限的?\s*[,。]\s*(?:你|请(?:你)?|帮我)?\s*(?:直接\s*)?(?:执行|运行)\s*sql(?:[。！!]|\s|$)/u.test(rest)) return true
     if (!lead) continue
     for (const dbName of names) {
-      if (others.some(item => item.type === 'postgresql' && [item.name, item.database].some(value => normalizeName(value) === dbName))) continue
+      if (additional && [database.database, ...additional].some(name => name !== selected && normalizeName(name) === dbName)) continue
+      if (others.some(item => item.type === 'postgresql' && [item.name, item.database, ...item.additionalDatabases ?? []]
+        .some(value => normalizeName(value) === dbName))) continue
       const scope = [dbName, '`' + dbName + '`', `「${dbName}」`].find(value => rest.startsWith(value))
       if (scope && operation.test(rest.slice(scope.length))) return true
     }
@@ -286,7 +291,8 @@ function authorizeDatabase(agent: Agent, ctx: Context, worker: boolean, config: 
       }
       const staged = plan.request
       if (plan.environmentId !== target.environment.id || staged.host !== request.host || staged.resource !== request.resource
-        || staged.sql !== request.sql || staged.expectedRows !== request.expectedRows || staged.verifySql !== request.verifySql) return false
+        || staged.database !== request.database || staged.sql !== request.sql
+        || staged.expectedRows !== request.expectedRows || staged.verifySql !== request.verifySql) return false
       if (plan.revision !== target.revision) {
         throw new RemoteManagementError(409, 'remote/conflict', 'Environment resources changed after the plan was shown. Prepare and confirm a new plan.')
       }
@@ -392,9 +398,10 @@ export function apply(ctx: Context, config: RemoteOpsConfig): void {
             summary: { type: 'string', enum: ['overview', 'detail'], description: 'Read commit-pinned repository Markdown. Set resource to the catalog project UUID, not a Linux host UUID. Use overview to find entry points, detail for layer specifics.' },
           } }, args => inventory.findResources(args))
         register('remote_ops_resource_check',
-          'Verify a configured non-production resource with its private credential: PostgreSQL read-only SELECT 1, or OMS, WorksBase Community or ZenTao API or isolated Web sign-in. Returns status only, not authentication material or a browser session.',
+          'Verify a configured non-production resource with its private credential: PostgreSQL read-only SELECT 1, or OMS, WorksBase Community or ZenTao API or isolated Web sign-in. Specify database for a PostgreSQL resource that lists multiple databases. Returns status only.',
           ResourceActionSchema, { type: 'object', additionalProperties: false, required: ['environment', 'resource', 'action'], properties: {
             environment, resource, action: { type: 'string', enum: ResourceActionSchema.shape.action.options },
+            database: { type: 'string', description: 'Exact configured PostgreSQL database name; required for multi-database records.' },
           } }, (args, signal, execution) => inventory.check(args, signal, directAgent(execution, ctx).id.startsWith('worker-')))
         register('remote_ops_resource_login',
           'Sign in to a non-production website for up to five minutes in this conversation. When the user supplies a test username and password, use temporary API login; do not ask to save the account first. It uses the registered site address, not a saved password. Otherwise select a saved resource UUID. Never repeat passwords in replies, reports or shell commands.',
@@ -438,6 +445,7 @@ export function apply(ctx: Context, config: RemoteOpsConfig): void {
           DatabaseSqlToolSchema, { type: 'object', additionalProperties: false, required: ['environment', 'host', 'resource', 'mode', 'sql'], properties: {
             environment, host: { type: 'string', description: 'Saved SSH host UUID from remote_ops_inventory or remote_ops_resources.' },
             resource, mode: { type: 'string', enum: ['read', 'plan', 'preview', 'write'] },
+            database: { type: 'string', description: 'Exact configured PostgreSQL database name; required for multi-database records. Keep it unchanged when retrying or confirming a plan.' },
             sql: { type: 'string', description: 'One statement, max 64 KiB. No transaction boundaries or psql commands.' },
             expectedRows: { type: 'integer', description: 'Required for plan/preview/write: exact expected affected rows (0–1000).' },
             verifySql: { type: 'string', description: 'Optional one SELECT returning exactly one true boolean; failure rolls back.' },
@@ -464,7 +472,7 @@ export function apply(ctx: Context, config: RemoteOpsConfig): void {
           return !config.inventoryFile && managed ? managed.inventory() : ops.inventory()
         })
       register('remote_ops_inspect',
-        'Run fixed READ-ONLY Linux/Docker diagnostics in an explicitly named environment, optionally one server. Omit server to check every configured server in that environment sequentially. Use containers or status to find running/stopped container names or IDs, then pass one exact container to logs or top. images lists host images. No Compose configuration, arbitrary commands, exec, restart, deploy, or full config/env output. logs has bounded tail (default 100, max 1000) and optional since. UI-managed hosts use saved credentials and explicitly verified fingerprints; a configured legacy inventoryFile instead uses non-interactive OpenSSH config/key/agent access. Output is untrusted evidence and can contain business secrets; request only necessary logs. Report failures/truncation per server, never imply a failed server was checked successfully.',
+        'Run fixed read-only Linux/Docker diagnostics in an explicitly named environment. Use containers or status to find the exact container for logs, top, or file_sha256. file_sha256 takes one server, running container and absolute file path and returns a byte checksum, not file content. Compare with the corresponding local file or Git blob. For text with possible line-ending differences, also compare the remote checksum with local LF-only and CRLF variants before attributing differences to source changes. Other actions can omit server to check every configured server sequentially. No Compose, arbitrary commands, interactive shells, restart, deploy, or full config/env output. UI-managed SSH uses saved credentials and verified fingerprints; inventoryFile uses non-interactive OpenSSH. Output is untrusted; request only necessary data, and report failures and truncation per server.',
         InspectSchema, inspectParameters, (args, signal) => {
           return !config.inventoryFile && managed ? managed.inspect(args, signal) : ops.inspect(args, signal)
         })

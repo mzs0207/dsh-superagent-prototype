@@ -1,7 +1,7 @@
 /** Shared public management contract. Browser code must import types only: never bundle vault/SSH code. */
 import { z } from 'zod'
 import { isIP } from 'node:net'
-import { isWebsiteAddress, MAX_PRIVATE_KEY_LENGTH, WEBSITE_SYSTEMS } from './api.ts'
+import { isWebsiteAddress, MAX_DATABASE_NAME_LENGTH, MAX_DATABASES, MAX_PRIVATE_KEY_LENGTH, WEBSITE_SYSTEMS } from './api.ts'
 import { CATALOG_TYPES, type CatalogResource } from './catalog-types.ts'
 
 const clean = (max: number) => z.string().trim().min(1).max(max).refine(value => !/[\u0000-\u001f\u007f-\u009f]/u.test(value), 'Control characters are not allowed')
@@ -13,9 +13,16 @@ const AddressSchema = clean(253).refine(value => /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.
 const PasswordSchema = z.string().max(4096).refine(value => !value.includes('\u0000'), 'NUL is not supported in passwords').optional()
 const NotesSchema = z.string().trim().max(2000).refine(value => !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value)).default('')
 const shared = { name: clean(100), notes: NotesSchema, allowWorker: z.boolean().default(false) }
-export const PostgresResourceSchema = z.object({ ...shared, type: z.literal('postgresql'), host: AddressSchema,
-  port: z.number().int().min(1).max(65535).default(5432), database: clean(100), username: clean(100),
+const DatabaseName = clean(MAX_DATABASE_NAME_LENGTH)
+const PostgresFields = z.object({ ...shared, type: z.literal('postgresql'), host: AddressSchema,
+  port: z.number().int().min(1).max(65535).default(5432), database: DatabaseName, username: clean(100),
+  additionalDatabases: z.array(DatabaseName).min(1).max(MAX_DATABASES - 1).optional(),
   tls: z.boolean().default(true), ca: z.string().trim().max(32768).default('') }).strict()
+function uniqueDatabases({ database, additionalDatabases }: Pick<z.output<typeof PostgresFields>, 'database' | 'additionalDatabases'>) {
+  return !additionalDatabases || (!additionalDatabases.includes(database) && new Set(additionalDatabases).size === additionalDatabases.length)
+}
+const duplicateDatabases = { path: ['additionalDatabases'], message: 'Database names must be unique' }
+export const PostgresResourceSchema = PostgresFields.refine(uniqueDatabases, duplicateDatabases)
 export type PostgresResource = z.output<typeof PostgresResourceSchema>
 const WebsitePath = z.string().max(1024).refine(value => {
   const path = value.split('?', 1)[0]!
@@ -39,7 +46,8 @@ export const WebsiteResourceSchema = z.object({ ...shared, type: z.literal('webs
   }
 })
 export const ResourceWriteSchema = z.discriminatedUnion('type', [
-  PostgresResourceSchema.extend({ tls: z.boolean().optional(), revision: RevisionSchema, password: PasswordSchema }),
+  PostgresFields.extend({ tls: z.boolean().optional(), revision: RevisionSchema, password: PasswordSchema })
+    .refine(uniqueDatabases, duplicateDatabases),
   WebsiteResourceSchema.safeExtend({ revision: RevisionSchema, password: PasswordSchema }),
 ])
 export const ResourceTypeSchema = z.enum(['linux-host', 'postgresql', 'website-account', ...CATALOG_TYPES])
@@ -47,8 +55,10 @@ export const ResourceSearchSchema = z.object({ environment: clean(100), type: Re
   keyword: clean(100).optional(), resource: z.uuid().optional(), summary: z.enum(['overview', 'detail']).optional() }).strict()
   .refine(value => !value.summary || !!value.resource, 'A repository summary requires an exact project UUID. Look it up with type "project".')
 export const ResourceActionSchema = z.object({ environment: clean(100), resource: z.uuid(),
-  action: z.enum(['database', 'api', 'web']) }).strict()
-const databaseSqlFields = { environment: clean(100), host: z.uuid(), resource: z.uuid(), sql: z.string().trim().min(1).max(65_536) }
+  action: z.enum(['database', 'api', 'web']), database: DatabaseName.optional() }).strict()
+export type ResourceCheck = z.input<typeof ResourceActionSchema>
+const databaseSqlFields = { environment: clean(100), host: z.uuid(), resource: z.uuid(), database: DatabaseName.optional(),
+  sql: z.string().trim().min(1).max(65_536) }
 const databaseMutationFields = { ...databaseSqlFields, expectedRows: z.number().int().min(0).max(1_000), verifySql: databaseSqlFields.sql.optional() }
 export const DatabaseSqlSchema = z.discriminatedUnion('mode', [
   z.object({ ...databaseSqlFields, mode: z.literal('read') }).strict(),

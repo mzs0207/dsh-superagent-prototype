@@ -55,8 +55,9 @@ export function registerRemoteHttp(web: Context['webServer'], remote: ManagedRem
     'DELETE remote/environments/:environment/resources/:resource': async ({ params, body }) =>
       store.deleteResource(params.environment, params.resource, DeleteSchema.parse(await body()).revision),
     'POST remote/environments/:environment/resources/:resource/check': async ({ params, body, signal }) => {
-      const { revision, action } = z.object({ revision: RevisionSchema, action: ResourceActionSchema.shape.action }).strict().parse(await body())
-      return remote.check({ ...params, action }, signal, false, revision)
+      const { revision, ...request } = ResourceActionSchema.pick({ action: true, database: true })
+        .extend({ revision: RevisionSchema }).parse(await body())
+      return remote.check({ ...params, ...request }, signal, false, revision)
     },
     'POST remote/environments/:environment/catalog': async ({ params, body }) => {
       const input = CatalogWriteSchema.parse(await body())
