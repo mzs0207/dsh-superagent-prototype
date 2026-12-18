@@ -4,15 +4,17 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { key } from '../core/ids.ts'
 
 const REPAIR = /修复|修好|修一下|只改|解决这个问题|(?:修改|改一下|改成|改为|补上).{0,50}(?:函数|接口|代码|条件|过滤|逻辑|[一1]行|\w+\(\))|\b(?:fix|patch|repair)\b/i
-const READ_ONLY = /只(?:需|要)?(?:查|看|分析|排查|定位|读)|(?:不[要用必做]?|别|禁止|无需|暂不|先不).{0,6}(?:修改|改代码|改动|修复|动代码)|\b(?:read.only|diagnose only|do not (?:fix|edit|modify))\b/i
+// Negate the action, not a symptom such as “不生效，请修复”.
+const READ_ONLY = /只(?:需|要)?(?:查|看|分析|排查|定位|读)|(?:不(?:要|用|必|许|准|允许|需要|得|想)?|别|禁止|无需)(?:\s*(?:现在|此时|此刻|暂时|马上|立即|立刻|急着|就|再|去|帮我|实际|直接|自动|擅自|尝试|进行|做|作|任何|对代码)){0,3}\s*(?:修改|改代码|改动|修复|动代码)|\b(?:read[ -]only|diagnose only|(?:do not|don't) (?:fix|edit|modify))\b/i
 const COMPLEX = /生产(?:库|环境|数据|上)|上线|发布到|部署|权限|授权|鉴权|认证|支付|结算|并发|事务|迁移|跨(?:库|服务|模块)|重构|架构|安全|表结构|数据修复|批量|\b(?:prod(?:uction)?|deploy|migrat\w*|schema|auth\w*(?!\s*:)|security|payment|concurren\w*|refactor\w*|cross.service)\b/i
 const FOLLOW_UP = /这个|该问题|此问题|上面|上述|\b(?:it|this|that)\b|^(?:请|帮我)?修复(?:一下)?[。！!]?$/i
 const LOCAL = /(?:[一1]行|只改|仅改|局部|单个函数|就改|\bone.line\b|\btypo\b|\b\w+\(\))/i
 const DIAGNOSIS = /根因(?:是|在|已|：|:)|已(?:经)?定位|原因是|建议修复|(?:缺少|漏了|少了|未过滤|没有过滤|没把).{0,16}(?:`|条件|字段|校验)|root cause (?:is|was|confirmed)|root cause:/i
 const SHELL_RISK = /(?:^|[\n;&|])\s*(?:(?:sudo|uv run|python[\d.]* -m)\s+)?(?:[\w./-]+\/)?(?:alembic|deploy(?:\.\w+)?|kubectl|terraform|psql|git (?:push|merge|rebase|reset))(?=\s|$|[;&|])/i
 const CHECK = /(?:^|[\n;&|])\s*(?:(?:uv run|poetry run|pnpm exec|npx)\s+)?(?:[\w./-]+\/)?(?:python[\d.]*\s+-m\s+)?(?:pytest|vitest|unittest|jest|go test|cargo test|node --test|(?:npm|pnpm|yarn|bun) (?:run )?test)\b/i
-const FAILED = /\b[1-9]\d* (?:failed|errors?)\b|\bFAIL(?:ED)?\b|(?:exit code|exit status)[: ]+[1-9]/i
-const PASSED = /\b[1-9]\d* (?:passed|tests? successful)\b|^ok\s+\S+|^PASS\b/im
+// Recognize both count-first summaries and line-leading test statuses. A zero count proves neither failure nor success.
+const FAILED = /\b[1-9]\d* (?:failed|failures?|errors?)\b|(?:exit code|exit status)[: ]+[1-9]|^[^\w\r\n]*(?:not ok\b|fail(?:ed)?\b(?![ \t:=]*0\b))/im
+const PASSED = /\b[1-9]\d* (?:passed|tests? successful)\b|^ok\s+\S+|^[^\w\r\n]*pass(?:ed)?\b(?![ \t:=]*0\b)/im
 const GUIDANCE = '仅在已获授权的修复范围内，复用已证实的根因，核对目标版本、直接调用方和原始症状（含已有数据的读取路径）。局部明确时争取 3 轮内完成核对并做最小修改；有反证才扩大调查。先跑相关回归并复验原场景。除明确要求、受影响范围或失败证据需要外，不跑整套测试。长任务后台等待通知，不反复阻塞查询。保留所有授权、仓库和交付要求。'
 
 export interface RepairMetrics {
@@ -88,6 +90,7 @@ export class RepairTurn {
   readonly metrics: RepairMetrics = { steps: 0, investigationSteps: 0, checks: 0, verificationMs: 0, reminders: 0,
     reducedSteps: 0, compactionFailures: 0, skippedCompactions: 0 }
   active = false
+  enteredRepair = false
   private diagnosed = false
   private local = false
   private localSteps = 0
@@ -117,6 +120,7 @@ export class RepairTurn {
     if (READ_ONLY.test(request)) { this.active = false; this.notes = []; return }
     if (!REPAIR.test(request)) return
     if (!this.active) this.notes.push(GUIDANCE)
+    this.enteredRepair = true
     this.active = true
     this.local ||= LOCAL.test(request) || DIAGNOSIS.test(request) || prior === 'diagnosed'
   }

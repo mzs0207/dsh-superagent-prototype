@@ -86,7 +86,7 @@ export class Runtime extends Service implements SourceHost {
   readonly masterId: string
   private readonly sourceLinks = new TextCache(200_000)
   private readonly stopped = new AbortController()
-  private readonly disposers: (() => void)[] = []
+  private readonly disposers: (() => void | Promise<void>)[] = []
   private readonly personal: FeishuPersonal
   private personalRun?: Promise<void>
   private releaseLock?: () => Promise<void>
@@ -395,7 +395,7 @@ export class Runtime extends Service implements SourceHost {
       await this.executor.shutdown()
       this.executor.dispose()
       this.sessions.dispose()
-      for (const dispose of this.disposers.reverse()) dispose()
+      for (const dispose of this.disposers.reverse()) await dispose()
       await this.ctx.sessionPersistence.flush()
     } finally {
       // Close the database before releasing the directory lock so another process cannot open the database mid-write; a compromised lock may already be released.

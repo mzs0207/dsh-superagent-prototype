@@ -1,9 +1,12 @@
+import { setImmediate } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentModel, modelSelectionProjectionDefinition, type Agent } from '@deepseek-ai/dsh-agent'
 import { LlmAdapter, LlmRuntime, ReasoningEffortId, createUserMessage, type GenerateOptions, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, expect, it, vi } from 'vitest'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { key } from '../src/core/ids.ts'
+import { KV } from '../src/kv.ts'
 
 let host: Host
 const restoreAgents: (() => void)[] = []
@@ -27,6 +30,8 @@ async function setup(efforts = ['low', 'medium', 'high', 'max']) {
     }
   }
   llm.registerAdapter(['local'], new Adapter())
+  const flush = vi.fn(async (_session: Session) => true)
+  ctx.reflect.provide('sessions', { flush })
   host = await startRuntime(undefined, ctx)
   function driver(id = 'ordinary', initial: { provider: string; model: string; reasoningEffort?: typeof max } = route, parent?: string) {
     const session = Session.create(SessionId(id), [], parent
@@ -80,7 +85,7 @@ async function setup(efforts = ['low', 'medium', 'high', 'max']) {
     }
     return { agent, start, end, next, tool, emit, finish, advance, compact, model }
   }
-  return { driver, calls }
+  return { driver, calls, flush }
 }
 
 afterEach(async () => {
@@ -264,6 +269,151 @@ it('returns to the original effort for multiple files and recovers an interrupte
   const resumed = driver('resumed', interrupted.model.current()!)
   await host.ctx.parallel('agent/created', { agent: resumed.agent, source: 'resume' })
   expect(resumed.model.current()).toEqual(route)
+})
+
+it('distinguishes a negative symptom from a request not to change code', async () => {
+  const { driver } = await setup()
+  for (const text of ['不生效，请修复', '不生效，请现在就修复', '登录不正常请修复', '开关不生效。帮我修复这个问题']) {
+    const d = driver(text)
+    d.start()
+    expect(await d.next(human(text))).toContain('原始症状')
+    await d.tool('read', { file_path: 'setting.py' })
+    expect(d.model.current()?.reasoningEffort).toBe('high')
+    d.end()
+  }
+  for (const text of ['暂不修复', '先别直接修复', '不需要进行修复', '只排查，不要改代码', 'do not fix this',
+    '不要现在修复，先说原因', '先别现在就修复', '暂时不要马上修复', '不要立刻帮我修复', '别急着修复']) {
+    const d = driver(text)
+    d.start()
+    expect(await d.next(human(text))).toBe('')
+    await d.tool('read', { file_path: 'setting.py' })
+    expect(d.model.current()).toEqual(route)
+    d.end()
+  }
+})
+
+it('interprets zero failure counts, TAP failures and exit markers before recommending completion', async () => {
+  const { driver } = await setup()
+  const examples = [
+    ['4 passed, 0 failed', true, false],
+    ['# pass 4\n# fail 0', true, false],
+    ['0 failed', false, false],
+    ['# pass 4\n# fail 1', false, true],
+    ['1 failed, 4 passed', false, true],
+    ['FAIL tests/login.spec.ts\n4 passed', false, true],
+    ['4 passed, 0 failed\n[exit code: 1]', false, true],
+  ] as const
+  for (const [index, [output, passed, failed]] of examples.entries()) {
+    const d = driver(`check-${index}`)
+    d.start(); await d.next(human(request)); await d.tool('edit', { file_path: 'app.ts' }); d.finish()
+    await d.next(); await d.tool('bash', { command: 'node --test' }, output); d.finish()
+    expect((await d.next()).includes('定向验证已通过'), output).toBe(passed)
+    expect(d.model.current()?.reasoningEffort, output).toBe(failed ? 'max' : 'medium')
+    d.end()
+  }
+})
+
+it.each(['先不要修改，只排查原因', '不要现在修复，先说原因'])('keeps repair metrics but stops guidance and downshifts after: %s', async steer => {
+  const { driver } = await setup()
+  const d = driver()
+  d.start(); await d.next(human(request)); await d.tool('read', { file_path: 'x.ts' }); d.finish()
+  await d.next(); await d.tool('edit', { file_path: 'x.ts' }, '', false, 35); d.finish()
+  expect(await d.next(human(steer))).toBe('')
+  expect(d.model.current()).toEqual(route)
+  await d.tool('bash', { command: 'pytest test_x.py' }, '2 passed')
+  d.finish(); expect(await d.next()).toBe(''); d.finish(); d.end()
+  d.start(); await d.next(human('只排查，不要修复')); d.finish(); d.end()
+  const records = host.runtime.optimization.records().items.filter(row => row.kind === 'repair-turn')
+  expect(records).toMatchObject([{ repair: { firstEditMs: 35, investigationSteps: 1, checks: 0 } }])
+})
+
+it('keeps the recovery marker through a failed checkpoint and clears it only after successful recovery', async () => {
+  const { driver, flush } = await setup()
+  const d = driver(), marker = KV.sessions.repairEffort(key(d.agent.id))
+  d.start(); await d.next(human(request)); await d.tool('read', { file_path: 'x.ts' })
+  const persisted = d.model.current()!
+  expect(persisted.reasoningEffort).toBe('medium')
+  flush.mockRejectedValueOnce(new Error('checkpoint unavailable'))
+  d.end('aborted')
+  await setImmediate()
+  expect(d.model.current()).toEqual(route)
+  expect(host.runtime.store.get(marker)?.applied).toBe('medium')
+  const resumed = driver('ordinary', persisted)
+  await host.ctx.parallel('agent/created', { agent: resumed.agent, source: 'resume' })
+  expect(resumed.model.current()).toEqual(route)
+  await vi.waitFor(() => expect(host.runtime.store.get(marker)).toBeUndefined())
+})
+
+it('recovers either durable side of a high-to-medium transition until its session checkpoint lands', async () => {
+  const { driver, flush } = await setup()
+  for (const persisted of ['high', 'medium', 'low']) {
+    const id = `interrupted-${persisted}`, d = driver(id)
+    d.start(); await d.next(human('帮我修复这个问题')); await d.tool('read', { file_path: 'x.ts' }); d.finish()
+    expect(d.model.current()?.reasoningEffort).toBe('high')
+    const checkpoint = Promise.withResolvers<boolean>()
+    flush.mockReturnValueOnce(checkpoint.promise)
+    try {
+      await d.next(); await d.tool('edit', { file_path: 'x.ts' })
+      await setImmediate()
+      expect(d.model.current()?.reasoningEffort).toBe('medium')
+      // A restarted host sees the new SQLite guard and only the session prefix that survived the crash.
+      const resumed = driver(id, { ...route, reasoningEffort: ReasoningEffortId(persisted) })
+      await host.ctx.parallel('agent/created', { agent: resumed.agent, source: 'resume' })
+      expect(resumed.model.current()?.reasoningEffort).toBe(persisted === 'low' ? 'low' : 'max')
+    } finally { checkpoint.resolve(true) }
+    await setImmediate()
+    expect(host.runtime.store.get(KV.sessions.repairEffort(key(id)))).toBeUndefined()
+  }
+})
+
+it('does not undo a manual high selection once medium was checkpointed', async () => {
+  const { driver } = await setup()
+  const d = driver()
+  d.start(); await d.next(human('修复这个问题')); await d.tool('read', { file_path: 'x.ts' }); d.finish()
+  await d.next(); await d.tool('edit', { file_path: 'x.ts' })
+  await setImmediate()
+  const manual = { ...route, reasoningEffort: ReasoningEffortId('high') }
+  const resumed = driver('ordinary', manual)
+  await host.ctx.parallel('agent/created', { agent: resumed.agent, source: 'resume' })
+  expect(resumed.model.current()).toEqual(manual)
+})
+
+it('a late successful flush cannot retire an identical downshift in the next turn', async () => {
+  const { driver, flush } = await setup()
+  const d = driver(), marker = KV.sessions.repairEffort(key(d.agent.id))
+  const checkpoint = Promise.withResolvers<boolean>()
+  flush.mockReturnValueOnce(checkpoint.promise)
+  try {
+    d.start(); await d.next(human(request)); await d.tool('read', { file_path: 'x.ts' }); d.end()
+    await setImmediate()
+    expect(d.model.current()).toEqual(route)
+    expect(flush).toHaveBeenCalledWith(d.agent.session)
+    expect(host.runtime.store.get(marker)?.applied).toBe('medium')
+    d.start(); await d.next(human(request)); await d.tool('read', { file_path: 'x.ts' })
+    checkpoint.resolve(true)
+    await setImmediate()
+    expect(host.runtime.store.get(marker)?.applied).toBe('medium')
+    expect(d.model.current()?.reasoningEffort).toBe('medium')
+    d.end()
+    await vi.waitFor(() => expect(host.runtime.store.get(marker)).toBeUndefined())
+  } finally { checkpoint.resolve(true) }
+})
+
+it('does not retire the override ahead of a manual selection checkpoint', async () => {
+  const { driver, flush } = await setup()
+  const d = driver(), marker = KV.sessions.repairEffort(key(d.agent.id))
+  const checkpoint = Promise.withResolvers<boolean>()
+  flush.mockReturnValueOnce(checkpoint.promise)
+  try {
+    d.start(); await d.next(human(request)); await d.tool('read', { file_path: 'x.ts' })
+    const manual = { ...route, model: 'manual' }
+    d.model.select(manual); d.emit('model/selection', manual); d.end()
+    await setImmediate()
+    expect(host.runtime.store.get(marker)?.applied).toBe('medium')
+    checkpoint.resolve(true)
+    await vi.waitFor(() => expect(host.runtime.store.get(marker)).toBeUndefined())
+    expect(d.model.current()).toEqual(manual)
+  } finally { checkpoint.resolve(true) }
 })
 
 it('does not count a cancelled summary and reopens an automatic route after five minutes', async () => {

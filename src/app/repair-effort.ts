@@ -2,14 +2,19 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { LlmModelReasoningInfo, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { randomUUID } from 'node:crypto'
 import { key } from '../core/ids.ts'
 import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
 
 export interface EffortOverride {
+  /** Older recovery markers have no id. Two new turns may choose exactly the same route and level. */
+  id?: string
   route: string
   original?: ReasoningEffortId
   applied: ReasoningEffortId
+  /** Until the new selection is durable the session log may still end at this temporary level. */
+  previous?: ReasoningEffortId
 }
 
 /** A manual selection wins, even when it arrives during a capability lookup or after an automatic downshift. */
@@ -21,7 +26,7 @@ export class RepairEffort {
   private manual = false
   private readonly name
 
-  constructor(private readonly agent: Agent, private readonly store: Store) {
+  constructor(private readonly agent: Agent, private readonly store: Store, private readonly afterFlush: (cleanup: () => void) => void) {
     this.name = KV.sessions.repairEffort(key(agent.id))
   }
 
@@ -36,7 +41,7 @@ export class RepairEffort {
   selectionChanged() {
     if (this.writing) return
     this.manual = true
-    if (this.override) { this.override = undefined; this.store.delete(this.name) }
+    this.retire()
   }
 
   prepare(ctx: Context, selection: Readonly<ModelSelection>, signal: AbortSignal) {
@@ -59,21 +64,37 @@ export class RepairEffort {
     const ceiling = info.efforts.findIndex(e => e.id === (base.reasoningEffort ?? info.defaultEffort))
     const lower = info.efforts.find((e, index) => index < ceiling && (e.id === target || e.id === 'high'))
     if (!lower || this.override?.applied === lower.id) return
-    const lease = { route: key(base.provider, base.model), original: base.reasoningEffort, applied: lower.id }
-    this.store.set(this.name, lease)
+    const lease = { id: randomUUID(), route: key(base.provider, base.model), original: base.reasoningEffort, applied: lower.id }
+    const previous = this.override?.applied
+    this.store.set(this.name, previous ? { ...lease, previous } : lease)
     this.override = lease
     this.select({ ...base, reasoningEffort: lower.id })
+    if (previous) this.checkpoint(lease, () => this.store.set(this.name, lease))
   }
 
   restore() {
     const lease = this.override
     if (!lease) return
     const current = this.agent.model.current()
-    if (current && current.reasoningEffort === lease.applied && key(current.provider, current.model) === lease.route) {
+    if (current?.reasoningEffort !== undefined && key(current.provider, current.model) === lease.route &&
+      (current.reasoningEffort === lease.applied || current.reasoningEffort === lease.previous)) {
       this.select({ provider: current.provider, model: current.model, ...(lease.original ? { reasoningEffort: lease.original } : {}) })
     }
+    this.retire()
+  }
+
+  private retire() {
+    const lease = this.override
+    if (!lease) return
     this.override = undefined
-    this.store.delete(this.name)
+    this.checkpoint(lease, () => this.store.delete(this.name))
+  }
+
+  private checkpoint(lease: EffortOverride, update: () => void) {
+    this.afterFlush(() => this.store.atomic(() => {
+      const current = this.store.get(this.name)
+      if (current && current.id === lease.id) update()
+    }))
   }
 
   private select(selection: ModelSelection) {

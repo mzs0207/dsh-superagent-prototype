@@ -75,6 +75,19 @@ function notice(text: string) {
 
 export function installConvergence(ctx: Context, masterId: string, store: Store, ledger: OptimizationLedger) {
   const states = new Map<Agent, State>()
+  const checkpoints = new Set<Promise<void>>()
+  function effortFor(agent: Agent) {
+    return new RepairEffort(agent, store, cleanup => {
+      // Manual selections are observed during publication. Let all persistence listeners enqueue the event first.
+      const checkpoint = Promise.resolve().then(async () => {
+        if (!await ctx.sessions.flush(agent.session)) throw new Error('No session durability listener')
+        cleanup()
+      }).catch(() => {
+        ctx.logger.warn('Unable to checkpoint restored reasoning effort; retaining the recovery marker')
+      }).finally(() => checkpoints.delete(checkpoint))
+      checkpoints.add(checkpoint)
+    })
+  }
   function eligible(agent: Agent) {
     const { origin, agentPreset } = agent.session.header
     return agent.id !== masterId && agentPreset !== 'dsh-superagent-router' && origin !== 'subagent'
@@ -92,7 +105,7 @@ export function installConvergence(ctx: Context, masterId: string, store: Store,
         states.set(agent, state)
       }
       state.run = new RepairTurn(event.time, event.data.turn, state.prior)
-      state.effort = new RepairEffort(agent, store)
+      state.effort = effortFor(agent)
       return
     }
     if (!state) return
@@ -112,7 +125,7 @@ export function installConvergence(ctx: Context, masterId: string, store: Store,
       if (event.type === 'turn/end') {
         state.prior = run.continuation(event.data.reason.kind === 'completed')
         state.run = undefined
-        if (run.active || run.metrics.compactionFailures || run.metrics.skippedCompactions) {
+        if (run.enteredRepair || run.metrics.compactionFailures || run.metrics.skippedCompactions) {
           ledger.repairTurn(agent.id, state.worker, run.turn, run.start, event.time, event.data.reason.kind, run.metrics)
         }
       } else {
@@ -132,7 +145,7 @@ export function installConvergence(ctx: Context, masterId: string, store: Store,
 
   const dispose = [
     ctx.on('agent/created', ({ agent }) => {
-      if (eligible(agent)) new RepairEffort(agent, store).recover()
+      if (eligible(agent)) effortFor(agent).recover()
       return undefined
     }),
     ctx.on('agent/disposed', ({ agent }) => { states.delete(agent) }),
@@ -175,9 +188,10 @@ export function installConvergence(ctx: Context, masterId: string, store: Store,
       return next()
     }),
   ]
-  return () => {
+  return async () => {
     for (const stop of dispose) stop()
     for (const state of states.values()) state.effort?.restore()
     states.clear()
+    await Promise.all(checkpoints)
   }
 }
