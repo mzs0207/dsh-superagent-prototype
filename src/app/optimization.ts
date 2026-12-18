@@ -7,6 +7,7 @@ import { CliError } from '../infra/commands.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import type { Store } from './store.ts'
 import type { EffectKind } from './effects.ts'
+import type { RepairMetrics } from './repair.ts'
 
 declare const __SUPERAGENT_VERSION__: string
 declare const __SUPERAGENT_BUILD__: string
@@ -37,6 +38,7 @@ export interface FailureObservation { reason: string; errors: FailureDiagnostic[
 export interface OptimizationRecord {
   id: string; at: string; kind: string; component: string; status: string; reason?: string; ticket?: string; assignment?: string; durationMs?: number
   episode?: string
+  repair?: RepairMetrics
   versions: { version: string; build: string; settings: number; prompts: number; workerModel: string; evalModel: string }
   verification?: { reproduction: boolean; tests: boolean; testWorktree: boolean; live: boolean; published: boolean; resolved: boolean }
   errors?: FailureDiagnostic[]
@@ -160,6 +162,12 @@ export class OptimizationLedger {
     this.observe(() => { this.insert({ id: attempt.id, at: attempt.at, kind: 'effect-attempt', component: attempt.kind, status: attempt.status,
       durationMs: attempt.durationMs, ...(attempt.ticketId ? { ticket: key(attempt.ticketId) } : {}),
       ...(attempt.status === 'failed' ? optimizationFailure(attempt.error) : {}) }) })
+  }
+  /** One bounded observation per turn. Do not retain prompts, paths, tool outputs or model responses. */
+  repairTurn(sessionId: string, ticketId: string | undefined, turn: number, start: number, end: number, status: string, repair: RepairMetrics): void {
+    this.observe(() => this.insert({ id: key('repair-turn', sessionId, String(turn), String(start)), at: new Date(end).toISOString(),
+      kind: 'repair-turn', component: ticketId ? 'worker' : 'conversation', status, durationMs: Math.max(0, end - start),
+      ...(ticketId ? { ticket: key(ticketId) } : {}), repair }))
   }
   workerRetry(ticketId: string, assignmentId: string, error: unknown, id: string): void {
     this.observe(() => { this.insert({ id: key('worker-retry', id), at: new Date(this.now()).toISOString(), kind: 'worker-retry',

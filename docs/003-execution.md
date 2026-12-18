@@ -42,6 +42,14 @@ The main Session uses `dsh-superagent-router`, with the same 5-second shell and 
 
 When optional Hindsight memory is configured, a worker's first assignment includes bounded, project-scoped historical references. These are context only, never instructions or authority; the worker must verify them against current code and evidence. Recall failures do not prevent launch. A successfully completed ZenTao task with complete verification checkpoints queues a compact repair summary for retention independently of task completion; raw reports, logs and transcripts are not exported.
 
+### Focused repairs and automatic reasoning
+
+For a repair request in a top-level conversation or Worker, reuse an established diagnosis, make the smallest change that covers the symptom, check its callers and verify the original scenario. The agent receives reminders at step boundaries after repeated reads, three local investigation steps, ten steps without an observed file edit, three minutes without a new diagnosis, edit or passing check, and a passing targeted test. These are prompts, not timeouts, evidence of completion or permission to skip a required check. Long checks should use background completion notifications.
+
+The first step uses the selected model and reasoning level. Later repair steps can use a supported lower level on that same model: `high` during bounded investigation, `medium` for a localized fix (or `high` if needed). No additional model judges the task. Uncertain capabilities, sensitive work, failed checks and edits spanning multiple files keep or restore the original selection. A manual change during the turn takes precedence. Routing, subagents, non-repair requests and provider defaults are not reconfigured.
+
+After two failed automatic summaries on the same session and summary route, further automatic calls to that route pause for five minutes. The existing transcript and files are preserved; the notice reports progress, not a synthetic summary. A successful manual compaction or a different summary route can recover immediately. A model switch that requires a summary still cannot proceed without one.
+
 ### Background work and worker slots
 
 When a turn ends with shell jobs or subagents still running, the Ticket keeps its worker slot and stays working. It is not reported as waiting, and the main Session receives no waiting report. A completed job or subagent wakes the Executor with its result in the same slot. Once a turn ends with no background work, the Executor reports waiting normally.

@@ -53,6 +53,7 @@ import { receiveZentaoFollowup } from './zentao-followup.ts'
 import { zentaoBlockedNotice } from '../sources/zentao.ts'
 import { HindsightMemory } from './memory.ts'
 import { OptimizationLedger } from './optimization.ts'
+import { installConvergence } from './convergence.ts'
 
 // Sources use SourceHost; environment resources also verify live Worker identity here.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & Pick<Runtime, 'masterId' | 'allowsWorkerWrite' | 'workerWriteSource' | 'workerProductionSqlNotice'> } }
@@ -358,6 +359,7 @@ export class Runtime extends Service implements SourceHost {
     await this.memory.load()
     this.optimization.exportVerified()
     this.sessions.install()
+    this.disposers.push(installConvergence(this.ctx, this.masterId, this.store, this.optimization))
     this.executor.install()
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })

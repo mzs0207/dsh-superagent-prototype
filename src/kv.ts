@@ -9,6 +9,7 @@ import type { Retry } from './sources/github.ts'
 import type { ZentaoWorkflow } from './app/tools/zentao.ts'
 import type { WaitReason } from './core/model.ts'
 import type { ConversationResult } from './app/conversations.ts'
+import type { EffortOverride } from './app/repair-effort.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }
@@ -37,6 +38,7 @@ export const KV = {
     interventionEpisode: family<{ id: string; signature: string }>('human-intervention-episode:') },
   /** Per-session prompt revision history and the latest turn result tracked by the conversation list. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:'),
+    repairEffort: family<EffortOverride>('session-repair-effort:'),
     result: family<ConversationResult>('session-result:') },
   /** Fingerprint of each successfully retained document, scoped to its Hindsight connection and repository. */
   memory: { retained: family<string>('memory-retained:') },

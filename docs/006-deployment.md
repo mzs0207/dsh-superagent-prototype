@@ -416,6 +416,8 @@ Records include hashed correlation keys, timestamps, duration, application versi
 
 `blocker-wait` records link a `started` row and a closing row through a hashed `episode` scoped to an assignment. Repeating the same intervention does not reset its start, even if a follow-up caused the notice to be reissued. Closure is `cleared` when a report clears the wait, `replaced` when a different intervention supersedes it, or `ended` when the assignment or ticket ends. Closing rows include elapsed wall time, not necessarily time the worker was idle. The ledger stores only the reason category (`approval`, `missing-input`, `external`, `auth-required`, `authentication-failed`, `unknown`), never the question or summary.
 
+`repair-turn` in `optimization --view records` measures a single active conversation or Worker turn with a repair request or summary failures. `repair.investigationSteps` counts completed steps before a successful native file edit; `firstEditMs` is absent if none was observed. `checks` and `verificationMs` measure recognized test commands and their foreground tool time, not a background job's lifetime. `reducedSteps`, `reminders`, `compactionFailures` and `skippedCompactions` describe automatic intervention. A completed turn is not proof the bug was fixed. Shell-only edits may not be recognized. No query, filename, session text or test output is added to these records.
+
 ```sh
 scripts/dsh-superagent optimization
 scripts/dsh-superagent optimization --view records --limit 50
