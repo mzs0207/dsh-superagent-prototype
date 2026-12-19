@@ -8,6 +8,8 @@
       name: dsh-superagent/remote-ops
     - id: dsh-superagent
       name: dsh-superagent
+    - id: dsh-superagent-supervisor
+      name: dsh-superagent/supervisor
     - id: dsh-superagent-github
       name: dsh-superagent/github-watch
     # Registered but off by default; configure the intranet host and select GitLab in Executor settings.

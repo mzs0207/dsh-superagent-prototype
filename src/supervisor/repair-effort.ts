@@ -5,7 +5,7 @@ import type { LlmModelReasoningInfo, ReasoningEffortId } from '@deepseek-ai/dsh-
 import { randomUUID } from 'node:crypto'
 import { key } from '../core/ids.ts'
 import { KV } from '../kv.ts'
-import type { Store } from './store.ts'
+import type { Store } from '../app/store.ts'
 
 export interface EffortOverride {
   /** Older recovery markers have no id. Two new turns may choose exactly the same route and level. */
@@ -63,7 +63,8 @@ export class RepairEffort {
     // The adapter guarantees ascending order, but effort ids are not portable to another model.
     const ceiling = info.efforts.findIndex(e => e.id === (base.reasoningEffort ?? info.defaultEffort))
     const lower = info.efforts.find((e, index) => index < ceiling && (e.id === target || e.id === 'high'))
-    if (!lower || this.override?.applied === lower.id) return
+    if (!lower) return this.restore()
+    if (this.override?.applied === lower.id) return
     const lease = { id: randomUUID(), route: key(base.provider, base.model), original: base.reasoningEffort, applied: lower.id }
     const previous = this.override?.applied
     this.store.set(this.name, previous ? { ...lease, previous } : lease)

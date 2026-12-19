@@ -53,10 +53,9 @@ import { receiveZentaoFollowup } from './zentao-followup.ts'
 import { zentaoBlockedNotice } from '../sources/zentao.ts'
 import { HindsightMemory } from './memory.ts'
 import { OptimizationLedger } from './optimization.ts'
-import { installConvergence } from './convergence.ts'
 
 // Sources use SourceHost; environment resources also verify live Worker identity here.
-declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & Pick<Runtime, 'masterId' | 'allowsWorkerWrite' | 'workerWriteSource' | 'workerProductionSqlNotice'> } }
+declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & Pick<Runtime, 'masterId' | 'allowsWorkerWrite' | 'workerWriteSource' | 'workerProductionSqlNotice' | 'attachSupervisor'> } }
 const now = (): string => new Date().toISOString()
 
 /**
@@ -87,6 +86,7 @@ export class Runtime extends Service implements SourceHost {
   private readonly sourceLinks = new TextCache(200_000)
   private readonly stopped = new AbortController()
   private readonly disposers: (() => void | Promise<void>)[] = []
+  private detachSupervisor?: () => Promise<void>
   private readonly personal: FeishuPersonal
   private personalRun?: Promise<void>
   private releaseLock?: () => Promise<void>
@@ -231,6 +231,14 @@ export class Runtime extends Service implements SourceHost {
   idle(): Promise<void> { return this.passes.idle() }
   pump(): Promise<void> { return this.passes.pump() }
   sendReplies(): Promise<void> { return this.outbox.sent() }
+  /** Both plugin unload and host shutdown must drain the same checkpoints before SQLite closes. */
+  attachSupervisor(install: (host: Pick<Runtime, 'masterId' | 'store' | 'optimization'>) => () => Promise<void>) {
+    if (this.closing() || this.detachSupervisor) throw new Error('Supervision is already attached or the host is stopping')
+    const stop = install(this)
+    let draining: Promise<void> | undefined
+    this.detachSupervisor = () => draining ??= stop().finally(() => { this.detachSupervisor = undefined })
+    return this.detachSupervisor
+  }
   /** A Worker-shaped session ID alone does not authorize website writes. */
   allowsWorkerWrite(agent: Agent): boolean {
     return this.websiteWorkerTicket(agent) !== undefined
@@ -359,7 +367,6 @@ export class Runtime extends Service implements SourceHost {
     await this.memory.load()
     this.optimization.exportVerified()
     this.sessions.install()
-    this.disposers.push(installConvergence(this.ctx, this.masterId, this.store, this.optimization))
     this.executor.install()
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
@@ -394,6 +401,7 @@ export class Runtime extends Service implements SourceHost {
       // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
       await this.executor.shutdown()
       this.executor.dispose()
+      await this.detachSupervisor?.()
       this.sessions.dispose()
       for (const dispose of this.disposers.reverse()) await dispose()
       await this.ctx.sessionPersistence.flush()

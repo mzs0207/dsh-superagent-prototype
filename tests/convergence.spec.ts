@@ -7,6 +7,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 import { key } from '../src/core/ids.ts'
 import { KV } from '../src/kv.ts'
+import { apply as mountSupervisor, Config as SupervisorConfig } from '../src/supervisor/index.ts'
 
 let host: Host
 const restoreAgents: (() => void)[] = []
@@ -15,7 +16,7 @@ const route = { provider: 'local', model: 'agent', reasoningEffort: max }
 const human = (text: string) => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
 const request = '修复 get_other_material()，只改一行过滤条件'
 
-async function setup(efforts = ['low', 'medium', 'high', 'max']) {
+async function setup(efforts = ['low', 'medium', 'high', 'max'], supervise?: (request: GenerateOptions) => Promise<string>) {
   const ctx = new Context(), llm = new LlmRuntime(ctx)
   const calls: string[] = []
   class Adapter extends LlmAdapter {
@@ -25,6 +26,12 @@ async function setup(efforts = ['low', 'medium', 'high', 'max']) {
       } } : {}) }
     }
     async *stream(options: GenerateOptions): AsyncGenerator<StreamChunk> {
+      if (options.purpose === 'supervision' && supervise) {
+        const text = await supervise(options)
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
       calls.push(`${options.model}/${options.reasoningEffort ?? 'default'}`)
       yield { type: 'finish', reason: { kind: 'stop' } }
     }
@@ -33,6 +40,9 @@ async function setup(efforts = ['low', 'medium', 'high', 'max']) {
   const flush = vi.fn(async (_session: Session) => true)
   ctx.reflect.provide('sessions', { flush })
   host = await startRuntime(undefined, ctx)
+  const plugin = ctx.plugin({ name: 'supervisor-test', apply: mountSupervisor },
+    SupervisorConfig({ provider: 'local', model: 'judge', useModel: !!supervise }))
+  await plugin
   function driver(id = 'ordinary', initial: { provider: string; model: string; reasoningEffort?: typeof max } = route, parent?: string) {
     const session = Session.create(SessionId(id), [], parent
       ? { ...Session.create(SessionId(id)).header, parentSession: SessionId(parent), origin: 'subagent' } : undefined)
@@ -85,13 +95,218 @@ async function setup(efforts = ['low', 'medium', 'high', 'max']) {
     }
     return { agent, start, end, next, tool, emit, finish, advance, compact, model }
   }
-  return { driver, calls, flush }
+  return { driver, calls, flush, plugin }
 }
 
 afterEach(async () => {
   for (const restore of restoreAgents.splice(0).reverse()) restore()
   await host?.stop()
   vi.useRealTimers()
+})
+
+it('supervises a local compatibility request, not a question or an actual auth change, and detaches cleanly', async () => {
+  const { driver, plugin } = await setup()
+  const d = driver()
+  d.start()
+  expect(await d.next(human('如果要兼容 /api/auth/auth/check-email，Kong 要怎么修改呢？'))).toBe('')
+  await d.tool('read', { file_path: 'kong.yml' }); d.finish()
+  expect(await d.next(human('这两个接口在 2.0 有做兼容吗'))).toBe('')
+  await d.tool('read', { file_path: 'routes.py' }); d.finish()
+  expect(d.model.current()).toEqual(route)
+  d.end()
+  d.start()
+  expect(await d.next(human('基于 main 给 GET /api/auth/auth/check-email 做路由兼容，新增别名'))).toContain('原始症状')
+  await d.tool('read', { file_path: 'kong.yml' })
+  expect(d.model.current()?.reasoningEffort).toBe('medium')
+  await d.next(human('还要修改鉴权逻辑，兼容新的签名'))
+  expect(d.model.current()).toEqual(route)
+  const live = driver('live')
+  live.start(); await live.next(human('请适配旧客户端接口')); await live.tool('edit', { file_path: 'router.ts' })
+  expect(live.model.current()?.reasoningEffort).toBe('medium')
+  await plugin.dispose()
+  expect(live.model.current()).toEqual(route)
+  const off = driver('disabled')
+  off.start(); expect(await off.next(human(request))).toBe('')
+  await off.tool('read', { file_path: 'x.py' })
+  expect(off.model.current()).toEqual(route)
+})
+
+it('asks a tool-free model using only fixed scope signals, and applies its judgment without echoing output', async () => {
+  const requests: GenerateOptions[] = []
+  const { driver, calls } = await setup(undefined, async opts => {
+    requests.push(opts)
+    return JSON.stringify({ effort: 'medium', action: 'focus' })
+  })
+  const d = driver()
+  d.start(); await d.next(human('给 /api/auth/auth/login 修改路由做兼容，备注：私有客户代号A TOKEN=abcdef'))
+  await setImmediate()
+  await d.tool('read', { file_path: 'private-token.ts' }, 'private-log'); d.finish()
+  expect(await d.next()).toContain('监督建议')
+  expect(calls).toEqual(['agent/max', 'agent/medium'])
+  expect(requests).toHaveLength(1)
+  expect(requests[0]).toMatchObject({ provider: 'local', model: 'judge', reasoningEffort: 'low', tools: [], purpose: 'supervision' })
+  expect(requests[0]?.sessionId).toBeUndefined()
+  await d.tool('read', { file_path: 'private-token.ts' }, 'private-log'); d.finish()
+  expect(await d.next()).toContain('重复查询')
+  await setImmediate()
+  expect(requests).toHaveLength(2)
+  expect(JSON.stringify(requests)).not.toMatch(/私有客户|abcdef|private-token|login|private-log/)
+  expect(JSON.stringify(requests[1]?.messages)).toContain('repeat')
+})
+
+it('distinguishes identical activity on a gateway goal from a client-only goal without exposing raw inputs', async () => {
+  const seen: { goal: string; recent: string[]; acceptance: string; steps: number; edits: number; reads: number; checks: number }[] = []
+  const { driver } = await setup(undefined, async opts => {
+    const block = opts.messages[0]?.content[0]
+    if (block?.type !== 'text') throw new Error('Missing evidence')
+    const data = JSON.parse(block.text)
+    if (data.trigger !== 'verified') return '{"effort":"medium","action":"continue"}'
+    seen.push(data)
+    // Decide from the transmitted goal and observations alone, not the fixture order or session id.
+    const drift = data.goal.includes('仅限客户端') && data.recent.some((s: string) => s.startsWith('修改:网关:'))
+    return JSON.stringify({ effort: drift ? 'original' : 'medium', action: drift ? 'focus' : 'finish' })
+  })
+  for (const area of ['网关', '客户端']) {
+    const d = driver(`private-${area}`)
+    d.start()
+    await d.next(human(`请兼容旧版接口别名，仅限${area}，目标 /api/auth/customer-123 user@example.org`))
+    await setImmediate()
+    await d.tool('read', { file_path: '/secret/kong/kong.yml' }, 'private source'); d.finish()
+    await d.next(); await d.tool('edit', { file_path: '/secret/kong/kong.yml', new_string: 'sensitive' }); d.finish()
+    await d.next(); await d.tool('bash', { command: 'pytest tests/test_kong.py', description: 'secret label' }, '5 passed, private output'); d.finish()
+    await d.next(); await setImmediate()
+    await d.tool('read', { file_path: 'README.md' }); d.finish()
+    const prompt = await d.next()
+    expect(prompt).toContain(area === '网关' ? '核对用户要求' : '回到当前问题')
+    expect(d.model.current()?.reasoningEffort).toBe(area === '网关' ? 'medium' : 'max')
+    d.end()
+  }
+  expect(seen.map(({ steps, edits, reads, checks }) => [steps, edits, reads, checks])).toEqual([[3, 1, 1, 1], [3, 1, 1, 1]])
+  expect(seen[0]?.goal).toContain('仅限网关')
+  expect(seen[1]?.goal).toContain('仅限客户端')
+  for (const facts of seen) {
+    expect(facts.recent).toEqual(['读取:网关:成功', '修改:网关:成功', '定向测试:网关:通过'])
+    expect(facts.acceptance).toBe('修改后测试通过，原场景未确认')
+  }
+  expect(JSON.stringify(seen)).not.toMatch(/customer-123|example\\.org|auth|kong\\.yml|pytest|private|sensitive|secret/i)
+})
+
+it('keeps goal context on status requests and distinguishes failed, pending and stale verification', async () => {
+  const snapshots: string[] = []
+  const { driver } = await setup(undefined, async opts => {
+    const block = opts.messages[0]?.content[0]
+    if (block?.type === 'text') snapshots.push(block.text)
+    return '{"effort":"high","action":"continue"}'
+  })
+  const d = driver()
+  d.start(); await d.next(human('修复消息列表，只改一行')); await setImmediate()
+  await d.tool('edit', { file_path: 'inbox.py' }); d.finish()
+  await d.next(); await d.tool('bash', { command: 'pytest tests/test_inbox.py' }, 'moved to background job private-7'); d.finish()
+  await d.next(human('进展如何')); await setImmediate()
+  await d.tool('bash', { command: 'pytest tests/test_inbox.py' }, '1 failed, 3 passed'); d.finish()
+  await d.next(); await setImmediate()
+  await d.tool('edit', { file_path: 'inbox.py' }); d.finish()
+  await d.next(human('现在是什么进度')); await setImmediate()
+  expect(snapshots.map(raw => JSON.parse(raw).acceptance)).toEqual(['尚未修改', '验证进行中', '验证失败', '修改后尚未验证'])
+  expect(snapshots.every(raw => JSON.parse(raw).goal.includes('消息'))).toBe(true)
+  expect(snapshots.join('')).not.toMatch(/private-7|inbox\\.py|进展如何/)
+})
+
+it('does not wait for the judge or apply stale decisions after an input change', async () => {
+  const pending = Promise.withResolvers<string>()
+  const requests: GenerateOptions[] = []
+  const { driver, calls } = await setup(undefined, async opts => {
+    requests.push(opts)
+    return requests.length === 1 ? pending.promise : '{"action":"continue","effort":"original"}'
+  })
+  const d = driver()
+  d.start(); await d.next(human(request)); await d.tool('read', { file_path: 'x' }); d.finish()
+  await d.next(human('现在只排查，先不要修复'))
+  pending.resolve('{"action":"focus","effort":"medium"}')
+  await setImmediate()
+  expect(requests[0]?.signal?.aborted).toBe(true)
+  expect(requests[1]?.messages[0]?.content).toEqual([expect.objectContaining({ text: expect.stringContaining('scope-change') })])
+  await d.tool('read', { file_path: 'x' }); d.finish()
+  expect(await d.next()).toBe('')
+  expect(calls).toEqual(['agent/max', 'agent/max', 'agent/max'])
+})
+
+it('limits assessments in a Worker, omits quoted history and never lets the model override a sensitive scope', async () => {
+  const requests: GenerateOptions[] = []
+  const { driver } = await setup(undefined, async opts => {
+    requests.push(opts)
+    return '{"action":"finish","effort":"medium"}'
+  })
+  const { sessionId } = await host.acceptedTicket(feishu('supervise1', '修复支付事务'))
+  const d = driver(sessionId)
+  d.start()
+  for (let i = 0; i < 7; i++) {
+    const payload = JSON.stringify({ trigger_id: 'trigger', text: `修复支付事务 ${i}`, historical_memory: 'confidential' })
+    const notes = await d.next(createUserMessage({ source: { kind: 'dsh-superagent', form: 'relay' },
+      content: [{ type: 'text', text: payload }] }))
+    expect(notes).not.toContain('监督建议')
+    await setImmediate()
+    await d.tool('read', { file_path: `transactions-${i}` }); d.finish()
+    expect(d.model.current()).toEqual(route)
+  }
+  d.end()
+  expect(requests).toHaveLength(4)
+  expect(JSON.stringify(requests)).not.toMatch(/confidential|支付事务|transactions-/)
+})
+
+it('drops a timed-out model verdict without slowing or failing the main request', async () => {
+  const timer = new AbortController()
+  const { driver } = await setup(undefined, async options => {
+    const pending = Promise.withResolvers<string>()
+    options.signal!.addEventListener('abort', () => pending.reject(new Error('cancelled')), { once: true })
+    return pending.promise
+  })
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timer.signal)
+  try {
+    const d = driver()
+    d.start(); await d.next(human(request)); await setImmediate()
+    timer.abort(); await setImmediate()
+    await d.tool('read', { file_path: 'login.ts' }); d.finish()
+    expect(d.model.current()?.reasoningEffort).toBe('medium')
+    d.end()
+    expect(host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn')?.repair)
+      .toMatchObject({ supervisorFailures: 1, supervisorAdvice: 0 })
+  } finally { timeout.mockRestore() }
+})
+
+it('retains high effort for model-identified risk, and never takes permission from a decision', async () => {
+  const { driver } = await setup(undefined, async () => '{"action":"continue","effort":"original"}')
+  const d = driver()
+  d.start(); await d.next(human(request)); await setImmediate()
+  await d.tool('read', { file_path: 'x' })
+  expect(d.model.current()).toEqual(route)
+})
+
+it('falls back to local checks on invalid model output and keeps telemetry payload-free', async () => {
+  const { driver } = await setup(undefined, async () => '{"action":"finish","effort":"medium","text":"unsafe text"}')
+  const d = driver()
+  d.start(); await d.next(human(request)); await setImmediate()
+  await d.tool('edit', { file_path: 'x' }); d.finish()
+  expect(await d.next()).not.toContain('unsafe')
+  expect(d.model.current()?.reasoningEffort).toBe('medium')
+  d.finish(); d.end()
+  const record = host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn')
+  expect(record?.repair).toMatchObject({ supervisorCalls: 1, supervisorFailures: 1 })
+  expect(JSON.stringify(record)).not.toContain('unsafe')
+})
+
+it('nudges toward original acceptance after a narrow check but keeps an explicitly required full suite', async () => {
+  const { driver } = await setup(undefined, async () => '{"action":"finish","effort":"medium"}')
+  for (const full of [false, true]) {
+    const d = driver('scope-' + full)
+    d.start(); await d.next(human(request + (full ? '；必须运行全量测试' : '')))
+    await d.tool('edit', { file_path: 'setting.py' }); d.finish(); await d.next()
+    await d.tool('bash', { command: 'pytest tests/test_setting.py' }, '5 passed'); d.finish()
+    await setImmediate()
+    const prompt = await d.next()
+    expect(prompt).toContain('原始')
+    expect(prompt.includes('整套')).toBe(!full)
+  }
 })
 
 it('uses the prior diagnosis on a follow-up, lowers subsequent real requests, and restores the original selection', async () => {

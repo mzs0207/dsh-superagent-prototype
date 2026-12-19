@@ -1,13 +1,16 @@
-/** Shared repair policy for native conversations and ticket workers. Never wake an agent to deliver a reminder. */
+/** Shared supervision for native conversations and ticket workers. Only retained user input warrants a wake. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createUserMessage, type ContextFormed } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, isAgentLoopRequest, type ContextFormed } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { ticketOfSession } from '../executor/dsh.ts'
-import type { OptimizationLedger } from './optimization.ts'
+import type { OptimizationLedger } from '../app/optimization.ts'
+import { Advisor } from './judge.ts'
+import { StreamWatch, STALLED } from './stream.ts'
+import type { SupervisorConfig } from './index.ts'
 import { RepairTurn, repairInput, type RepairContext, type RepairJobEvent } from './repair.ts'
 import { RepairEffort } from './repair-effort.ts'
-import type { Store } from './store.ts'
+import type { Store } from '../app/store.ts'
 
 // The preset supplies dsh-tool-jobs; its notification is not an instruction from a person.
 declare module '@deepseek-ai/dsh-llm' {
@@ -66,14 +69,16 @@ interface State {
   guard: SummaryGuard
   run?: RepairTurn
   effort?: RepairEffort
+  advisor?: Advisor
+  watch?: StreamWatch
 }
 
 function notice(text: string) {
   return createUserMessage({ content: [{ type: 'text', text }],
-    source: { kind: 'dsh-superagent', form: 'notice', summary: '修复范围与验证提醒' } })
+    source: { kind: 'dsh-superagent', form: 'notice', summary: '任务监督与验证提醒' } })
 }
 
-export function installConvergence(ctx: Context, masterId: string, store: Store, ledger: OptimizationLedger) {
+export function installConvergence(ctx: Context, masterId: string, store: Store, ledger: OptimizationLedger, config: SupervisorConfig) {
   const states = new Map<Agent, State>()
   const checkpoints = new Set<Promise<void>>()
   function effortFor(agent: Agent) {
@@ -89,8 +94,8 @@ export function installConvergence(ctx: Context, masterId: string, store: Store,
     })
   }
   function eligible(agent: Agent) {
-    const { origin, agentPreset } = agent.session.header
-    return agent.id !== masterId && agentPreset !== 'dsh-superagent-router' && origin !== 'subagent'
+    const { origin, agentPreset, delegationDepth } = agent.session.header
+    return agent.id !== masterId && agentPreset !== 'dsh-superagent-router' && origin !== 'subagent' && !delegationDepth
   }
   function observe(session: Session, event: SessionEvent | SummaryEvent | RepairJobEvent) {
     const agent = ctx.agents.get(session.id)
@@ -106,6 +111,8 @@ export function installConvergence(ctx: Context, masterId: string, store: Store,
       }
       state.run = new RepairTurn(event.time, event.data.turn, state.prior)
       state.effort = effortFor(agent)
+      state.advisor = new Advisor(ctx.llm, config, state.run)
+      state.watch = new StreamWatch(agent, state.run)
       return
     }
     if (!state) return
@@ -125,7 +132,11 @@ export function installConvergence(ctx: Context, masterId: string, store: Store,
       if (event.type === 'turn/end') {
         state.prior = run.continuation(event.data.reason.kind === 'completed')
         state.run = undefined
-        if (run.enteredRepair || run.metrics.compactionFailures || run.metrics.skippedCompactions) {
+        state.advisor?.cancel()
+        state.advisor = undefined
+        if (state.watch) state.watch.disabled = true
+        if (run.enteredRepair || run.metrics.compactionFailures || run.metrics.skippedCompactions ||
+            run.metrics.supervisorCalls || run.metrics.stalledStreams || run.metrics.reminders) {
           ledger.repairTurn(agent.id, state.worker, run.turn, run.start, event.time, event.data.reason.kind, run.metrics)
         }
       } else {
@@ -148,7 +159,12 @@ export function installConvergence(ctx: Context, masterId: string, store: Store,
       if (eligible(agent)) effortFor(agent).recover()
       return undefined
     }),
-    ctx.on('agent/disposed', ({ agent }) => { states.delete(agent) }),
+    ctx.on('agent/disposed', ({ agent }) => {
+      const state = states.get(agent)
+      state?.advisor?.cancel()
+      if (state?.watch) state.watch.disabled = true
+      states.delete(agent)
+    }),
     ctx.on('session/event', observe),
     ctx.on('agent/inbox/claimed', ({ agent, message }) => {
       const state = states.get(agent)
@@ -156,6 +172,7 @@ export function installConvergence(ctx: Context, masterId: string, store: Store,
       if (state.prior === 'failed-test' && message.source.kind === 'tool-jobs') state.run.failedCheck()
       const input = repairInput(message, !!state.worker)
       if (input === undefined) return
+      state.advisor?.cancel()
       state.run.input(input)
       if (!state.run.target) state.effort?.restore()
     }),
@@ -164,6 +181,8 @@ export function installConvergence(ctx: Context, masterId: string, store: Store,
       const state = states.get(agent)
       if (!state?.run || signal.aborted || decision.kind !== 'enter' || (step === 1 && !decision.messages.length)) return decision
       if (state.run.active) state.effort?.prepare(ctx, modelSelection, signal)
+      const trigger = state.run.takeTrigger()
+      if (trigger) state.advisor?.request(trigger, signal)
       const notes = [state.guard.notice, state.run.takeNotes()].filter(Boolean).join('\n')
       if (!notes) return decision
       const message = notice(notes)
@@ -179,18 +198,34 @@ export function installConvergence(ctx: Context, masterId: string, store: Store,
         agent.session.append('user/message', notice(state.guard.notice), { surfaceOp: 'append' })
         state.guard.notice = undefined
       }
+      const watch = state.watch
+      state.watch = undefined
+      if (watch?.interrupted) {
+        const info = notice('异常空流已中断。优先处理新输入，保留原权限和已完成的操作，先核实现状，不要重复执行工具。')
+        if (watch.waiting) agent.steer(info)
+        else agent.session.append('user/message', info, { surfaceOp: 'append' })
+      }
     }),
     ctx.on('llm/stream', (options, next) => {
-      if (options.purpose === 'compaction' && options.sessionId) {
-        const agent = ctx.agents.get(options.sessionId), state = agent && states.get(agent)
-        if (state?.run) state.guard.admit(options.provider, options.model, state.run)
-      }
-      return next()
+      if (!options.sessionId) return next()
+      const agent = ctx.agents.get(options.sessionId), state = agent && states.get(agent)
+      if (!state?.run) return next()
+      if (options.purpose === 'compaction') state.guard.admit(options.provider, options.model, state.run)
+      if (options.purpose !== undefined || !state.watch || !isAgentLoopRequest(options)) return next()
+      return state.watch.observe(next(), options.signal)
     }),
+    ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
+      if (failure.code !== STALLED) return next()
+      return states.get(agent)?.watch?.retry(signal) ? { kind: 'retry' } : undefined
+    }, { prepend: true }),
   ]
   return async () => {
     for (const stop of dispose) stop()
-    for (const state of states.values()) state.effort?.restore()
+    for (const state of states.values()) {
+      state.advisor?.cancel()
+      if (state.watch) state.watch.disabled = true
+      state.effort?.restore()
+    }
     states.clear()
     await Promise.all(checkpoints)
   }

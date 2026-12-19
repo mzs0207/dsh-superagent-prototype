@@ -9,7 +9,7 @@ import type { Retry } from './sources/github.ts'
 import type { ZentaoWorkflow } from './app/tools/zentao.ts'
 import type { WaitReason } from './core/model.ts'
 import type { ConversationResult } from './app/conversations.ts'
-import type { EffortOverride } from './app/repair-effort.ts'
+import type { EffortOverride } from './supervisor/repair-effort.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }

@@ -7,7 +7,7 @@ import { CliError } from '../infra/commands.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import type { Store } from './store.ts'
 import type { EffectKind } from './effects.ts'
-import type { RepairMetrics } from './repair.ts'
+import type { RepairMetrics } from '../supervisor/repair.ts'
 
 declare const __SUPERAGENT_VERSION__: string
 declare const __SUPERAGENT_BUILD__: string

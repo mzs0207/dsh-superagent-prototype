@@ -19,6 +19,7 @@
     "./feishu-watch": "./lib/feishu-watch.js",
     "./zentao-watch": "./lib/zentao-watch.js",
     "./remote-ops": "./lib/remote-ops.js",
+    "./supervisor": "./lib/supervisor.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },
