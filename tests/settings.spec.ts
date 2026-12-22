@@ -84,6 +84,47 @@ it('refuses an unavailable compaction model and prevents tool saves from rerouti
   expect(store.settings().executor).toMatchObject({ compactionModel: null })
 })
 
+it('routes GitLab reviews independently and restores executor then current main model on clear', async () => {
+  const host = h = await startRuntime()
+  const { runtime } = host
+  const { store, masterId } = runtime
+  const main = { provider: 'main', model: 'selected', reasoningEffort: 'low' }
+  Object.assign(host.agents.get(masterId)!, { model: { current: () => main } })
+  const { executor, eval: originalEval } = store.settings()
+  const save = (value: typeof executor) => host.api('PUT', 'settings/executor', { value, revision: store.blockRevision('executor') })
+  const review = { provider: 'review-provider', model: 'review-model', reasoningEffort: 'high' }
+  const worker = { ...executor, model, compactionModel: { provider: 'summary', model: 'small' } }
+  expect(runtime.reviewModel).toEqual(main)
+  expect(await save(worker)).toMatchObject({ status: 200 })
+  expect(runtime.reviewModel).toEqual(model)
+  expect(await save({ ...worker, reviewModel: review })).toMatchObject({ status: 200, body: { restarting: false, policy_changed: false } })
+  expect(runtime.reviewModel).toEqual(review)
+  expect(store.settings().executor).toEqual({ ...worker, reviewModel: review })
+  expect(store.settings().eval).toEqual(originalEval)
+  const history = await host.api('GET', 'policy/history')
+  expect(history.body).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ changes: [{ code: 'reviewModel' }] })]) })
+  expect(await save({ ...worker, reviewModel: null })).toMatchObject({ status: 200 })
+  expect(runtime.reviewModel).toEqual(model)
+  expect(await save(executor)).toMatchObject({ status: 200 })
+  expect(runtime.reviewModel).toEqual(main)
+})
+
+it('does not let a tool or an invalid review route redirect project diffs', async () => {
+  const host = h = await startRuntime()
+  const { settings, store } = host.runtime
+  const revision = store.blockRevision('executor')
+  const original = store.settings().executor
+  const value = { ...original, reviewModel: { provider: 'unavailable', model: 'review', reasoningEffort: 'unsupported' } }
+  await expect(settings.save('executor', value, revision, 'tool')).rejects.toMatchObject({ code: 'panelOnlyGitlabReview' })
+  vi.mocked(host.ctx.llm.resolveCallConfig).mockRejectedValueOnce(new Error('Unsupported reasoning effort'))
+  expect(await host.api('PUT', 'settings/executor', { value, revision }))
+    .toMatchObject({ status: 400, body: { code: 'reviewModelUnavailable' } })
+  expect(await host.api('PUT', 'settings/executor', { value: { ...value, reviewModel: { provider: 'missing-model' } }, revision }))
+    .toMatchObject({ status: 400 })
+  expect(store.blockRevision('executor')).toBe(revision)
+  expect(store.settings().executor).toEqual(original)
+})
+
 it('only a panel operator can opt in to publishing assigned GitLab reviews', async () => {
   const host = h = await startRuntime()
   const { settings, store, sources } = host.runtime

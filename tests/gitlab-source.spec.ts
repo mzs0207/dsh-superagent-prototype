@@ -197,7 +197,7 @@ describe('GitLab assigned reviews', () => {
     h.store.saveSettings({ ...settings, eval: { ...settings.eval, mode: 'off' }, policy: { sources: {}, rules: [] } })
     const mr = { ...mergeRequest(), description: '/merge', sha, reviewers, created_at: '2020-01-01T00:00:00Z' }
     const state = { open: [mr], current: mr, changes: [diff], overflow: false, paused: false, lostResponse: false,
-      output: JSON.stringify(result), finish: true, during: () => {} }
+      selection: { provider: 'test', model: 'review', reasoningEffort: 'high' }, output: JSON.stringify(result), finish: true, during: () => {} }
     const requests: GenerateOptions[] = [], posts: string[] = [], notes: GitlabNote[] = []
     const calls = route(h.commands, (path, query, args) => {
       if (args.includes('POST')) {
@@ -225,7 +225,7 @@ describe('GitLab assigned reviews', () => {
       yield { type: 'block-end', block: { type: 'text', text: state.output }, index: 0 }
       if (state.finish) yield { type: 'finish', reason: { kind: 'stop' } }
     } }
-    const model = () => state.paused ? undefined : { provider: 'test', model: 'review' }
+    const model = () => state.paused ? undefined : state.selection
     const run = () => pollAssignedReviews(h.ctx, llm, model)
     return { ...h, state, mr, calls, requests, posts, run }
   }
@@ -307,6 +307,21 @@ describe('GitLab assigned reviews', () => {
     await h.run()
     expect(h.posts[0]).toContain('金额错误')
     expect(h.posts[0]).not.toMatch(/^\s*\/|@all|!\[x\]\(/m)
+  })
+  it('uses one model for the whole review and picks up a new model for the next head', async () => {
+    const h = reviews()
+    const original = h.state.selection
+    h.state.changes = [{ ...diff, diff: '+line\\n'.repeat(25000) }]
+    h.state.during = () => { h.state.selection = { provider: 'other', model: 'next', reasoningEffort: 'medium' } }
+    await h.run()
+    expect(h.requests.length).toBeGreaterThan(1)
+    for (const request of h.requests) expect(request).toMatchObject(original)
+    h.state.current = { ...h.mr, sha: 'b'.repeat(40) }
+    h.state.open = [h.state.current]
+    h.state.changes = [diff]
+    await h.run()
+    expect(h.requests.at(-1)).toMatchObject(h.state.selection)
+    expect(h.posts).toHaveLength(2)
   })
   it('checks later files of large diffs and does not present omitted binary content as reviewed', async () => {
     const h = reviews()

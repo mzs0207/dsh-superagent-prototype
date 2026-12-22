@@ -42,8 +42,8 @@ const switches: FieldSpec[] = [
   { key: 'observeIssues', type: 'switch', label: { zh: '接收新的 Issue', en: 'Receive new Issues' } },
   { key: 'observeMergeRequests', type: 'switch', label: { zh: '接收新的 MR', en: 'Receive new merge requests' } },
   { key: 'autoReviewAssigned', type: 'switch', label: { zh: '自动评审指定我为 Reviewer 的 MR', en: 'Automatically review MRs assigned to me as Reviewer' },
-    hint: { zh: '使用当前 GitLab 账号，包含已打开的 MR。将差异发给执行模型，每个提交发布一条评审评论，不批准、不合并。独立于接收和评估策略。',
-      en: 'Includes existing open MRs for this GitLab account. Sends diffs to the execution model and posts a review per head, without approval or merge. Independent of intake and Eval.' } },
+    hint: { zh: '包含当前 GitLab 账号已指派的开放 MR。每个提交版本发布一条评审评论，不批准、不合并。独立于接收和评估策略。可在「设置 → 执行」选择评审模型。',
+      en: 'Includes existing open MRs assigned to this GitLab account. Posts one review per head without approval or merge, independently of intake and Eval. Choose the review model under Settings → Execution.' } },
   { key: 'observeComments', type: 'switch', label: { zh: '接收项目评论', en: 'Receive project comments' } },
   { key: 'observeCi', type: 'switch', label: { zh: '接收默认分支 CI', en: 'Receive default-branch CI' } },
 ]

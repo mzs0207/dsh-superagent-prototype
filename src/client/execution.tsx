@@ -7,7 +7,7 @@ import { DisclosureRow, Icon, InfoTip, Input, Pill } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
 import { TicketLine } from './rows.tsx'
-import { ConfigHistory, Field, Fields, ModelField, numberOf, useBlockDraft, useSettings } from './settings-kit.tsx'
+import { ConfigHistory, Field, Fields, ModelField, numberOf, useBlockDraft, useModelCatalog, useSettings } from './settings-kit.tsx'
 import { localized } from './text.ts'
 import { ConfirmButton, Hint, LabelValue, LoadMore, LoadState, Section, StatusHead } from './widgets.tsx'
 
@@ -75,6 +75,7 @@ function EnvironmentVariables({ groups, sources,
 export function ExecutionSettings() {
   const { t } = usePanel()
   const { blocks, environment, sources } = useSettings().settings
+  const models = useModelCatalog()
   // Keep raw user text (such as separators between blocked commands) in the draft and parse only on save.
   const executor = blocks.executor.value
   const saved = { ...executor, maxWorkers: String(executor.maxWorkers), blockedCommands: executor.blockedCommands.join(' ') }
@@ -104,10 +105,12 @@ export function ExecutionSettings() {
               <option value="github">GitHub</option><option value="gitlab">GitLab</option>
             </select>
           </Field>
-          <Section title={t('executorModel')} hint={t('executorModelHint')}><ModelField id="dt-worker-model" value={value.model}
-            onChange={model => edit({ model })} /></Section>
-          <Section title={t('compactionModel')} hint={t('compactionModelHint')}><ModelField id="dt-compaction-model"
-            value={value.compactionModel} onChange={compactionModel => edit({ compactionModel })} compaction /></Section>
+          <Section title={t('executorModel')} hint={t('executorModelHint')}><ModelField id="dt-worker-model" options={models}
+            value={value.model} onChange={model => edit({ model })} /></Section>
+          <Section title={t('reviewModel')} hint={t('reviewModelHint')}><ModelField id="dt-review-model" kind="review" options={models}
+            value={value.reviewModel} onChange={reviewModel => edit({ reviewModel })} /></Section>
+          <Section title={t('compactionModel')} hint={t('compactionModelHint')}><ModelField id="dt-compaction-model" kind="compaction" options={models}
+            value={value.compactionModel} onChange={compactionModel => edit({ compactionModel })} /></Section>
           <Field label={t('maxWorkers')} hint={t('maxWorkersHint')}>
             <Input type="number" min={LIMITS.maxWorkers.min} max={LIMITS.maxWorkers.max} required value={value.maxWorkers}
               onChange={event => edit({ maxWorkers: event.target.value })} />

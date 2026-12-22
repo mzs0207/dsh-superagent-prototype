@@ -57,6 +57,8 @@ const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'source', Block> = {
       if (environment(current) !== environment(candidate)) throw new UserError('panelOnlyEnvironment')
       if (JSON.stringify(current.executor.compactionModel) !== JSON.stringify(candidate.executor.compactionModel))
         throw new UserError('panelOnlyCompactionModel')
+      if (JSON.stringify(current.executor.reviewModel) !== JSON.stringify(candidate.executor.reviewModel))
+        throw new UserError('panelOnlyGitlabReview')
     },
   },
   source: {
@@ -185,10 +187,13 @@ export class Settings {
       try { await resolveRoleModel(this.host.context, model) }
       catch (error) { throw new UserError('modelUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
     }
-    const compactionModel = candidate.executor.compactionModel
-    if (block === 'executor' && compactionModel && JSON.stringify(compactionModel) !== JSON.stringify(current.executor.compactionModel)) {
-      try { await resolveRoleModel(this.host.context, compactionModel) }
-      catch (error) { throw new UserError('compactionModelUnavailable', { error: error instanceof Error ? error.message : String(error) }) }
+    if (block === 'executor') {
+      for (const field of ['reviewModel', 'compactionModel'] as const) {
+        const route = candidate.executor[field]
+        if (!route || JSON.stringify(route) === JSON.stringify(current.executor[field])) continue
+        try { await resolveRoleModel(this.host.context, route) }
+        catch (error) { throw new UserError(`${field}Unavailable`, { error: error instanceof Error ? error.message : String(error) }) }
+      }
     }
     const checking = setupChanged(current, candidate)
     const beforeProject = project(current), afterProject = project(candidate)

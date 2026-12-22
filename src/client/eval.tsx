@@ -8,7 +8,7 @@ import { Button, DisclosureRow, Icon, InfoTip, Input, Pill, SegmentedControl, Sw
 import { SaveBar } from './draft.tsx'
 import { useAction, usePanel } from './provider.tsx'
 import { DecisionLine } from './rows.tsx'
-import { ConfigHistory, Field, Fields, ModelField, SourceField, numberOf, useBlockDraft, useSettings } from './settings-kit.tsx'
+import { ConfigHistory, Field, Fields, ModelField, SourceField, numberOf, useBlockDraft, useModelCatalog, useSettings } from './settings-kit.tsx'
 import { fullTime, localized, valueLabel, when } from './text.ts'
 import { Hint, LabelValue, LoadMore, LoadState, Section, StatusHead } from './widgets.tsx'
 
@@ -213,6 +213,7 @@ function PolicyBlock() {
 function EvalBlock() {
   const { t } = usePanel()
   const block = useSettings().settings.blocks.eval
+  const models = useModelCatalog()
   const saved = { ...block.value, timeoutSeconds: String(block.value.timeoutSeconds) }
   const draft = useBlockDraft('eval', saved, block.revision, value => ({ ...value, timeoutSeconds: numberOf(value.timeoutSeconds) }))
   const value = draft.value
@@ -230,7 +231,7 @@ function EvalBlock() {
           onChange={event => edit({ timeoutSeconds: event.target.value })} />
       </Field>
       <Section title={t('assessorModel')} hint={t('assessorModelHint')}>
-        <ModelField id="dt-eval-model" value={value.model} onChange={model => edit({ model })} />
+        <ModelField id="dt-eval-model" options={models} value={value.model} onChange={model => edit({ model })} />
       </Section>
     </Fields>
     <SaveBar {...draft} onDiscard={draft.discard} />

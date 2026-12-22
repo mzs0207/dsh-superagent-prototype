@@ -98,10 +98,12 @@ export async function pollAssignedReviews(ctx: SourceContext, llm: ReviewModel, 
   for (const mr of requests) {
     const { iid, sha } = mr
     if (!assigned(mr) || !sha || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(sha)) continue
-    if (!active()) break
     const id = key('gitlab-review', namespace, login.toLowerCase(), String(iid), sha)
     const done = KV.gitlab.review(id)
     if (ctx.state.get(done)) continue
+    // One review uses one route, even if settings change between batches.
+    const selection = active()
+    if (!selection) break
     const path = `merge_requests/${iid}`
     const unchanged = (current: z.infer<typeof Target>) => current.iid === iid && current.sha === sha && assigned(current)
     let stage = 'notes'
@@ -117,8 +119,7 @@ export async function pollAssignedReviews(ctx: SourceContext, llm: ReviewModel, 
         stage = 'model'
         const findings: z.infer<typeof Finding>[] = []
         for (const files of batches(changes)) {
-          const selection = active()
-          if (!selection) return
+          if (!active()) return
           const timeout = AbortSignal.timeout(180_000)
           const result = await assess(llm, selection, files, signal ? AbortSignal.any([signal, timeout]) : timeout)
           findings.push(...result)

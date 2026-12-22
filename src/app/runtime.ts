@@ -206,10 +206,12 @@ export class Runtime extends Service implements SourceHost {
     }
   }
   get health(): Readonly<Record<string, Health>> { return this.board.all }
-  /** Assigned reviews share the execution model, not a Worker's session, history or tools. */
+  /** Without a review override, keep the existing executor → current main Session precedence. */
   get reviewModel(): RoleModel | undefined {
-    if (this.closing() || this.lifetime.aborted || this.paused()) return
-    return this.store.settings().executor.model ?? this.ctx.agents.get(this.masterId as SessionId)?.model.current()
+    if (this.closing() || this.lifetime.aborted || !this.configured()) return
+    const { paused, executor } = this.store.settings()
+    if (paused) return
+    return executor.reviewModel ?? executor.model ?? this.ctx.agents.get(this.masterId as SessionId)?.model.current()
   }
   /** Aborted when dsh-superagent stops or loses its state directory lock, cancelling running reads and subprocesses. */
   get lifetime(): AbortSignal { return this.stopped.signal }

@@ -94,6 +94,7 @@ const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => n
 export const ExecutorConfigSchema = z.object({
   repositoryProvider: z.enum(['auto', 'github', 'gitlab']).default('auto'),
   model: RoleModelSchema.nullable().default(null),
+  reviewModel: RoleModelSchema.nullable().default(null),
   compactionModel: RoleModelSchema.pick({ provider: true, model: true }).nullable().default(null),
   maxWorkers: z.number().int().min(LIMITS.maxWorkers.min).max(LIMITS.maxWorkers.max).default(3),
   directory: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for <stateDir>/work').default(''),

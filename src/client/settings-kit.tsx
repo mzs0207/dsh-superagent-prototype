@@ -69,13 +69,22 @@ function SwitchRow({ label, hint, checked,
   </div>
 }
 type RoleModel = Settings['eval']['model']
-export function ModelField({ id, value, onChange, compaction = false }: {
-  id: string; value: RoleModel; onChange: (next: RoleModel) => void; compaction?: boolean
+interface ModelOptions { catalog?: ApiResponse<'GET models'>; error?: string }
+export function useModelCatalog(): ModelOptions {
+  const { call } = usePanel()
+  const [options, setOptions] = useState<ModelOptions>({})
+  useEffect(() => {
+    call('GET models').then(catalog => setOptions({ catalog }), failure => setOptions({ error: errorText(failure) }))
+  }, [call])
+  return options
+}
+const inheritLabels = { session: 'modelInherit', review: 'reviewModelInherit', compaction: 'compactionModelInherit' } as const
+export function ModelField({ id, value, onChange, kind = 'session', options }: {
+  id: string; value: RoleModel; onChange: (next: RoleModel) => void; kind?: keyof typeof inheritLabels; options: ModelOptions
 }) {
-  const { t, call } = usePanel()
-  const [catalog, setCatalog] = useState<ApiResponse<'GET models'>>()
-  const [error, setError] = useState<string>()
-  useEffect(() => { call('GET models').then(setCatalog, failure => setError(errorText(failure))) }, [call])
+  const { t } = usePanel()
+  const { catalog, error } = options
+  const compaction = kind === 'compaction'
   const current = { provider: value?.provider ?? '', model: value?.model ?? '', effort: value?.reasoningEffort ?? '' }
   const set = (next: Partial<typeof current>) => {
     const { provider, model, effort } = { ...current, ...next }
@@ -83,15 +92,16 @@ export function ModelField({ id, value, onChange, compaction = false }: {
   }
   const models = catalog?.groups.find(group => group.id === current.provider.trim())?.models ?? []
   const fallback = catalog?.default
-  const inherit = t(compaction ? 'compactionModelInherit' : 'modelInherit')
+  const inherit = t(inheritLabels[kind])
   const input = (name: keyof typeof current, label: string, placeholder: string) => <Field label={label}>
     <Input list={`${id}-${name}s`} spellCheck={false} placeholder={placeholder} value={current[name]}
       onChange={event => set({ [name]: event.target.value })} />
   </Field>
   return <div className="dt-model">
-    {!compaction && <Hint>{fallback ? t('defaultModel', { model: `${fallback.provider} / ${fallback.model}${fallback.reasoningEffort
+    {kind === 'session' && <Hint>{fallback ? t('defaultModel', { model: `${fallback.provider} / ${fallback.model}${fallback.reasoningEffort
       ? ` · ${fallback.reasoningEffort}` : ''}` }) : t('defaultModelUnavailable')}</Hint>}
-    {error && <p className="dt-error">{t('modelCatalogError', { error })}</p>}
+    {kind === 'review' && <Hint>{t('reviewModelFallback')}</Hint>}
+    {kind === 'session' && error && <p className="dt-error">{t('modelCatalogError', { error })}</p>}
     <div className={compaction ? 'dt-grid2' : 'dt-grid3'}>
       {input('provider', t('modelProvider'), inherit)}{input('model', t('modelName'), inherit)}
       {!compaction && input('effort', t('modelEffort'), t('modelEffortDefault'))}
