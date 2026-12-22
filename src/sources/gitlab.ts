@@ -10,6 +10,7 @@ import type { FieldSpec, Localized, SourceKind } from './kind.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
 import { cursorAt, pause, pollThreads as pollEach, POLL_HORIZON_MS } from './poll.ts'
 import { gitlabLink, sendGitlab } from './gitlab-channel.ts'
+import { pollAssignedReviews } from './gitlab-review.ts'
 import { mergeRequestRef, mergeRequestsOf, observeMergeRequest, readMergeRequest } from './gitlab-change.ts'
 import { discussionForNote, gitlabThreadContext, pipelineFailures, pipelineSnapshot, pipelineSummary, resourcePath } from './gitlab-read.ts'
 import { GitlabItemSchema, GitlabMergeRequestSchema, GitlabNoteSchema, PipelineSchema, SOURCE, gitlabPage, gitlabThread,
@@ -23,6 +24,7 @@ const HostSchema = z.string().trim().refine(value => {
 export const GitlabConfigSchema = GitlabAccountsSchema.extend({ host: HostSchema,
   pollSeconds: z.number().int().min(60).max(3600).default(60), failuresBeforeError: z.number().int().min(1).max(20).default(3),
   observeIssues: z.boolean().default(false), observeMergeRequests: z.boolean().default(false),
+  autoReviewAssigned: z.boolean().default(false),
   observeComments: z.boolean().default(false), observeCi: z.boolean().default(false) }).strict()
 export type GitlabConfig = z.infer<typeof GitlabConfigSchema>
 const OBSERVED = { issues: 'observeIssues', mergeRequests: 'observeMergeRequests', comments: 'observeComments', ci: 'observeCi' } as const
@@ -39,6 +41,9 @@ function rowOf(meta: Record<string, unknown>): Observation | undefined {
 const switches: FieldSpec[] = [
   { key: 'observeIssues', type: 'switch', label: { zh: '接收新的 Issue', en: 'Receive new Issues' } },
   { key: 'observeMergeRequests', type: 'switch', label: { zh: '接收新的 MR', en: 'Receive new merge requests' } },
+  { key: 'autoReviewAssigned', type: 'switch', label: { zh: '自动评审指定我为 Reviewer 的 MR', en: 'Automatically review MRs assigned to me as Reviewer' },
+    hint: { zh: '使用当前 GitLab 账号，包含已打开的 MR。将差异发给执行模型，每个提交发布一条评审评论，不批准、不合并。独立于接收和评估策略。',
+      en: 'Includes existing open MRs for this GitLab account. Sends diffs to the execution model and posts a review per head, without approval or merge. Independent of intake and Eval.' } },
   { key: 'observeComments', type: 'switch', label: { zh: '接收项目评论', en: 'Receive project comments' } },
   { key: 'observeCi', type: 'switch', label: { zh: '接收默认分支 CI', en: 'Receive default-branch CI' } },
 ]
@@ -61,7 +66,7 @@ export const gitlabKind: SourceKind<GitlabConfig> = {
     { key: 'failuresBeforeError', type: 'number', advanced: true, min: 1, max: 20, label: { zh: '连续失败几次后报告', en: 'Failed polls before reporting' } },
     ...switches,
   ],
-  health: ['gitlab'], channel: { send: sendGitlab, link: gitlabLink,
+  health: ['gitlab', 'gitlab-review'], channel: { send: sendGitlab, link: gitlabLink,
     allowed: (address, config) => address.namespace === scopeNamespace(config) },
   threadContext: gitlabThreadContext,
   scope: ({ meta }, config) => {
@@ -371,14 +376,28 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
     await pause((config?.pollSeconds ?? 60) * 1000, signal)
   }
 }
+/** Slow model calls must not hold up Issue, note, CI or ticket polling. */
+async function watchReviews(ctx: Context, source: SourceContext, signal: AbortSignal) {
+  await source.ready
+  while (!signal.aborted) {
+    const result = await pollAssignedReviews(source, ctx.llm, () => ctx.orchestrator.reviewModel, signal)
+      .catch(() => ({ state: 'error' as const, detail: 'Could not read GitLab review assignments' }))
+    if (signal.aborted) return
+    source.report('gitlab-review', { ...result, at: new Date().toISOString() })
+    await pause((source.config<GitlabConfig>(SOURCE)?.pollSeconds ?? 60) * 1000, signal)
+  }
+}
 export const name = 'dsh-superagent-gitlab'
-export const inject = ['orchestrator']
+export const inject = ['orchestrator', 'llm']
 export function apply(ctx: Context): void {
   ctx.effect(() => ctx.orchestrator.sources.register(gitlabKind), 'gitlab: source kind')
   ctx.effect(() => {
     const source = sourceContext(ctx.orchestrator, gitlabKind)
     const controller = new AbortController()
     const running = watch(source, controller.signal).catch(error => { source.report('gitlab', { state: 'error', detail: String(error) }) })
-    return async () => { controller.abort(); await running }
+    const reviews = watchReviews(ctx, source, controller.signal).catch(() => {
+      if (!controller.signal.aborted) source.report('gitlab-review', { state: 'error', detail: 'GitLab review watcher stopped' })
+    })
+    return async () => { controller.abort(); await Promise.all([running, reviews]) }
   })
 }

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,10 +14,11 @@ import { repositoryScope } from '../src/deployment.ts'
 import { KV } from '../src/kv.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 import { gitlabKind, pollRound } from '../src/sources/gitlab.ts'
-import { gitlabChannel, gitlabThread, mentions, noteTrigger, openedTrigger, type GitlabRef } from '../src/sources/gitlab-trigger.ts'
+import { gitlabChannel, gitlabThread, mentions, noteTrigger, openedTrigger, type GitlabNote, type GitlabRef } from '../src/sources/gitlab-trigger.ts'
 import { claimMergeRequest, observeMergeRequest } from '../src/sources/gitlab-change.ts'
 import { sendGitlab } from '../src/sources/gitlab-channel.ts'
 import { gitlabThreadContext } from '../src/sources/gitlab-read.ts'
+import { pollAssignedReviews } from '../src/sources/gitlab-review.ts'
 
 const origin = 'http://gitlab.internal:8080'
 const repository = 'team/platform/widgets'
@@ -181,6 +183,140 @@ describe('GitLab polling', () => {
     disable = false
     await pollRound(h.ctx)
     expect(h.receive.mock.calls.map(([trigger]) => trigger).filter(trigger => trigger.meta.ci).map(trigger => trigger.meta.status)).toEqual(['failed'])
+  })
+})
+
+describe('GitLab assigned reviews', () => {
+  const sha = 'a'.repeat(40)
+  const reviewers = [{ username: 'bob' }, { username: 'AGENT.bot' }]
+  const diff = { old_path: 'src/pay.ts', new_path: 'src/pay.ts', diff: '@@ -1 +1 @@\n-return amount\n+return -amount' }
+  const result = { findings: [{ priority: 'P1', path: diff.new_path, line: 1, issue: '退款金额取反', fix: '直接返回金额' }] }
+  function reviews(enabled = true) {
+    const h = fixture({ autoReviewAssigned: enabled, observeMergeRequests: false })
+    const settings = h.store.settings()
+    h.store.saveSettings({ ...settings, eval: { ...settings.eval, mode: 'off' }, policy: { sources: {}, rules: [] } })
+    const mr = { ...mergeRequest(), description: '/merge', sha, reviewers, created_at: '2020-01-01T00:00:00Z' }
+    const state = { open: [mr], current: mr, changes: [diff], overflow: false, paused: false, lostResponse: false,
+      output: JSON.stringify(result), finish: true, during: () => {} }
+    const requests: GenerateOptions[] = [], posts: string[] = [], notes: GitlabNote[] = []
+    const calls = route(h.commands, (path, query, args) => {
+      if (args.includes('POST')) {
+        if (path !== 'merge_requests/7/notes') throw new Error(`Unexpected write: ${path}`)
+        const body = args.find(arg => arg.startsWith('body='))!.slice(5)
+        posts.push(body)
+        notes.push({ ...note(), body, author: { ...author, username: 'agent.bot' } })
+        if (state.lostResponse) return new CliError('connection lost')
+        return {}
+      }
+      if (path === 'merge_requests') {
+        if (query.get('state') !== 'opened' || query.get('reviewer_username') !== 'agent.bot' || query.has('updated_after'))
+          throw new Error('Wrong assignment scope')
+        return state.open
+      }
+      if (path === 'merge_requests/7/notes') return notes
+      if (path === 'merge_requests/7/changes' && query.get('access_raw_diffs') === 'true')
+        return { ...state.current, changes: state.changes, changes_count: String(state.changes.length), overflow: state.overflow }
+      if (path === 'merge_requests/7') return state.current
+      throw new Error(`Unexpected route: ${path}`)
+    })
+    const llm = { async *stream(request: GenerateOptions): AsyncGenerator<StreamChunk> {
+      requests.push(request)
+      state.during()
+      yield { type: 'block-end', block: { type: 'text', text: state.output }, index: 0 }
+      if (state.finish) yield { type: 'finish', reason: { kind: 'stop' } }
+    } }
+    const model = () => state.paused ? undefined : { provider: 'test', model: 'review' }
+    const run = () => pollAssignedReviews(h.ctx, llm, model)
+    return { ...h, state, mr, calls, requests, posts, run }
+  }
+
+  it('reviews already open and later-assigned MRs even with admission off, once per head, without a Worker or tools', async () => {
+    const h = reviews()
+    h.state.open = [{ ...h.mr, reviewers: [{ username: 'agent.bot.other' }], description: '@agent.bot' }]
+    await h.run()
+    expect(h.requests).toHaveLength(0)
+    h.state.open = [h.mr]
+    await h.run(); await h.run()
+    expect(h.requests).toHaveLength(1)
+    expect(h.requests[0]?.tools).toEqual([])
+    expect(JSON.stringify(h.requests[0]?.messages)).toContain('return -amount')
+    expect(h.posts).toHaveLength(1)
+    expect(h.posts[0]).toContain('src/pay.ts:1')
+    expect(h.posts[0]).toContain('退款金额取反')
+    expect(h.posts[0]).toContain(sha.slice(0, 8))
+    h.state.current = { ...h.mr, sha: 'b'.repeat(40) }
+    h.state.open = [h.state.current]
+    h.state.output = '{"findings":[]}'
+    await h.run()
+    expect(h.posts[1]).toContain('未发现')
+    expect(h.posts[1]).toContain('bbbbbbbb')
+    expect(h.receive).not.toHaveBeenCalled()
+    expect(h.store.tickets.open()).toEqual([])
+  })
+  it('does not read the project while disabled or paused', async () => {
+    const off = reviews(false), paused = reviews()
+    paused.state.paused = true
+    await off.run(); await paused.run()
+    expect(off.calls).not.toHaveBeenCalled()
+    expect(paused.calls).not.toHaveBeenCalled()
+  })
+  it.each(['unassigned', 'closed', 'merged', 'new-sha', 'new-project', 'paused', 'disabled'])('discards a stale review: %s', async change => {
+    const h = reviews()
+    h.state.during = () => {
+      if (change === 'paused') h.state.paused = true
+      else if (change === 'disabled') {
+        const settings = h.store.settings()
+        h.store.saveSettings({ ...settings, sources: { gitlab: { enabled: true, config: { ...config, autoReviewAssigned: false } } } })
+      } else if (change === 'new-project') h.state.current = { ...h.mr, target_project_id: 43 }
+      else if (change === 'new-sha') h.state.current = { ...h.mr, sha: 'b'.repeat(40) }
+      else if (change === 'unassigned') h.state.current = { ...h.mr, reviewers: [] }
+      else h.state.current = { ...h.mr, state: change }
+    }
+    await h.run()
+    expect(h.requests).toHaveLength(1)
+    expect(h.posts).toEqual([])
+    h.state.during = () => {}
+    h.state.current = h.mr
+    h.state.paused = false
+    if (change !== 'disabled') {
+      await h.run()
+      expect(h.posts).toHaveLength(1)
+    }
+  })
+  it('reconciles a lost POST response before spending another model call', async () => {
+    const h = reviews()
+    h.state.lostResponse = true
+    expect(await h.run()).toMatchObject({ state: 'error' })
+    expect(await h.run()).toMatchObject({ state: 'ready' })
+    expect(h.requests).toHaveLength(1)
+    expect(h.posts).toHaveLength(1)
+  })
+  it('keeps malformed or interrupted reviews retryable and never runs GitLab quick actions from model output', async () => {
+    const h = reviews()
+    h.state.overflow = true
+    expect(await h.run()).toMatchObject({ state: 'error' })
+    expect(h.requests).toHaveLength(0)
+    h.state.overflow = false
+    h.state.output = 'not JSON'
+    expect(await h.run()).toMatchObject({ state: 'error' })
+    h.state.output = JSON.stringify({ findings: [{ ...result.findings[0], issue: '金额错误\n/merge\n/approve\n@all ![x](https://invalid)' }] })
+    h.state.finish = false
+    expect(await h.run()).toMatchObject({ state: 'error' })
+    expect(h.posts).toEqual([])
+    h.state.finish = true
+    await h.run()
+    expect(h.posts[0]).toContain('金额错误')
+    expect(h.posts[0]).not.toMatch(/^\s*\/|@all|!\[x\]\(/m)
+  })
+  it('checks later files of large diffs and does not present omitted binary content as reviewed', async () => {
+    const h = reviews()
+    h.state.changes = [{ ...diff, diff: diff.diff + '\n+large'.repeat(25000) }, { ...diff, diff: '+last-change' }, { ...diff, diff: '' }]
+    h.state.output = '{"findings":[]}'
+    await h.run()
+    expect(h.requests.length).toBeGreaterThan(1)
+    expect(JSON.stringify(h.requests.at(-1)?.messages)).toContain('last-change')
+    expect(h.posts).toHaveLength(1)
+    expect(h.posts[0]).toContain('未提供文本差异')
   })
 })
 

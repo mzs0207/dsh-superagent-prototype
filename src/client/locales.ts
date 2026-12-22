@@ -930,6 +930,7 @@ const TEXT = {
   'userError.panelOnlyEnvironment': ['执行环境（执行目录、准备命令、禁止调用的命令）只能在管理页修改。', USER_ERRORS.panelOnlyEnvironment[1]],
   'userError.panelOnlyCompactionModel': ['上下文压缩模型只能在管理页修改。', USER_ERRORS.panelOnlyCompactionModel[1]],
   'userError.panelOnlyAccounts': ['部署检查读取的来源字段（例如账号 CLI）只能在管理页修改。', USER_ERRORS.panelOnlyAccounts[1]],
+  'userError.panelOnlyGitlabReview': ['只能在管理页开启 GitLab 自动评审。', USER_ERRORS.panelOnlyGitlabReview[1]],
   'userError.setupComplete': ['部署检查已通过。', USER_ERRORS.setupComplete[1]],
   'userError.modelUnavailable': ['{block} 的模型不可用：{error}', USER_ERRORS.modelUnavailable[1]],
   'userError.compactionModelUnavailable': ['上下文压缩模型不可用：{error}', USER_ERRORS.compactionModelUnavailable[1]],

@@ -7,7 +7,9 @@ import type { ChannelLink, ChannelLinks } from './kind.ts'
 import { GitlabDiscussionSchema, GitlabNoteSchema, gitlabPage } from './gitlab-trigger.ts'
 import { discussionForNote, referenceOf } from './gitlab-read.ts'
 
-export async function sendGitlab(host: Pick<SourceContext, 'commands'>, message: OutboundMessage): Promise<'sent' | 'gone'> {
+/** Reconcile uncertain delivery before generating a review. Returning undefined cancels a stale note. */
+type DeferredNote = Pick<OutboundMessage, 'id' | 'channel'> & { prepare(): Promise<string | undefined> }
+export async function sendGitlab(host: Pick<SourceContext, 'commands'>, message: OutboundMessage | DeferredNote): Promise<'sent' | 'gone'> {
   const { commands } = host
   const address = message.channel.address
   const { deployment } = commands
@@ -28,7 +30,9 @@ export async function sendGitlab(host: Pick<SourceContext, 'commands'>, message:
     if (address.note && !original && address.internal === undefined) throw new Error('Original GitLab note is not readable; refusing to widen reply audience')
     if (notes.some(note => sameName(note.author.username, deployment.account.login) && note.body.includes(marker)
       && (!internal || note.internal === true || note.confidential === true))) return 'sent'
-    await commands.api(target, '--method', 'POST', '-f', `body=${message.text}\n\n${marker}`, ...internal ? ['-F', 'internal=true'] : [])
+    const text = 'prepare' in message ? await message.prepare() : message.text
+    if (text === undefined) return 'gone'
+    await commands.api(target, '--method', 'POST', '-f', `body=${text}\n\n${marker}`, ...internal ? ['-F', 'internal=true'] : [])
     return 'sent'
   } catch (error) {
     // A 404 can mean revoked access to a private project; never silently discard it.

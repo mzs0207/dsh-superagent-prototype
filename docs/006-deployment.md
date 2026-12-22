@@ -91,6 +91,7 @@ In **Settings → Sources → GitLab**, configure:
     "pollSeconds": 60,
     "observeIssues": false,
     "observeMergeRequests": false,
+    "autoReviewAssigned": false,
     "observeComments": false,
     "observeCi": false
   }
@@ -101,6 +102,10 @@ Leave **Execution → Repository hosting** on **Automatic** (`executor.repositor
 Finish or stop existing Tickets before changing the business host/project; use a fresh state directory for another deployment. A platform switch does not migrate old worktrees or reinterpret old requests.
 
 With the Source on, new Issue/MR mentions, project note events and subscribed discussions are polled. Receive-all switches independently add unaddressed Issues, MRs, notes and default-branch CI to the admission rules; GitLab Policy rows are `issues`, `mergeRequests`, `comments`, `ci`. Initial CI is a baseline, later failures/recoveries are events; a pending pipeline is not a recovery. Deleted/unreadable note events are skipped, not treated as authority. Internal notes retain their internal reply audience, including when the original note later disappears; an unknown audience refuses delivery. Keep private source text out of MR descriptions and other broader audiences.
+
+**Automatically review MRs assigned to me as Reviewer** is off by default. Enable it in the GitLab Source card only if the configured execution model (or the main Session's model when unset) may receive the project's diffs and the displayed GitLab account may publish comments. It checks all open MRs in that project, including existing MRs, drafts and later reviewer assignments. Only the actual Reviewer list counts, not an assignee, mention or review request in a comment.
+
+Each new head SHA receives one review note per MR and account, even when no defects are found. The review reads text diffs without running tests, changing code, approving or merging. It does not create a Ticket or grant the author permission to request other work. It runs independently of **Receive new merge requests**, allowed lists and Eval mode, but respects the GitLab Source switch and processing pause. Check `gitlab-review` in Source status for failures; the next poll retries still-assigned heads.
 
 Issue `#7` and MR `!7` are different Threads. GitLab keys include a hash of provider, origin and configured project path, preventing collisions across hosts/projects. Rename/retarget a project deliberately; it receives a new namespace. Native Git credentials are selected only for the configured origin; SSH fallback is disabled for GitLab. Only that intranet host is added to `NO_PROXY`; external model proxies remain configured.
 

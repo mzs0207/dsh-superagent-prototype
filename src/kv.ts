@@ -63,6 +63,7 @@ export const KV = {
   /** GitLab Source state is isolated by configured host/project namespace; Issue and MR IIDs never share a key. */
   gitlab: { cursor: family<string, [namespace: string]>('gitlab-cursor:'),
     observed: family<Record<string, string>, [namespace: string]>('gitlab-observed:'),
+    review: family<boolean, [reviewId: string]>('gitlab-review:'),
     thread: family<string, [thread: string]>('gitlab-thread:'),
     branch: family<string, [namespace: string]>('gitlab-branch:'),
     ci: family<{ fingerprint?: string; revision: number }, [namespace: string, target: string]>('gitlab-ci:') },

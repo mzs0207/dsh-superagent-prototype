@@ -15,7 +15,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import { Engine, key, latestAssignment, liveTicket, reasonText, runningAssignment, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
-import { allowedSender, settingsPolicy } from '../policy.ts'
+import { allowedSender, settingsPolicy, type RoleModel } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
@@ -55,7 +55,7 @@ import { HindsightMemory } from './memory.ts'
 import { OptimizationLedger } from './optimization.ts'
 
 // Sources use SourceHost; environment resources also verify live Worker identity here.
-declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & Pick<Runtime, 'masterId' | 'allowsWorkerWrite' | 'workerWriteSource' | 'workerProductionSqlNotice' | 'attachSupervisor'> } }
+declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & Pick<Runtime, 'masterId' | 'reviewModel' | 'allowsWorkerWrite' | 'workerWriteSource' | 'workerProductionSqlNotice' | 'attachSupervisor'> } }
 const now = (): string => new Date().toISOString()
 
 /**
@@ -206,6 +206,11 @@ export class Runtime extends Service implements SourceHost {
     }
   }
   get health(): Readonly<Record<string, Health>> { return this.board.all }
+  /** Assigned reviews share the execution model, not a Worker's session, history or tools. */
+  get reviewModel(): RoleModel | undefined {
+    if (this.closing() || this.lifetime.aborted || this.paused()) return
+    return this.store.settings().executor.model ?? this.ctx.agents.get(this.masterId as SessionId)?.model.current()
+  }
   /** Aborted when dsh-superagent stops or loses its state directory lock, cancelling running reads and subprocesses. */
   get lifetime(): AbortSignal { return this.stopped.signal }
   context(kind: { kind: string; health: readonly string[] }): SourceContext { return sourceContextOf(this.sourceDeps, kind) }

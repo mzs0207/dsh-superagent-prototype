@@ -11,6 +11,7 @@ import { Commands } from '../src/infra/commands.ts'
 import { Setup } from '../src/app/setup.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { gitlabKind } from '../src/sources/gitlab.ts'
 
 let h: Host | undefined
 afterEach(async () => { await h?.stop(); h = undefined })
@@ -81,6 +82,18 @@ it('refuses an unavailable compaction model and prevents tool saves from rerouti
     .toMatchObject({ status: 400, body: { code: 'compactionModelUnavailable' } })
   expect(store.blockRevision('executor')).toBe(revision)
   expect(store.settings().executor).toMatchObject({ compactionModel: null })
+})
+
+it('only a panel operator can opt in to publishing assigned GitLab reviews', async () => {
+  const host = h = await startRuntime()
+  const { settings, store, sources } = host.runtime
+  sources.register(gitlabKind)
+  const revision = store.blockRevision('source:gitlab')
+  const value = { enabled: false, config: { autoReviewAssigned: true } }
+  await expect(settings.save('source:gitlab', value, revision, 'tool')).rejects.toMatchObject({ code: 'panelOnlyGitlabReview' })
+  expect(sources.instance('gitlab')?.config.autoReviewAssigned).toBe(false)
+  expect(await host.api('PUT', 'settings/source:gitlab', { value, revision })).toMatchObject({ status: 200 })
+  expect(sources.instance('gitlab')?.config.autoReviewAssigned).toBe(true)
 })
 
 it('refuses a save of a block that another save changed during its model or account check, and saves nothing of it', async () => {

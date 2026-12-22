@@ -37,6 +37,7 @@ export const USER_ERRORS = {
   panelOnlyEnvironment: ['refused', 'The execution environment (ticket directory, prepare command, blocked commands) can only be changed in the management panel'],
   panelOnlyCompactionModel: ['refused', 'The context compaction model can only be changed in the management panel'],
   panelOnlyAccounts: ['refused', 'Source fields that setup reads, such as account CLIs, can only be changed in the management panel'],
+  panelOnlyGitlabReview: ['refused', 'Automatic GitLab reviews can only be enabled in the management panel'],
   setupComplete: ['refused', 'Setup is complete'],
   modelUnavailable: ['refused', 'The {block} model is not available: {error}'],
   compactionModelUnavailable: ['refused', 'The context compaction model is not available: {error}'],
