@@ -104,7 +104,80 @@ afterEach(async () => {
   vi.useRealTimers()
 })
 
-it('supervises a local compatibility request, not a question or an actual auth change, and detaches cleanly', async () => {
+it('assesses every new turn without intent keywords and delivers a focus reminder without asking for edits', async () => {
+  const snapshots: { trigger: string; goal: string }[] = []
+  const { driver } = await setup(undefined, async opts => {
+    const block = opts.messages[0]?.content[0]
+    if (block?.type !== 'text') throw new Error('Missing evidence')
+    snapshots.push(JSON.parse(block.text))
+    return '{"action":"focus","effort":"original"}'
+  })
+  const d = driver()
+  const prompts = ['帮我 review 一下这段代码', '看看这个方案有没有问题', '实现这个功能', '优化一下性能', '你好', '只读，别动代码']
+  for (const text of prompts) {
+    d.start()
+    expect(await d.next(human(text))).toBe('')
+    await setImmediate()
+    await d.tool('read', { file_path: 'notes.md' }); d.finish()
+    const reminder = await d.next()
+    expect(reminder).toContain('回到当前问题')
+    expect(reminder).not.toMatch(/修复|修改|编辑/)
+    d.finish(); d.end()
+  }
+  expect(snapshots.map(s => s.trigger)).toEqual(prompts.map(() => 'request'))
+  expect(snapshots.map(s => s.goal)).toContain('耗时')
+  expect(JSON.stringify(snapshots)).not.toMatch(/"scope":|只读核查|问题修复|适配兼容|你好|notes\.md/)
+  const records = host.runtime.optimization.records().items.filter(row => row.kind === 'repair-turn')
+  expect(records).toHaveLength(prompts.length)
+  for (const row of records) expect(row.repair).toMatchObject({ supervisorCalls: 1, supervisorAdvice: 1, reminders: 1 })
+})
+
+it('supervises router, delegated, scheduled and background turns without treating notices as user instructions', async () => {
+  const requests: GenerateOptions[] = []
+  const { driver } = await setup(undefined, async opts => {
+    requests.push(opts)
+    return '{"action":"focus","effort":"medium"}'
+  })
+  const relay = createUserMessage({ content: [{ type: 'text', text: '{"trigger_id":"private","text":"修复网关"}' }],
+    source: { kind: 'dsh-superagent', form: 'relay' } })
+  const scheduled = createUserMessage({ content: [{ type: 'text', text: 'private schedule 网关' }],
+    source: { kind: 'schedule' } as never })
+  const job = createUserMessage({ content: [{ type: 'text', text: 'private job 网关' }],
+    source: { kind: 'tool-jobs', form: 'notice', summary: 'job' } })
+  for (const [d, message] of [[driver(host.runtime.masterId), relay], [driver('child', route, 'parent'), human('看看这里')],
+    [driver('scheduled'), scheduled], [driver('background'), job], [driver('worker-unknown'), relay]] as const) {
+    d.start(); await d.next(message); await setImmediate()
+    await d.tool('read', { file_path: 'private.md' }); d.finish()
+    expect(await d.next()).toContain('回到当前问题')
+    if (message.source.kind === 'user') expect(d.model.current()?.reasoningEffort).toBe('medium')
+    else expect(d.model.current()).toEqual(route)
+    d.finish(); d.end()
+  }
+  expect(requests).toHaveLength(5)
+  expect(JSON.stringify(requests.map(r => r.messages))).not.toMatch(/private|网关|看看这里/)
+})
+
+it('reassesses long work at behavior checkpoints without requiring an edit or a new message', async () => {
+  const triggers: string[] = []
+  const { driver } = await setup(undefined, async opts => {
+    const block = opts.messages[0]?.content[0]
+    if (block?.type === 'text') triggers.push(JSON.parse(block.text).trigger)
+    return '{"action":"continue","effort":"original"}'
+  })
+  const d = driver()
+  d.start(); await d.next(human('看看这个方案'))
+  for (let step = 1; step <= 11; step++) {
+    await setImmediate()
+    await d.tool('read', { file_path: `design-${step}.md` })
+    if (step === 11) d.advance(180_000)
+    d.finish(); await d.next()
+  }
+  await setImmediate()
+  expect(triggers).toEqual(['request', 'checkpoint', 'stalled'])
+  d.finish(); d.end()
+})
+
+it('applies local checks to ordinary questions and restores effort on risk or plugin removal', async () => {
   const { driver, plugin } = await setup()
   const d = driver()
   d.start()
@@ -112,12 +185,12 @@ it('supervises a local compatibility request, not a question or an actual auth c
   await d.tool('read', { file_path: 'kong.yml' }); d.finish()
   expect(await d.next(human('这两个接口在 2.0 有做兼容吗'))).toBe('')
   await d.tool('read', { file_path: 'routes.py' }); d.finish()
-  expect(d.model.current()).toEqual(route)
-  d.end()
+  expect(d.model.current()?.reasoningEffort).toBe('high')
+  d.end(); await Promise.resolve()
   d.start()
-  expect(await d.next(human('基于 main 给 GET /api/auth/auth/check-email 做路由兼容，新增别名'))).toContain('原始症状')
+  await d.next(human('基于 main 给 GET /api/auth/auth/check-email 做路由兼容，新增别名'))
   await d.tool('read', { file_path: 'kong.yml' })
-  expect(d.model.current()?.reasoningEffort).toBe('medium')
+  expect(d.model.current()?.reasoningEffort).toBe('high')
   await d.next(human('还要修改鉴权逻辑，兼容新的签名'))
   expect(d.model.current()).toEqual(route)
   const live = driver('live')
@@ -131,7 +204,7 @@ it('supervises a local compatibility request, not a question or an actual auth c
   expect(off.model.current()).toEqual(route)
 })
 
-it('asks a tool-free model using only fixed scope signals, and applies its judgment without echoing output', async () => {
+it('asks a tool-free model using only bounded evidence, and applies its judgment without echoing output', async () => {
   const requests: GenerateOptions[] = []
   const { driver, calls } = await setup(undefined, async opts => {
     requests.push(opts)
@@ -316,7 +389,7 @@ it('uses the prior diagnosis on a follow-up, lowers subsequent real requests, an
   expect(await d.next(human('查一下为什么会显示已删除材料'))).toBe('')
   d.emit('assistant/message', { turn: 1, step: 1, message: { content: [{ type: 'text', text: '查询函数少了 `status == 0` 条件。' }] } })
   d.finish(); d.end(); d.start()
-  expect(await d.next(human('帮我基于 main 分支来修复这个问题'))).toMatch(/原始.*症状/)
+  await d.next(human('帮我基于 main 分支来修复这个问题'))
   await d.tool('bash', { command: 'git merge-base HEAD main; sed -n 1,10p services/work/alembic/versions/step.py' }); d.finish()
   await d.next(); await d.tool('edit', { file_path: 'catalog.py' }); d.finish()
   await d.next(); await d.tool('bash', { command: 'pytest test_catalog.py' }, '1 failed, 4 passed', true); d.finish()
@@ -325,26 +398,52 @@ it('uses the prior diagnosis on a follow-up, lowers subsequent real requests, an
   expect(d.model.current()).toEqual(route)
 })
 
-it('recognizes only the Worker source request and leaves manual changes, router and child sessions alone', async () => {
-  const { driver } = await setup(['high', 'max'])
+it('supervises a Worker without a repair keyword, ignoring quoted context and preserving manual changes', async () => {
+  const requests: GenerateOptions[] = []
+  const { driver } = await setup(['low', 'high', 'max'], async opts => {
+    requests.push(opts)
+    return '{"action":"continue","effort":"medium"}'
+  })
   const { sessionId, ticket } = await host.acceptedTicket(feishu('converge1', request))
   const d = driver(sessionId)
   d.start()
   const relay = (payload: object) => createUserMessage({ source: { kind: 'dsh-superagent', form: 'relay' },
     content: [{ type: 'text', text: JSON.stringify(payload) }] })
-  expect(await d.next(relay({ context: true, trigger_id: 'context', text: request }))).toBe('')
-  expect(await d.next(relay({ trigger: { text: request }, historical_memory: '数据库迁移' }))).toMatch(/修复/)
-  await d.tool('read', { file_path: 'x.py' })
+  await d.next(relay({ trigger: { text: '看看这个页面' }, historical_memory: '数据库迁移' }))
+  await setImmediate()
+  await d.tool('read', { file_path: 'x.py' }); d.finish()
+  await d.next(relay({ context: true, trigger_id: 'context', text: '数据库迁移' }))
+  await setImmediate()
+  expect(requests).toHaveLength(1)
+  expect(JSON.stringify(requests[0]?.messages)).toContain('客户端')
+  expect(JSON.stringify(requests[0]?.messages)).not.toMatch(/数据库|迁移|看看/)
   expect(d.model.current()?.reasoningEffort).toBe('high')
   d.model.select({ ...route, model: 'manual' })
   await d.tool('edit', { file_path: 'x.py' }); d.end('aborted'); await Promise.resolve()
   expect(d.model.current()?.model).toBe('manual')
   expect(host.runtime.store.tickets.get(ticket.id)?.ended).toBeUndefined()
-  for (const other of [driver(host.runtime.masterId), driver('child', route, sessionId)]) {
-    other.start(); expect(await other.next(human(request))).toBe('')
-    await other.tool('read', { file_path: 'x.py' }); other.end()
-    expect(other.model.current()).toEqual(route)
+  expect(host.runtime.optimization.records().items).toContainEqual(expect.objectContaining({
+    kind: 'repair-turn', component: 'worker', repair: expect.objectContaining({ supervisorCalls: 1 }),
+  }))
+})
+
+it('checks prolonged read-only work for repetition and lack of progress without pushing changes or lowering effort', async () => {
+  const { driver } = await setup()
+  const d = driver()
+  d.start(); await d.next(human('只读，看看这个方案'))
+  for (let step = 1; step <= 10; step++) {
+    await d.tool('read', { file_path: 'design.md' })
+    d.advance(18_000); d.finish()
+    const prompt = await d.next()
+    expect(prompt.includes('重复查询')).toBe(step === 2)
+    expect(prompt.includes('10 步')).toBe(step === 10)
+    expect(prompt.includes('3 分钟')).toBe(step === 10)
+    expect(prompt).not.toMatch(/修复|修改|编辑/)
+    expect(d.model.current()).toEqual(route)
   }
+  d.finish(); d.end()
+  expect(host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn')?.repair)
+    .toMatchObject({ supervisorCalls: 0, reminders: 3, reducedSteps: 0 })
 })
 
 it('counts completed steps and matched successful edits, ignores prune replays and redacts the ledger', async () => {
@@ -356,7 +455,7 @@ it('counts completed steps and matched successful edits, ignores prune replays a
     d.advance(18_000); d.finish()
     const prompt = await d.next()
     expect(prompt.includes('重复查询')).toBe(step === 2)
-    expect(prompt.includes('10 轮')).toBe(step === 10)
+    expect(prompt.includes('10 步')).toBe(step === 10)
     expect(prompt.includes('3 分钟')).toBe(step === 10)
     if (step === 3) expect(prompt).toMatch(/补充核对/)
   }
@@ -491,7 +590,7 @@ it('distinguishes a negative symptom from a request not to change code', async (
   for (const text of ['不生效，请修复', '不生效，请现在就修复', '登录不正常请修复', '开关不生效。帮我修复这个问题']) {
     const d = driver(text)
     d.start()
-    expect(await d.next(human(text))).toContain('原始症状')
+    await d.next(human(text))
     await d.tool('read', { file_path: 'setting.py' })
     expect(d.model.current()?.reasoningEffort).toBe('high')
     d.end()
@@ -528,7 +627,7 @@ it('interprets zero failure counts, TAP failures and exit markers before recomme
   }
 })
 
-it.each(['先不要修改，只排查原因', '不要现在修复，先说原因'])('keeps repair metrics but stops guidance and downshifts after: %s', async steer => {
+it.each(['先不要修改，只排查原因', '不要现在修复，先说原因'])('keeps tracking activity but stops edit guidance and downshifts after: %s', async steer => {
   const { driver } = await setup()
   const d = driver()
   d.start(); await d.next(human(request)); await d.tool('read', { file_path: 'x.ts' }); d.finish()
@@ -539,7 +638,9 @@ it.each(['先不要修改，只排查原因', '不要现在修复，先说原因
   d.finish(); expect(await d.next()).toBe(''); d.finish(); d.end()
   d.start(); await d.next(human('只排查，不要修复')); d.finish(); d.end()
   const records = host.runtime.optimization.records().items.filter(row => row.kind === 'repair-turn')
-  expect(records).toMatchObject([{ repair: { firstEditMs: 35, investigationSteps: 1, checks: 0 } }])
+  expect(records).toHaveLength(2)
+  expect(records.find(r => r.repair?.firstEditMs !== undefined)?.repair)
+    .toMatchObject({ firstEditMs: 35, investigationSteps: 1, checks: 1 })
 })
 
 it('keeps the recovery marker through a failed checkpoint and clears it only after successful recovery', async () => {

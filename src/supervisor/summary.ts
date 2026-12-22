@@ -13,11 +13,8 @@ const objectives = [
   ['复现验证', /复现|复验|验证|回归|verify/i], ['不部署', /(?:不要|不|禁止|无需)部署|do not deploy/i],
 ] as const
 
-export type GoalScope = 'other' | 'diagnosis' | 'compatibility' | 'repair'
-const verbs = { other: '其他', diagnosis: '只读核查', compatibility: '适配兼容', repair: '问题修复' }
-
-export function summarizeGoal(scope: GoalScope, prose: string) {
-  const parts: string[] = [verbs[scope]]
+export function summarizeGoal(prose: string) {
+  const parts: string[] = []
   for (const [label, pattern] of areas) {
     if (!pattern.test(prose)) continue
     const limited = ['仅限', '只改', '仅改', '只允许'].some(prefix => prose.includes(prefix + label))

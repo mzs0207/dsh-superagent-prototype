@@ -8,7 +8,7 @@ declare module '@deepseek-ai/dsh-llm/types' {
   interface LlmRequestPurposeMap { supervision: true }
 }
 
-export type Trigger = 'request' | 'scope-change' | 'repeat' | 'no-edit' | 'stalled' | 'verified' | 'failure'
+export type Trigger = 'request' | 'scope-change' | 'repeat' | 'checkpoint' | 'stalled' | 'verified' | 'failure'
 const Verdict = z.object({
   effort: z.enum(['medium', 'high', 'original']),
   action: z.enum(['continue', 'focus', 'verify', 'finish']),
@@ -17,9 +17,9 @@ export type Verdict = z.infer<typeof Verdict>
 
 const SYSTEM = `你是只读任务监督员。只依据给定的枚举、计数和布尔信号判断任务是否偏离原范围，不推测缺失事实。
 只返回 JSON {"effort":"medium|high|original","action":"continue|focus|verify|finish"}，每项只选一个值。
-对照 goal 中的目标、层级限制、预期行为与 recent 最近的“动作:对象:结果”。跨层读取可以是必要调查，改错层或无依据扩大测试才提示收敛。工具返回不代表验收；acceptance 是已观察的检查状态，不能推断已通过原场景。
-局部且根因明确用 medium，仍需定位用 high，风险高、验证失败或证据不足用 original。路由别名本身不是鉴权逻辑变更。
-正常工作 continue，重复调查、无进展或超范围 focus，修改后缺原场景证据 verify，已有通过的验证且没有待办风险时 finish。不得跳过要求的全量检查、授权或交付。`
+对照 goal 中可识别的约束与 recent 最近的“动作:对象:结果”。目标为空、没有编辑或测试、步骤较多都不代表偏离。不要假设任务需要写入。工具返回不代表验收，不能推断已通过原场景。
+局部且根因明确用 medium，仍需定位用 high，风险高、验证失败或证据不足用 original。
+正常工作 continue，重复调查、无进展或超范围 focus，修改后缺原场景证据 verify，证据充分且没有待办风险时 finish。不得跳过要求的全量检查、授权或交付。`
 
 async function decide(llm: LlmRuntime, config: SupervisorConfig, run: RepairTurn, trigger: Trigger, signal: AbortSignal) {
   // Project an allowlist, not a redacted copy of user input: paths, secrets and code cannot reach another provider.

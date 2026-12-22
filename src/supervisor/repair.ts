@@ -1,16 +1,10 @@
-/** Per-turn repair heuristics. They can suggest a next action, never grant authority or declare a task complete. */
+/** Per-turn supervision can suggest a next action, never grant authority or declare a task complete. */
 import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { key } from '../core/ids.ts'
 import type { Trigger, Verdict } from './judge.ts'
-import { actionArea, summarizeGoal, type GoalScope } from './summary.ts'
+import { actionArea, summarizeGoal } from './summary.ts'
 
-const REPAIR = /修复|修好|修一下|只改|解决这个问题|(?:修改|改一下|改成|改为|补上).{0,50}(?:函数|接口|代码|条件|过滤|逻辑|[一1]行|\w+\(\))|\b(?:fix|patch|repair)\b/i
-const COMPATIBILITY = /兼容|适配|别名|\b(?:compatibility|alias(?:es)?|backward.compatible|adapt)\b/i
-const IMPLEMENT = /做|加|改|支持|实现|补|提供|帮我|需要|也要|请|^适配|^兼容|\b(?:add|support|implement|make|adapt)\b/i
-const QUESTION = /是否|有无|有没有|如何|怎么|如果|能否|兼容吗|能不能|确认一下|(?:查|看)一下|[?？]\s*$|\b(?:how|whether|does|check|verify)\b/i
-const DELIVERY = /(?:做出|做|加上|添加|提供|实现|进行|也要)(?:路由上的|路径)?兼容|(?:新增|增加|添加)别名|并(?:修复|实现|适配)/
-const ROUTE = /路由|接口|网关|路径|别名|\b(?:kong|route|alias|endpoint)\b/i
 const FULL_SUITE = /(?:全量|全部|完整|整套|全服务)(?:回归|单元)?测试|(?:全部|全量)回归|\b(?:full (?:test )?suite|all tests)\b/i
 // Route literals such as /api/auth/login are not themselves a request to change authentication.
 const HTTP_PATH = /(?:https?:\/\/[^\s/]+)?\/[a-zA-Z0-9_./:{}%~-]+/g
@@ -25,7 +19,6 @@ const CHECK = /(?:^|[\n;&|])\s*(?:(?:uv run|poetry run|pnpm exec|npx)\s+)?(?:[\w
 // Recognize both count-first summaries and line-leading test statuses. A zero count proves neither failure nor success.
 const FAILED = /\b[1-9]\d* (?:failed|failures?|errors?)\b|(?:exit code|exit status)[: ]+[1-9]|^[^\w\r\n]*(?:not ok\b|fail(?:ed)?\b(?![ \t:=]*0\b))/im
 const PASSED = /\b[1-9]\d* (?:passed|tests? successful)\b|^ok\s+\S+|^[^\w\r\n]*pass(?:ed)?\b(?![ \t:=]*0\b)/im
-const GUIDANCE = '仅在已获授权的修复范围内，复用已证实的根因，核对目标版本、直接调用方和原始症状（含已有数据的读取路径）。局部明确时争取 3 轮内完成核对并做最小修改；有反证才扩大调查。先跑相关回归并复验原场景。除明确要求、受影响范围或失败证据需要外，不跑整套测试。长任务后台等待通知，不反复阻塞查询。保留所有授权、仓库和交付要求。'
 
 export interface RepairMetrics {
   steps: number
@@ -122,8 +115,7 @@ export class RepairTurn {
   readonly metrics: RepairMetrics = { steps: 0, investigationSteps: 0, checks: 0, verificationMs: 0, reminders: 0,
     reducedSteps: 0, compactionFailures: 0, skippedCompactions: 0, supervisorCalls: 0, supervisorFailures: 0,
     supervisorAdvice: 0, stalledStreams: 0, streamRetries: 0, queuedHandoffs: 0 }
-  active = false
-  enteredRepair = false
+  private readOnly = false
   private diagnosed = false
   private local = false
   private localSteps = 0
@@ -136,15 +128,14 @@ export class RepairTurn {
   private readonly queries = new Set<string>()
   private readonly sent = new Set<string>()
   private notes: string[] = []
-  private scope: GoalScope = 'other'
   private goal = ''
   private readonly recent: string[] = []
   private acceptance = '尚未修改'
-  private routes = 0
   private fullSuite = false
   private repeated = 0
   private advisedEffort?: Verdict['effort']
-  private trigger?: Trigger
+  // Timers, the router and background continuations can start without a direct user message.
+  private trigger: Trigger | undefined = 'request'
   private inputs = 0
   private reads = 0
   private edits = 0
@@ -160,52 +151,36 @@ export class RepairTurn {
   }
 
   input({ request, uncertain }: { request: string; uncertain: boolean }) {
-    // Read-only diagnosis can establish risk for a later “fix this” without authorizing an edit.
     const prior = FOLLOW_UP.test(request) ? this.prior : undefined
     this.revision++
     this.advisedEffort = undefined
-    this.trigger = undefined
     this.notes = []
+    this.queries.clear()
+    this.trigger = this.inputs++ ? 'scope-change' : 'request'
+
+    // Constraints affect what we can recommend, never admission to supervision.
     const prose = request.replace(HTTP_PATH, ' ')
-    const compatibility = COMPATIBILITY.test(prose)
-    const inquiry = QUESTION.test(prose) || (/验证(?!码)/.test(prose) && !DELIVERY.test(prose))
-    const readOnly = READ_ONLY.test(request) || (compatibility && inquiry && !/并(?:修复|实现|适配)/.test(prose))
-    if (!this.goal || readOnly || compatibility || REPAIR.test(prose)) {
-      this.routes = request.match(/\b(?:GET|POST|DELETE|PUT|PATCH)\s+\//gi)?.length ?? 0
-    }
+    this.readOnly ||= READ_ONLY.test(request)
     this.fullSuite ||= FULL_SUITE.test(prose)
-    if (uncertain || COMPLEX.test(prose) || prior === 'risk' || prior === 'failed-test') this.risk = true
-    if (readOnly || (!REPAIR.test(prose) && !(compatibility && IMPLEMENT.test(prose)))) {
-      if (readOnly) {
-        this.active = false
-        this.checked = this.local = false
-        this.queries.clear()
-      }
-      if (!this.active && (readOnly || compatibility || /排查|分析|核实|诊断|查一下|确认|验证|\b(?:diagnose|investigate)\b/i.test(prose))) this.scope = 'diagnosis'
-    } else {
-      this.scope = compatibility ? 'compatibility' : 'repair'
-      if (!this.active) this.notes.push(GUIDANCE)
-      this.enteredRepair = true
-      this.active = true
-      this.local = LOCAL.test(prose) || DIAGNOSIS.test(prose) || prior === 'diagnosed' ||
-        (compatibility && ROUTE.test(prose) && this.routes <= 2)
+    this.risk ||= uncertain || COMPLEX.test(prose) || prior === 'risk' || prior === 'failed-test'
+    this.local = LOCAL.test(prose) || DIAGNOSIS.test(prose) || prior === 'diagnosed'
+    const goal = summarizeGoal(prose)
+    if (this.checked || (this.inputs > 1 && goal && goal !== this.goal)) {
+      this.checked = false
+      this.acceptance = '新范围尚未验证'
     }
-    if (this.scope !== 'other') {
-      if (!this.goal || readOnly || REPAIR.test(prose) || compatibility) {
-        this.goal = summarizeGoal(this.scope, prose)
-        if (this.inputs) {
-          this.checked = false
-          this.acceptance = '新范围尚未验证'
-        }
-      }
-      this.trigger = this.inputs++ ? 'scope-change' : 'request'
-    }
+    if (goal) this.goal = goal
+  }
+
+  /** Keep the original effort when only internal context or an explicit restriction is available. */
+  get canAdjust() {
+    return this.inputs > 0 && !this.readOnly && !this.risk
   }
 
   /** Only fixed labels, booleans and counts cross the model boundary. */
   evidence() {
     return { goal: this.goal, recent: this.recent, acceptance: this.acceptance,
-      scope: this.scope, local: this.local, risk: this.risk, routes: this.routes, fullSuite: this.fullSuite,
+      local: this.local, risk: this.risk, readOnly: this.readOnly, fullSuite: this.fullSuite,
       diagnosed: this.diagnosed, prior: this.prior, edits: this.edits, checked: this.checked, repeated: this.repeated,
       steps: this.metrics.steps, checks: this.metrics.checks, reads: this.reads, distinctReadsSinceEdit: this.queries.size }
   }
@@ -220,15 +195,16 @@ export class RepairTurn {
     this.metrics.supervisorAdvice++
     this.advisedEffort = effort
     // A judgment is never new task scope, a tool permission or a claim of successful verification.
-    if (action === 'focus') this.remind('focus', '监督建议：回到当前问题，列出仍缺的证据。已有证据足够就直接答复，不要重复调查。')
-    if (action === 'verify' && this.active && this.firstFile)
+    if (action === 'focus') this.remind('focus', '监督建议：回到当前问题，只补缺少的证据。证据足够就按原要求交付，不要重复调查。')
+    if (action === 'verify' && this.firstFile && !this.readOnly)
       this.remind('verify', '监督建议：优先用原始场景验证当前修改，避免检查无关模块。')
-    if (action === 'finish' && this.active && this.checked && !this.risk && !this.fullSuite)
+    if (action === 'finish' && !this.risk && !this.fullSuite &&
+        (this.checked || (!this.firstFile && !this.metrics.checks && this.metrics.steps > 0)))
       this.remind('finish', '监督建议：核对用户要求和必要门禁，若已满足就交付，说明剩余限制，不再扩大范围。')
   }
 
   get target(): 'medium' | 'high' | undefined {
-    if (!this.active || this.risk || this.advisedEffort === 'original') return
+    if (!this.canAdjust || this.advisedEffort === 'original') return
     if (this.advisedEffort) return this.advisedEffort
     if (this.local || this.diagnosed || this.firstFile) return 'medium'
     if (this.queries.size) return 'high'
@@ -281,7 +257,7 @@ export class RepairTurn {
     if (event.type === 'assistant/message' && !event.data.interrupted && !this.diagnosed) {
       if (event.data.message.content.some(b => b.type === 'text' && DIAGNOSIS.test(b.text))) this.diagnosis(time)
     }
-    if (event.type === 'tool/call' && (this.scope !== 'other' || event.data.name === 'orchestrator_report')) {
+    if (event.type === 'tool/call') {
       const item = action(event.data.name, event.data.arguments, time)
       if (item) this.pending.set(event.data.callId, item)
     }
@@ -312,7 +288,6 @@ export class RepairTurn {
         }
         if (this.queries.size < 128) this.queries.add(item.query)
       }
-      if (!this.active) return
       if (item.risk || message.isError) this.risk = true
       if (item.test) {
         this.metrics.checks++
@@ -324,7 +299,7 @@ export class RepairTurn {
           this.checked = false
           this.acceptance = pending ? '验证进行中' : '验证结果未确认'
           this.revision++
-        } else if (this.firstFile) {
+        } else if (this.firstFile && !this.readOnly) {
           this.acceptance = '修改后测试通过，原场景未确认'
           this.lastProgress = time
           if (!this.checked) {
@@ -351,20 +326,20 @@ export class RepairTurn {
     }
     if (event.type !== 'step/end') return
     this.metrics.steps++
-    if (this.scope !== 'other' && time - this.lastProgress >= 180_000 && !this.sent.has('stall')) {
+    if (time - this.lastProgress >= 180_000 && !this.sent.has('stall')) {
       this.trigger ??= 'stalled'
-      this.remind('stall', '已 3 分钟未观察到新诊断、编辑或通过的测试。说明阻碍，换一种验证方法；正在执行的任务等完成通知。')
+      this.remind('stall', '近 3 分钟未检测到明确进展信号。若仍有阻碍，说明缺口并调整方法；正在执行的任务等完成通知。')
     }
-    if (!this.active) return
+    if (this.metrics.steps === 10 && !this.checked) {
+      this.trigger ??= 'checkpoint'
+      this.remind('checkpoint', '本轮已执行 10 步。对照原始要求和已有证据，只继续必要步骤，避免重复或扩大范围。')
+    }
     if (this.checked) this.remind('pass', '定向验证已通过的部分无需重复；核实原始用户可见症状和直接调用方。未实际验证的部分明确说明，不以单测替代验收。' +
       (this.fullSuite ? '继续完成要求的验证。' : '没有明确要求、关联影响或失败证据，不扩到整套测试或额外建库。'))
     if (!this.firstFile) {
       this.metrics.investigationSteps++
-      if (this.target === 'medium' && ++this.localSteps === 3) this.remind('local', '局部修复的补充核对已达 3 轮。证据充分就修改，否则只查能改变结论的缺口。')
-      if (this.metrics.investigationSteps === 10) {
-        this.trigger ??= 'no-edit'
-        this.remind('edit', '已调查 10 轮仍未观察到文件编辑。收敛到可验证的改动，若不能改，指出具体缺口；不要为满足计数强行写入。')
-      }
+      if (this.target === 'medium' && ++this.localSteps === 3)
+        this.remind('local', '补充核对已达 3 步。复用已有证据，只查能改变结论的缺口。')
     }
   }
 }

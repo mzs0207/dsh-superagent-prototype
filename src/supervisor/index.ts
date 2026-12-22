@@ -20,6 +20,6 @@ export const Config = s.object({
 })
 
 export function apply(ctx: Context, config: SupervisorConfig) {
-  ctx.effect(() => ctx.orchestrator.attachSupervisor(({ masterId, store, optimization }) =>
-    installConvergence(ctx, masterId, store, optimization, config)), 'supervisor: conversation and worker oversight')
+  ctx.effect(() => ctx.orchestrator.attachSupervisor(({ store, optimization }) =>
+    installConvergence(ctx, store, optimization, config)), 'supervisor: all session turns')
 }

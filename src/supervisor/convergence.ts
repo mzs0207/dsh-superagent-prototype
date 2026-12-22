@@ -1,4 +1,4 @@
-/** Shared supervision for native conversations and ticket workers. Only retained user input warrants a wake. */
+/** Supervise every agent turn. Only retained user input warrants a wake. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, isAgentLoopRequest, type ContextFormed } from '@deepseek-ai/dsh-llm'
@@ -78,7 +78,7 @@ function notice(text: string) {
     source: { kind: 'dsh-superagent', form: 'notice', summary: '任务监督与验证提醒' } })
 }
 
-export function installConvergence(ctx: Context, masterId: string, store: Store, ledger: OptimizationLedger, config: SupervisorConfig) {
+export function installConvergence(ctx: Context, store: Store, ledger: OptimizationLedger, config: SupervisorConfig) {
   const states = new Map<Agent, State>()
   const checkpoints = new Set<Promise<void>>()
   function effortFor(agent: Agent) {
@@ -93,19 +93,15 @@ export function installConvergence(ctx: Context, masterId: string, store: Store,
       checkpoints.add(checkpoint)
     })
   }
-  function eligible(agent: Agent) {
-    const { origin, agentPreset, delegationDepth } = agent.session.header
-    return agent.id !== masterId && agentPreset !== 'dsh-superagent-router' && origin !== 'subagent' && !delegationDepth
-  }
   function observe(session: Session, event: SessionEvent | SummaryEvent | RepairJobEvent) {
     const agent = ctx.agents.get(session.id)
     if (!agent || agent.session !== session) return
     let state = states.get(agent)
     if (event.type === 'turn/start') {
       if (!state) {
-        if (!eligible(agent)) return
-        const worker = ticketOfSession(agent.id)
-        if (worker && !store.tickets.get(worker)) return
+        // Ticket membership controls relay attribution, not whether this session is supervised.
+        const ticket = ticketOfSession(agent.id)
+        const worker = ticket && store.tickets.get(ticket) ? ticket : undefined
         state = { worker, testJobs: new Set(), guard: new SummaryGuard() }
         states.set(agent, state)
       }
@@ -135,14 +131,14 @@ export function installConvergence(ctx: Context, masterId: string, store: Store,
         state.advisor?.cancel()
         state.advisor = undefined
         if (state.watch) state.watch.disabled = true
-        if (run.enteredRepair || run.metrics.compactionFailures || run.metrics.skippedCompactions ||
+        if (run.metrics.steps || run.metrics.compactionFailures || run.metrics.skippedCompactions ||
             run.metrics.supervisorCalls || run.metrics.stalledStreams || run.metrics.reminders) {
           ledger.repairTurn(agent.id, state.worker, run.turn, run.start, event.time, event.data.reason.kind, run.metrics)
         }
       } else {
         run.observe(event)
         if (event.type === 'step/start' && effort.reduced) run.metrics.reducedSteps++
-        if (event.type !== 'tool/result' || (!run.active && !effort.reduced)) return
+        if (event.type !== 'tool/result') return
       }
     }
     if (!effort) return
@@ -156,7 +152,7 @@ export function installConvergence(ctx: Context, masterId: string, store: Store,
 
   const dispose = [
     ctx.on('agent/created', ({ agent }) => {
-      if (eligible(agent)) effortFor(agent).recover()
+      effortFor(agent).recover()
       return undefined
     }),
     ctx.on('agent/disposed', ({ agent }) => {
@@ -176,11 +172,13 @@ export function installConvergence(ctx: Context, masterId: string, store: Store,
       state.run.input(input)
       if (!state.run.target) state.effort?.restore()
     }),
-    ctx.on('agent/pre-step', async ({ agent, signal, step, modelSelection }, next) => {
+    ctx.on('agent/pre-step', async ({ agent, signal, step, messages, modelSelection }, next) => {
       const decision = await next()
       const state = states.get(agent)
-      if (!state?.run || signal.aborted || decision.kind !== 'enter' || (step === 1 && !decision.messages.length)) return decision
-      if (state.run.active) state.effort?.prepare(ctx, modelSelection, signal)
+      if (!state?.run || signal.aborted || decision.kind !== 'enter') return decision
+      // Match DSH's empty-step rule: a reminder must never create a request by itself.
+      if (!decision.messages.length && (step === 1 || messages.length)) return decision
+      if (state.run.canAdjust) state.effort?.prepare(ctx, modelSelection, signal)
       const trigger = state.run.takeTrigger()
       if (trigger) state.advisor?.request(trigger, signal)
       const notes = [state.guard.notice, state.run.takeNotes()].filter(Boolean).join('\n')
