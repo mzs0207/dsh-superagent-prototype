@@ -429,6 +429,8 @@ Records include hashed correlation keys, timestamps, duration, application versi
 
 `repair-turn` in `optimization --view records` retains its historical name and covers one supervised turn, including turns with only local checks. `repair.investigationSteps` counts completed steps before a successful native file edit; `firstEditMs` is absent if none was observed. `checks` and `verificationMs` measure recognized test commands and their foreground tool time, not a background job's lifetime. `reducedSteps`, `reminders`, `compactionFailures` and `skippedCompactions` describe local intervention. `supervisorCalls`, `supervisorAdvice` and `supervisorFailures` count attempted assessments, usable decisions and failed calls. `stalledStreams`, `streamRetries` and `queuedHandoffs` distinguish empty streams, retries and waiting input. A completed turn is not proof the task succeeded. Shell-only edits may not be recognized. No query, filename, session text or test output is added to these records.
 
+`repair.supervisorErrors` lists failed assessments, each with its `trigger`, a bounded `reason` (for example `timeout`, `network`, `invalid-json` or `invalid-verdict`) and a recognized `code` or HTTP `status` when available. Superseded or cancelled requests are not failures. No raw response, error message or request ID is stored. `repair.approvalWaitMs` reports the combined time waiting for tool approvals, counting overlaps once. This time is excluded from the stall reminder, not from the turn's wall-clock `durationMs`. Both fields may be absent on older records or when no such event occurred.
+
 ```sh
 scripts/dsh-superagent optimization
 scripts/dsh-superagent optimization --view records --limit 50

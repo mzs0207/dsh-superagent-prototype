@@ -1,7 +1,7 @@
 import { setImmediate } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentModel, modelSelectionProjectionDefinition, type Agent } from '@deepseek-ai/dsh-agent'
-import { LlmAdapter, LlmRuntime, ReasoningEffortId, createUserMessage, type GenerateOptions, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, LlmError, LlmRuntime, ReasoningEffortId, createUserMessage, type GenerateOptions, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, expect, it, vi } from 'vitest'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
@@ -16,7 +16,7 @@ const route = { provider: 'local', model: 'agent', reasoningEffort: max }
 const human = (text: string) => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
 const request = '修复 get_other_material()，只改一行过滤条件'
 
-async function setup(efforts = ['low', 'medium', 'high', 'max'], supervise?: (request: GenerateOptions) => Promise<string>) {
+async function setup(efforts = ['low', 'medium', 'high', 'max'], supervise?: (request: GenerateOptions) => Promise<string | StreamChunk[]>) {
   const ctx = new Context(), llm = new LlmRuntime(ctx)
   const calls: string[] = []
   class Adapter extends LlmAdapter {
@@ -28,6 +28,7 @@ async function setup(efforts = ['low', 'medium', 'high', 'max'], supervise?: (re
     async *stream(options: GenerateOptions): AsyncGenerator<StreamChunk> {
       if (options.purpose === 'supervision' && supervise) {
         const text = await supervise(options)
+        if (typeof text !== 'string') { yield* text; return }
         yield { type: 'block-end', index: 0, block: { type: 'text', text } }
         yield { type: 'finish', reason: { kind: 'stop' } }
         return
@@ -302,6 +303,9 @@ it('does not wait for the judge or apply stale decisions after an input change',
   await d.tool('read', { file_path: 'x' }); d.finish()
   expect(await d.next()).toBe('')
   expect(calls).toEqual(['agent/max', 'agent/max', 'agent/max'])
+  d.finish(); d.end()
+  expect(host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn')?.repair)
+    .toMatchObject({ supervisorCalls: 2, supervisorFailures: 0, supervisorAdvice: 1 })
 })
 
 it('limits assessments in a Worker, omits quoted history and never lets the model override a sensitive scope', async () => {
@@ -343,8 +347,74 @@ it('drops a timed-out model verdict without slowing or failing the main request'
     expect(d.model.current()?.reasoningEffort).toBe('medium')
     d.end()
     expect(host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn')?.repair)
-      .toMatchObject({ supervisorFailures: 1, supervisorAdvice: 0 })
+      .toMatchObject({ supervisorFailures: 1, supervisorAdvice: 0, supervisorErrors: [{ trigger: 'request', reason: 'timeout' }] })
   } finally { timeout.mockRestore() }
+})
+
+it('records a deadline even if the adapter has not returned by turn end, but not a cancelled call', async () => {
+  const timer = new AbortController(), pending = Promise.withResolvers<string>()
+  const { driver } = await setup(undefined, () => pending.promise)
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timer.signal)
+  try {
+    const d = driver()
+    d.start(); await d.next(human('看看这里')); d.finish(); d.end('aborted')
+    d.start(); await d.next(human('再看看')); timer.abort(); d.finish(); d.end()
+    pending.resolve('{"action":"focus","effort":"medium"}')
+    await setImmediate()
+    const rows = host.runtime.optimization.records().items.filter(r => r.kind === 'repair-turn')
+    expect(rows.find(r => r.status === 'aborted')?.repair?.supervisorFailures).toBe(0)
+    expect(rows.find(r => r.status === 'completed')?.repair).toMatchObject({
+      supervisorFailures: 1, supervisorAdvice: 0, supervisorErrors: [{ trigger: 'request', reason: 'timeout' }],
+    })
+  } finally { timeout.mockRestore() }
+})
+
+it('preserves per-call causes in the records API without provider messages, arbitrary codes or model output', async () => {
+  let call = 0
+  const { driver } = await setup(undefined, async () => {
+    switch (++call) {
+      case 1: throw new LlmError('private connection details', 'TRANSPORT')
+      case 2: return [{ type: 'finish', reason: { kind: 'error',
+        failure: { code: 'private-provider-code', status: 429, message: 'private credential' } } }]
+      case 3: return 'not JSON: private response'
+      default: return '{"action":"private","effort":"high"}'
+    }
+  })
+  const d = driver()
+  d.start()
+  for (let n = 0; n < 4; n++) {
+    await d.next(human(`private input ${n}`)); await setImmediate(); d.finish()
+  }
+  d.end()
+  const records = (await host.api('GET', 'optimization/records')).body.items as { kind: string; repair?: unknown }[]
+  const record = records.find(r => r.kind === 'repair-turn')
+  expect(record?.repair).toMatchObject({ supervisorCalls: 4, supervisorFailures: 4, supervisorAdvice: 0 })
+  expect(record?.repair).toHaveProperty('supervisorErrors', [
+    { trigger: 'request', reason: 'network', code: 'TRANSPORT' },
+    { trigger: 'scope-change', reason: 'rate-limited', status: 429 },
+    { trigger: 'scope-change', reason: 'invalid-json' },
+    { trigger: 'scope-change', reason: 'invalid-verdict' },
+  ])
+  expect(JSON.stringify(record)).not.toContain('private')
+})
+
+it('distinguishes incomplete, truncated, oversized and tool-bearing responses without treating them as advice', async () => {
+  const responses: StreamChunk[][] = [
+    [{ type: 'text-delta', index: 0, text: '{"action":"focus","effort":"high"}' }],
+    [{ type: 'finish', reason: { kind: 'max-tokens' } }],
+    [{ type: 'text-delta', index: 0, text: 'x'.repeat(2049) }],
+    [{ type: 'block-start', index: 0, blockType: 'tool-call' }],
+  ]
+  const { driver } = await setup(undefined, async () => responses.shift()!)
+  const d = driver()
+  d.start()
+  for (let n = 0; n < 4; n++) {
+    await d.next(human('看看这里')); await setImmediate(); d.finish()
+  }
+  d.end()
+  const repair = host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn')?.repair
+  expect(repair?.supervisorErrors?.map(e => e.reason)).toEqual(['incomplete-stream', 'max-tokens', 'response-too-large', 'unexpected-tool-call'])
+  expect(repair?.supervisorAdvice).toBe(0)
 })
 
 it('retains high effort for model-identified risk, and never takes permission from a decision', async () => {
@@ -364,7 +434,8 @@ it('falls back to local checks on invalid model output and keeps telemetry paylo
   expect(d.model.current()?.reasoningEffort).toBe('medium')
   d.finish(); d.end()
   const record = host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn')
-  expect(record?.repair).toMatchObject({ supervisorCalls: 1, supervisorFailures: 1 })
+  expect(record?.repair).toMatchObject({ supervisorCalls: 1, supervisorFailures: 1,
+    supervisorErrors: [{ trigger: 'request', reason: 'invalid-verdict' }] })
   expect(JSON.stringify(record)).not.toContain('unsafe')
 })
 
@@ -425,6 +496,68 @@ it('supervises a Worker without a repair keyword, ignoring quoted context and pr
   expect(host.runtime.optimization.records().items).toContainEqual(expect.objectContaining({
     kind: 'repair-turn', component: 'worker', repair: expect.objectContaining({ supervisorCalls: 1 }),
   }))
+})
+
+it('pauses the stall clock across overnight approval, retaining the active time on both sides', async () => {
+  const triggers: string[] = []
+  const { driver } = await setup(undefined, async opts => {
+    const block = opts.messages[0]?.content[0]
+    if (block?.type === 'text') triggers.push(JSON.parse(block.text).trigger)
+    return '{"action":"continue","effort":"original"}'
+  })
+  const d = driver(), wait = 42_744_432
+  d.advance(-wait)
+  d.start(); await d.next(human('看看这里')); await setImmediate()
+  d.advance(166_000)
+  d.emit('approval/asked', { id: 'private-id', toolName: 'bash', reason: 'private reason' })
+  d.advance(wait)
+  d.emit('approval/decided', { id: 'private-id', outcome: 'allowed-once' })
+  d.advance(3_000); d.finish()
+  expect(await d.next()).not.toContain('3 分钟')
+  d.advance(10_999); d.finish()
+  expect(await d.next()).not.toContain('3 分钟')
+  await setImmediate()
+  expect(triggers).toEqual(['request'])
+  d.advance(1); d.finish()
+  expect(await d.next()).toContain('3 分钟')
+  await setImmediate()
+  expect(triggers).toEqual(['request', 'stalled'])
+  d.finish(); d.end()
+  const record = host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn')
+  expect(record).toMatchObject({ durationMs: wait + 180_000, repair: { approvalWaitMs: wait, reminders: 1 } })
+  expect(JSON.stringify(record)).not.toContain('private')
+})
+
+it('subtracts the union of concurrent approvals, not their sum, including rejected or cancelled requests', async () => {
+  const { driver } = await setup()
+  const d = driver()
+  d.start(); await d.next(human('看看这里'))
+  d.advance(120_000)
+  d.emit('approval/asked', { id: 'one' }); d.advance(20_000)
+  d.emit('approval/asked', { id: 'two' }); d.advance(20_000)
+  d.emit('approval/decided', { id: 'one', outcome: 'rejected' }); d.advance(20_000)
+  d.emit('approval/decided', { id: 'two', outcome: 'cancelled' })
+  d.advance(59_999); d.finish()
+  expect(await d.next()).not.toContain('3 分钟')
+  d.advance(1); d.finish()
+  expect(await d.next()).toContain('3 分钟')
+  d.finish(); d.end()
+  expect(host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn')?.repair?.approvalWaitMs).toBe(60_000)
+})
+
+it('subtracts only the part after the latest progress when another tool completes during approval', async () => {
+  const { driver } = await setup()
+  const d = driver()
+  d.start(); await d.next(human('看看这里'))
+  d.emit('approval/asked', { id: 'one' }); d.advance(45_000)
+  await d.tool('edit', { file_path: 'local.ts' }); d.advance(5_000)
+  d.emit('approval/decided', { id: 'one', outcome: 'unavailable' })
+  d.advance(179_999); d.finish()
+  expect(await d.next()).not.toContain('3 分钟')
+  d.advance(1); d.finish()
+  expect(await d.next()).toContain('3 分钟')
+  d.finish(); d.end()
+  expect(host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn')?.repair?.approvalWaitMs).toBe(50_000)
 })
 
 it('checks prolonged read-only work for repetition and lack of progress without pushing changes or lowering effort', async () => {

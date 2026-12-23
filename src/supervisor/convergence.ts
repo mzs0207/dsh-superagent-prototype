@@ -2,13 +2,13 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, isAgentLoopRequest, type ContextFormed } from '@deepseek-ai/dsh-llm'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { ticketOfSession } from '../executor/dsh.ts'
 import type { OptimizationLedger } from '../app/optimization.ts'
 import { Advisor } from './judge.ts'
 import { StreamWatch, STALLED } from './stream.ts'
 import type { SupervisorConfig } from './index.ts'
-import { RepairTurn, repairInput, type RepairContext, type RepairJobEvent } from './repair.ts'
+import { RepairTurn, repairInput, type RepairContext, type RepairJobEvent, type SupervisorEvent } from './repair.ts'
 import { RepairEffort } from './repair-effort.ts'
 import type { Store } from '../app/store.ts'
 
@@ -93,7 +93,7 @@ export function installConvergence(ctx: Context, store: Store, ledger: Optimizat
       checkpoints.add(checkpoint)
     })
   }
-  function observe(session: Session, event: SessionEvent | SummaryEvent | RepairJobEvent) {
+  function observe(session: Session, event: SupervisorEvent | SummaryEvent | RepairJobEvent) {
     const agent = ctx.agents.get(session.id)
     if (!agent || agent.session !== session) return
     let state = states.get(agent)

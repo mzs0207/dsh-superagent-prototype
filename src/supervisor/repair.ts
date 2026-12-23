@@ -2,7 +2,7 @@
 import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { key } from '../core/ids.ts'
-import type { Trigger, Verdict } from './judge.ts'
+import type { SupervisorFailure, Trigger, Verdict } from './judge.ts'
 import { actionArea, summarizeGoal } from './summary.ts'
 
 const FULL_SUITE = /(?:全量|全部|完整|整套|全服务)(?:回归|单元)?测试|(?:全部|全量)回归|\b(?:full (?:test )?suite|all tests)\b/i
@@ -32,7 +32,9 @@ export interface RepairMetrics {
   skippedCompactions: number
   supervisorCalls: number
   supervisorFailures: number
+  supervisorErrors?: SupervisorFailure[]
   supervisorAdvice: number
+  approvalWaitMs?: number
   stalledStreams: number
   streamRetries: number
   queuedHandoffs: number
@@ -107,6 +109,8 @@ function action(name: string, raw: string, start: number): Action | undefined {
 }
 
 export type RepairContext = 'risk' | 'diagnosed' | 'failed-test'
+// The optional approval plugin emits one turn-scoped pair per request, including cancellations.
+export type SupervisorEvent = SessionEvent | { type: 'approval/asked' | 'approval/decided'; time: number; data: { id: string } }
 export type RepairJobEvent =
   | { type: 'job/registered'; data: { owner: string; jobId: string; toolCall?: { callId: string } } }
   | { type: 'job/settled'; data: { owner: string; jobId: string; status: string; detail?: string } }
@@ -121,6 +125,7 @@ export class RepairTurn {
   private localSteps = 0
   private risk = false
   private lastProgress: number
+  private approvals?: { since: number; ids: Set<string> }
   private lastCheckEnd = 0
   private checked = false
   private firstFile?: string
@@ -252,8 +257,23 @@ export class RepairTurn {
     this.notes = []
   }
 
-  observe(event: SessionEvent) {
+  observe(event: SupervisorEvent) {
     const { time } = event
+    if (event.type === 'approval/asked') {
+      this.approvals ??= { since: time, ids: new Set() }
+      this.approvals.ids.add(event.data.id)
+      return
+    }
+    if (event.type === 'approval/decided') {
+      const wait = this.approvals
+      if (wait?.ids.delete(event.data.id) && !wait.ids.size) {
+        this.metrics.approvalWaitMs = (this.metrics.approvalWaitMs ?? 0) + Math.max(0, time - wait.since)
+        // Keep elapsed work before the wait; parallel progress may have reset the clock during it.
+        this.lastProgress += Math.max(0, time - Math.max(wait.since, this.lastProgress))
+        this.approvals = undefined
+      }
+      return
+    }
     if (event.type === 'assistant/message' && !event.data.interrupted && !this.diagnosed) {
       if (event.data.message.content.some(b => b.type === 'text' && DIAGNOSIS.test(b.text))) this.diagnosis(time)
     }
@@ -326,7 +346,7 @@ export class RepairTurn {
     }
     if (event.type !== 'step/end') return
     this.metrics.steps++
-    if (time - this.lastProgress >= 180_000 && !this.sent.has('stall')) {
+    if (!this.approvals && time - this.lastProgress >= 180_000 && !this.sent.has('stall')) {
       this.trigger ??= 'stalled'
       this.remind('stall', '近 3 分钟未检测到明确进展信号。若仍有阻碍，说明缺口并调整方法；正在执行的任务等完成通知。')
     }
