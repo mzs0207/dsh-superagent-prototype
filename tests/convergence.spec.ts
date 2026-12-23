@@ -498,20 +498,29 @@ it('supervises a Worker without a repair keyword, ignoring quoted context and pr
   }))
 })
 
-it('pauses the stall clock across overnight approval, retaining the active time on both sides', async () => {
+it.each([
+  ['approvalWaitMs', 42_744_432],
+  ['questionWaitMs', 893_054],
+] as const)('pauses the stall clock for %s, retaining the active time on both sides', async (metric, wait) => {
   const triggers: string[] = []
   const { driver } = await setup(undefined, async opts => {
     const block = opts.messages[0]?.content[0]
     if (block?.type === 'text') triggers.push(JSON.parse(block.text).trigger)
     return '{"action":"continue","effort":"original"}'
   })
-  const d = driver(), wait = 42_744_432
+  const d = driver()
   d.advance(-wait)
   d.start(); await d.next(human('看看这里')); await setImmediate()
   d.advance(166_000)
-  d.emit('approval/asked', { id: 'private-id', toolName: 'bash', reason: 'private reason' })
-  d.advance(wait)
-  d.emit('approval/decided', { id: 'private-id', outcome: 'allowed-once' })
+  if (metric === 'approvalWaitMs') {
+    d.emit('approval/asked', { id: 'private-id', toolName: 'bash', reason: 'private reason' })
+    d.advance(wait)
+    d.emit('approval/decided', { id: 'private-id', outcome: 'allowed-once' })
+  } else {
+    const answered = await d.tool('ask_user_question', { questions: [{ id: 'private-id', question: 'private question' }] },
+      'private answer', false, wait)
+    d.emit('tool/result', answered)
+  }
   d.advance(3_000); d.finish()
   expect(await d.next()).not.toContain('3 分钟')
   d.advance(10_999); d.finish()
@@ -524,7 +533,7 @@ it('pauses the stall clock across overnight approval, retaining the active time 
   expect(triggers).toEqual(['request', 'stalled'])
   d.finish(); d.end()
   const record = host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn')
-  expect(record).toMatchObject({ durationMs: wait + 180_000, repair: { approvalWaitMs: wait, reminders: 1 } })
+  expect(record).toMatchObject({ durationMs: wait + 180_000, repair: { [metric]: wait, reminders: 1 } })
   expect(JSON.stringify(record)).not.toContain('private')
 })
 
@@ -543,6 +552,47 @@ it('subtracts the union of concurrent approvals, not their sum, including reject
   expect(await d.next()).toContain('3 分钟')
   d.finish(); d.end()
   expect(host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn')?.repair?.approvalWaitMs).toBe(60_000)
+})
+
+it('pauses once across overlapping questions and approval, ending on error or a timed pending result', async () => {
+  const { driver } = await setup()
+  const d = driver()
+  d.start(); await d.next(human('看看这里')); d.advance(120_000)
+  const ask = (callId: string) => d.emit('tool/call', { turn: 1, step: 1, callId, name: 'ask_user_question', arguments: '{}' })
+  const answer = (toolCallId: string, isError: boolean) => d.emit('tool/result', { turn: 1, step: 1,
+    message: { toolCallId, isError, content: [{ type: 'text', text: isError ? 'cancelled' : '{"pending":true}' }] } })
+  ask('one'); d.advance(10_000)
+  ask('two'); d.advance(10_000)
+  answer('one', true); d.advance(10_000)
+  d.emit('approval/asked', { id: 'two' }); d.advance(10_000)
+  answer('two', false); d.advance(10_000)
+  d.emit('approval/decided', { id: 'two', outcome: 'allowed-once' })
+  d.advance(59_999); d.finish()
+  expect(await d.next()).not.toContain('3 分钟')
+  d.advance(1); d.finish()
+  expect(await d.next()).toContain('3 分钟')
+  d.finish(); d.end()
+  expect(host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn'))
+    .toMatchObject({ durationMs: 230_000, repair: { questionWaitMs: 40_000, approvalWaitMs: 20_000 } })
+})
+
+it('excludes nested question dispatch only, not the outer program or unrelated tool results', async () => {
+  const { driver } = await setup()
+  const d = driver()
+  d.start(); await d.next(human('看看这里'))
+  d.emit('tool/call', { turn: 1, step: 1, name: 'run_code', callId: 'root', arguments: '{}' })
+  d.advance(120_000)
+  const question = { subCallId: 'root:ptc:1', name: 'ask_user_question' }
+  d.emit('tool/ptc-dispatch-start', question); d.advance(10_000)
+  d.emit('tool/ptc-dispatch', { subCallId: 'root:ptc:2', name: 'read' }); d.advance(15_000)
+  d.emit('tool/ptc-dispatch', { ...question, isError: false })
+  d.advance(59_999)
+  d.emit('tool/result', { turn: 1, step: 1, message: { toolCallId: 'root', content: [] } })
+  d.finish(); expect(await d.next()).not.toContain('3 分钟')
+  d.advance(1); d.finish()
+  expect(await d.next()).toContain('3 分钟')
+  d.finish(); d.end()
+  expect(host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn')?.repair?.questionWaitMs).toBe(25_000)
 })
 
 it('subtracts only the part after the latest progress when another tool completes during approval', async () => {

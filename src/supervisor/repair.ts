@@ -35,6 +35,7 @@ export interface RepairMetrics {
   supervisorErrors?: SupervisorFailure[]
   supervisorAdvice: number
   approvalWaitMs?: number
+  questionWaitMs?: number
   stalledStreams: number
   streamRetries: number
   queuedHandoffs: number
@@ -109,8 +110,11 @@ function action(name: string, raw: string, start: number): Action | undefined {
 }
 
 export type RepairContext = 'risk' | 'diagnosed' | 'failed-test'
-// The optional approval plugin emits one turn-scoped pair per request, including cancellations.
-export type SupervisorEvent = SessionEvent | { type: 'approval/asked' | 'approval/decided'; time: number; data: { id: string } }
+type WaitMetric = 'approvalWaitMs' | 'questionWaitMs'
+// Optional plugins emit paired approval and programmatic tool events within the turn.
+export type SupervisorEvent = SessionEvent
+  | { type: 'approval/asked' | 'approval/decided'; time: number; data: { id: string } }
+  | { type: 'tool/ptc-dispatch-start' | 'tool/ptc-dispatch'; time: number; data: { name: string; subCallId: string } }
 export type RepairJobEvent =
   | { type: 'job/registered'; data: { owner: string; jobId: string; toolCall?: { callId: string } } }
   | { type: 'job/settled'; data: { owner: string; jobId: string; status: string; detail?: string } }
@@ -125,7 +129,7 @@ export class RepairTurn {
   private localSteps = 0
   private risk = false
   private lastProgress: number
-  private approvals?: { since: number; ids: Set<string> }
+  private waiting?: { since: number } & Partial<Record<WaitMetric, { since: number; ids: Set<string> }>>
   private lastCheckEnd = 0
   private checked = false
   private firstFile?: string
@@ -257,32 +261,46 @@ export class RepairTurn {
     this.notes = []
   }
 
+  private startWait(metric: WaitMetric, id: string, time: number) {
+    this.waiting ??= { since: time }
+    const group = this.waiting[metric] ??= { since: time, ids: new Set<string>() }
+    group.ids.add(id)
+  }
+
+  private endWait(metric: WaitMetric, id: string, time: number) {
+    const wait = this.waiting
+    if (!wait) return
+    const group = wait[metric]
+    if (!group?.ids.delete(id) || group.ids.size) return
+    this.metrics[metric] = (this.metrics[metric] ?? 0) + Math.max(0, time - group.since)
+    wait[metric] = undefined
+    // Report each kind separately, but pause the stall clock only once across overlapping waits.
+    if (wait.approvalWaitMs || wait.questionWaitMs) return
+    this.lastProgress += Math.max(0, time - Math.max(wait.since, this.lastProgress))
+    this.waiting = undefined
+  }
+
   observe(event: SupervisorEvent) {
     const { time } = event
-    if (event.type === 'approval/asked') {
-      this.approvals ??= { since: time, ids: new Set() }
-      this.approvals.ids.add(event.data.id)
-      return
-    }
-    if (event.type === 'approval/decided') {
-      const wait = this.approvals
-      if (wait?.ids.delete(event.data.id) && !wait.ids.size) {
-        this.metrics.approvalWaitMs = (this.metrics.approvalWaitMs ?? 0) + Math.max(0, time - wait.since)
-        // Keep elapsed work before the wait; parallel progress may have reset the clock during it.
-        this.lastProgress += Math.max(0, time - Math.max(wait.since, this.lastProgress))
-        this.approvals = undefined
-      }
-      return
+    if (event.type === 'approval/asked') return this.startWait('approvalWaitMs', event.data.id, time)
+    if (event.type === 'approval/decided') return this.endWait('approvalWaitMs', event.data.id, time)
+    if (event.type === 'tool/ptc-dispatch-start' || event.type === 'tool/ptc-dispatch') {
+      if (event.data.name !== 'ask_user_question') return
+      if (event.type === 'tool/ptc-dispatch-start') return this.startWait('questionWaitMs', event.data.subCallId, time)
+      return this.endWait('questionWaitMs', event.data.subCallId, time)
     }
     if (event.type === 'assistant/message' && !event.data.interrupted && !this.diagnosed) {
       if (event.data.message.content.some(b => b.type === 'text' && DIAGNOSIS.test(b.text))) this.diagnosis(time)
     }
     if (event.type === 'tool/call') {
+      if (event.data.name === 'ask_user_question') return this.startWait('questionWaitMs', event.data.callId, time)
       const item = action(event.data.name, event.data.arguments, time)
       if (item) this.pending.set(event.data.callId, item)
     }
     if (event.type === 'tool/result' && event.data.turn === this.turn) {
       const { message } = event.data
+      // A timed question can remain answerable after its result, but no longer blocks execution.
+      if (this.waiting?.questionWaitMs) this.endWait('questionWaitMs', message.toolCallId, time)
       const item = this.pending.get(message.toolCallId)
       if (!item) return
       this.pending.delete(message.toolCallId) // Compaction can replay a shorter result with the same id.
@@ -346,7 +364,7 @@ export class RepairTurn {
     }
     if (event.type !== 'step/end') return
     this.metrics.steps++
-    if (!this.approvals && time - this.lastProgress >= 180_000 && !this.sent.has('stall')) {
+    if (!this.waiting && time - this.lastProgress >= 180_000 && !this.sent.has('stall')) {
       this.trigger ??= 'stalled'
       this.remind('stall', '近 3 分钟未检测到明确进展信号。若仍有阻碍，说明缺口并调整方法；正在执行的任务等完成通知。')
     }
