@@ -11,7 +11,7 @@ import { checkResource, isWebsiteApiPath, isWebsiteReadPath, openWebsite, type W
 import { DatabaseSqlSchema, RemoteManagementError, ProbeSchema, TrustSchema, ResourceActionSchema, ResourceLoginSchema, ResourceSearchSchema,
   ResourceSessionReadSchema, ResourceSessionWriteSchema, type ConnectionTest, type HostKeyProbe, type ManagedEnvironment, type ManagedHost,
   type DatabaseSqlMutation, type DatabaseSqlPlan, type DatabaseSqlRequest, type ManagedView, type PostgresResource, type TemporaryWebsiteLogin,
-  type WebsiteMode, type WebsiteWriteRequest } from './managed-types.ts'
+  type WebsiteMode } from './managed-types.ts'
 import { ProjectRefresh, type SummaryRuntime } from './project-refresh.ts'
 import { assertDatabaseStatement, executeTunneledSql } from './database-sql.ts'
 
@@ -35,9 +35,6 @@ interface WebsiteLease extends WebsiteOpening {
   busy: boolean
 }
 
-export type WebsiteWriteTarget = Pick<WebsiteWriteRequest, 'method' | 'path'> & {
-  environment: ManagedEnvironment; selector: string; origin: string; system: WebsiteSystem
-}
 export type DatabaseWriteTarget = { environment: ManagedEnvironment; database: PostgresResource & { id: string }; request: DatabaseSqlMutation; revision: number }
 
 function hasDatabase(resource: PostgresResource, database: string): boolean {
@@ -270,19 +267,19 @@ export class ManagedRemoteOps {
       resource: database.id, host: host.name, revision }
   }
 
-  async databaseSql(input: unknown, signal: AbortSignal, authorizeWrite: (target: DatabaseWriteTarget, signal: AbortSignal) => Promise<boolean>,
+  async databaseSql(input: unknown, signal: AbortSignal, authorizeWrite: (target: DatabaseWriteTarget) => boolean,
     productionSql: boolean, liveWorker?: () => boolean) {
     const request = DatabaseSqlSchema.parse(input)
     const { environment, database, databaseName, host, revision, requireWorker } = await this.databaseRoute(request, productionSql, liveWorker)
-    const requireAccess = async (active: AbortSignal) => {
+    const requireAccess = () => {
       requireWorker()
-      if (request.mode !== 'read' && !await authorizeWrite({ environment, database, request, revision }, active)) {
+      if (request.mode !== 'read' && !authorizeWrite({ environment, database, request, revision })) {
         throw new RemoteManagementError(400, 'database_write_not_authorized', environment.production
           ? 'Prepare a production SQL plan and have the owner confirm the same plan ID and action in this conversation.'
-          : 'The original requester must authorize SQL changes on this test database. If the same backfill was already authorized, continue it in the original conversation.')
+          : 'A production SQL plan ID cannot be used with a non-production database.')
       }
     }
-    await requireAccess(this.signal(signal))
+    requireAccess()
     const fingerprint = requireTrustedFingerprint(host)
     const linked = AbortSignal.any([this.signal(signal), AbortSignal.timeout(LIMITS.timeoutMs)])
     return this.runner.withSlot(linked, async active => {
@@ -291,7 +288,7 @@ export class ManagedRemoteOps {
         environment.production ? 'production-sql' : undefined)
       const beforeOperation = async () => {
         if ((await this.store.view()).revision !== revision) throw new RemoteManagementError(409, 'remote/conflict', 'Configuration changed; SQL was not committed.')
-        await requireAccess(active)
+        requireAccess()
       }
       const connection = database.database === databaseName ? database : { ...database, database: databaseName }
       return withManagedSshForward({ host: verified.host, port: verified.port, username: verified.username,
@@ -350,23 +347,22 @@ export class ManagedRemoteOps {
 
   async readSession(input: unknown, owner: object, signal: AbortSignal, worker: boolean): Promise<WebsiteReadResult> {
     const request = ResourceSessionReadSchema.parse(input)
-    const { login } = await this.websiteSession(request, owner, worker)
+    const login = await this.websiteSession(request, owner, worker)
     if (!isWebsiteReadPath(login.system, request.mode, request.path)) {
       throw new RemoteManagementError(400, 'path_not_allowed', 'This path is not allowed for the selected system and read mode.')
     }
     return this.useWebsiteSession(login, request.path, signal, active => login.connection.read(request.path, active))
   }
 
-  async writeSession(input: unknown, owner: object, signal: AbortSignal, authorize: (target: WebsiteWriteTarget) => boolean,
-    authorizedWorker?: () => boolean): Promise<WebsiteWriteResult> {
+  async writeSession(input: unknown, owner: object, signal: AbortSignal, liveWorker?: () => boolean): Promise<WebsiteWriteResult> {
     const request = ResourceSessionWriteSchema.parse(input)
     const requireWorker = () => {
-      if (authorizedWorker && !authorizedWorker()) {
+      if (liveWorker && !liveWorker()) {
         throw new RemoteManagementError(400, 'resource_not_allowed', 'Website writes require a Superagent Worker with an open ticket.')
       }
     }
     requireWorker()
-    const { login, environment } = await this.websiteSession({ ...request, mode: 'api' }, owner, authorizedWorker !== undefined, 'write')
+    const login = await this.websiteSession({ ...request, mode: 'api' }, owner, liveWorker !== undefined, 'write')
     const write = login.connection.write
     if (!write || !isWebsiteApiPath(login.system, request.path)) {
       throw new RemoteManagementError(400, 'path_not_allowed', 'This path is not allowed for API writes on the selected system.')
@@ -379,10 +375,6 @@ export class ManagedRemoteOps {
       catch { throw new RemoteManagementError(400, 'invalid_body', 'The body must be valid JSON.') }
     }
     requireWorker()
-    if (!authorize({ environment, selector: request.environment, origin: login.origin, system: login.system, method: request.method, path: request.path })) {
-      throw new RemoteManagementError(400, 'website_write_not_authorized',
-        'No matching authorization in the original user request. For a test create, name the environment and website and explicitly ask to create the record. Exact TEST-WRITE authorization is also supported.')
-    }
     return this.useWebsiteSession(login, request.path, signal, active => write(request, active))
   }
 
@@ -403,7 +395,7 @@ export class ManagedRemoteOps {
     if (access === 'write' && resource?.type === 'website-account' && registeredInProduction(view, resource.origin)) {
       throw new RemoteManagementError(400, 'website_target_not_allowed', 'This website origin is also registered in a production environment.')
     }
-    return { login, environment }
+    return login
   }
 
   private async useWebsiteSession<T extends { ok: boolean; path: string }>(login: WebsiteLease, path: string, signal: AbortSignal,
