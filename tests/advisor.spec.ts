@@ -1,11 +1,12 @@
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent, type CreateAgentOptions, type ModelSelection } from '@deepseek-ai/dsh-agent'
-import { createAssistantMessage, createUserMessage, LlmAdapter, LlmRuntime, type GenerateOptions, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createUserMessage, LlmAdapter, LlmRuntime, ToolCallId, type GenerateOptions, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { foldSubagentDescriptor, type SubagentActivationSpec, type SubagentProvider, type SubagentResult } from '@deepseek-ai/dsh-subagent'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime, type ToolExecution, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
 import { afterEach, expect, it, vi } from 'vitest'
 import * as advisor from '../src/advisor/index.ts'
 
@@ -252,6 +253,35 @@ it.each(['让测试通过', '完成这个需求', 'make tests pass'])('inherits 
   })
   await d.start(request); await d.ask()
   expect(decisions).toEqual([undefined, expect.any(String), 'parent denied'])
+})
+
+it('requires the parent-only policy as well as the child gate, without replaying shared policies', async () => {
+  const { driver, ctx, onChild, completed } = await setup(takeover)
+  const parent = driver()
+  const results: string[] = [], shared: string[] = [], checked: string[] = []
+  ctx.on('tools/pre-execute', (exec, next) => { shared.push(exec.callId); return next() })
+  parent.agent.ctx.on('tools/pre-execute', async (exec, next) => {
+    if (exec.agent !== parent.agent) throw new Error('wrong policy subject')
+    checked.push(exec.callId)
+    if (exec.callId === 'deny') return { kind: 'deny', reason: 'parent only' }
+    if (exec.callId === 'ask') return { kind: 'ask', reason: 'requires permission' }
+    if (exec.callId === 'cancel') return { kind: 'cancel' }
+    return next()
+  })
+  onChild(async agent => {
+    const pipeline = new ToolExecutionPipeline(ctx)
+    for (const id of ['deny', 'ask', 'cancel', 'allow']) {
+      const prepared = await pipeline.prepare({ name: 'write', agent, callId: ToolCallId(id),
+        arguments: { file_path: `${id}.ts`, content: 'change' }, signal: new AbortController().signal })
+      const { result } = prepared.kind === 'dispatch' ? await pipeline.dispatch(prepared.exec) : prepared
+      if (!result.isError) results.push(id)
+    }
+    return completed
+  })
+  await parent.start(); await parent.ask()
+  expect(results).toEqual(['allow'])
+  expect(checked).toEqual(['deny', 'ask', 'cancel', 'allow'])
+  expect(shared).toEqual(checked)
 })
 
 it.each(['只读，检查哪里失败', '先评估，不写代码', 'review only, no changes'])('does not act on read-only input: %s', async request => {

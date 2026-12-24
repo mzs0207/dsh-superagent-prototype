@@ -1,10 +1,10 @@
 /** A fresh native activation works synchronously for its caller, never as a durable model change. */
 import { randomUUID } from 'node:crypto'
 import { relative } from 'node:path'
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { scopeParentOf } from '@deepseek-ai/dsh-scope'
+import { scopeOf, scopeParentOf, scopeTarget } from '@deepseek-ai/dsh-scope'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { appendDelegatedPolicyOverrides, applyChildComposition, captureDelegatedPolicyOverrides, childSessionMeta,
   finalAssistantOutput, resolveChildAgentOptions, resolveChildDepth, SUBAGENT_DESCRIPTOR_VERSION,
@@ -62,6 +62,20 @@ export async function handoff(ctx: Context, parent: Agent, advisor: Route, task:
       if (!fs.contains(root, target) || sensitive.test(relative(cwd, fs.processPath(target)))) return { kind: 'deny', reason: DENIED }
       if (exec.name === 'edit' && !seen.has(file)) return { kind: 'deny', reason: 'Read this file before editing it.' }
       if (exec.name === 'write' && await fs.stat(target, exec.signal)) return { kind: 'deny', reason: 'Use edit for existing files.' }
+      return next()
+    }, { prepend: true })
+    // A child shares the preset, not the parent's own pre-execute listeners. Recheck only those
+    // listeners at dispatch so global and preset policies run once and a child cannot grant an ask.
+    const parentOnly = Object.assign(scopeTarget(ctx.tools, parent), {
+      [Context.filter]: (listener: Context) => scopeOf(listener) === parent,
+    })
+    agent.ctx.on('tools/execute', async (exec, next) => {
+      const { toolSet: _, ...call } = exec
+      const gate = await ctx.waterfall(parentOnly, 'tools/pre-execute', { ...call, agent: parent },
+        async () => ({ kind: 'allow' as const }))
+      if (gate.kind !== 'allow' || !permitted() || exec.signal.aborted) {
+        return { isError: true, error: { message: DENIED }, content: [{ type: 'text', text: DENIED }] }
+      }
       return next()
     }, { prepend: true })
     agent.ctx.on('tools/result', (exec, result) => {
