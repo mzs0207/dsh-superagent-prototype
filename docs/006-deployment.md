@@ -431,7 +431,7 @@ Records include hashed correlation keys, timestamps, duration, application versi
 
 `repair.supervisorErrors` lists failed assessments, each with its `trigger`, a bounded `reason` (for example `timeout`, `network`, `invalid-json` or `invalid-verdict`) and a recognized `code` or HTTP `status` when available. Superseded or cancelled requests are not failures. No raw response, error message or request ID is stored.
 
-`repair.approvalWaitMs` and `repair.questionWaitMs` report time waiting for tool approvals and user questions respectively. Each counts concurrent waits of its kind once. Do not add them: they can overlap. The stall timer excludes the combined wait only once; `durationMs` still measures wall-clock time. These fields may be absent on older records or when no such event occurred. Questions and answers are not stored in the ledger.
+`repair.approvalWaitMs`, `repair.questionWaitMs` and `repair.jobOutputWaitMs` report time waiting for approvals, user questions and blocking job reads respectively. Job reads measure the interval from `job_output` with `wait: true` to its result, not the requested timeout or the job's lifetime. Each metric counts concurrent waits of its kind once. Do not add them: they can overlap. The stall timer excludes the combined wait only once; `durationMs` still measures wall-clock time. These fields may be absent on older records or when no such event occurred. Questions, answers and job output are not stored in the ledger.
 
 ```sh
 scripts/dsh-superagent optimization

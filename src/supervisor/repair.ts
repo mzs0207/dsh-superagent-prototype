@@ -36,6 +36,7 @@ export interface RepairMetrics {
   supervisorAdvice: number
   approvalWaitMs?: number
   questionWaitMs?: number
+  jobOutputWaitMs?: number
   stalledStreams: number
   streamRetries: number
   queuedHandoffs: number
@@ -69,6 +70,7 @@ interface Action {
   edit?: string
   query?: string
   test?: boolean
+  jobWait?: boolean
   diagnosis?: boolean
   risk?: boolean
 }
@@ -85,7 +87,7 @@ function action(name: string, raw: string, start: number): Action | undefined {
   if (name === 'remote_ops_resource_write' || (name === 'remote_ops_resource_sql' && args.mode !== 'read'))
     return { start, activity: '远程写入:业务资源', risk: true }
   if (name === 'subagent' || name === 'subagent_fork') return { start, activity: '委派:子任务' }
-  if (name === 'job_output') return { start, activity: '收集:后台任务' }
+  if (name === 'job_output') return { start, activity: '收集:后台任务', jobWait: args.wait === true }
   if (name === 'remote_ops_inspect') return { start, activity: '核对:运行环境' }
   if (name === 'bash' || name === 'pwsh') {
     const command = String(args.command ?? '').trim()
@@ -110,11 +112,11 @@ function action(name: string, raw: string, start: number): Action | undefined {
 }
 
 export type RepairContext = 'risk' | 'diagnosed' | 'failed-test'
-type WaitMetric = 'approvalWaitMs' | 'questionWaitMs'
+type WaitMetric = 'approvalWaitMs' | 'questionWaitMs' | 'jobOutputWaitMs'
 // Optional plugins emit paired approval and programmatic tool events within the turn.
 export type SupervisorEvent = SessionEvent
   | { type: 'approval/asked' | 'approval/decided'; time: number; data: { id: string } }
-  | { type: 'tool/ptc-dispatch-start' | 'tool/ptc-dispatch'; time: number; data: { name: string; subCallId: string } }
+  | { type: 'tool/ptc-dispatch-start' | 'tool/ptc-dispatch'; time: number; data: { name: string; subCallId: string; arguments?: unknown } }
 export type RepairJobEvent =
   | { type: 'job/registered'; data: { owner: string; jobId: string; toolCall?: { callId: string } } }
   | { type: 'job/settled'; data: { owner: string; jobId: string; status: string; detail?: string } }
@@ -275,7 +277,7 @@ export class RepairTurn {
     this.metrics[metric] = (this.metrics[metric] ?? 0) + Math.max(0, time - group.since)
     wait[metric] = undefined
     // Report each kind separately, but pause the stall clock only once across overlapping waits.
-    if (wait.approvalWaitMs || wait.questionWaitMs) return
+    if (wait.approvalWaitMs || wait.questionWaitMs || wait.jobOutputWaitMs) return
     this.lastProgress += Math.max(0, time - Math.max(wait.since, this.lastProgress))
     this.waiting = undefined
   }
@@ -285,9 +287,12 @@ export class RepairTurn {
     if (event.type === 'approval/asked') return this.startWait('approvalWaitMs', event.data.id, time)
     if (event.type === 'approval/decided') return this.endWait('approvalWaitMs', event.data.id, time)
     if (event.type === 'tool/ptc-dispatch-start' || event.type === 'tool/ptc-dispatch') {
-      if (event.data.name !== 'ask_user_question') return
-      if (event.type === 'tool/ptc-dispatch-start') return this.startWait('questionWaitMs', event.data.subCallId, time)
-      return this.endWait('questionWaitMs', event.data.subCallId, time)
+      const { name, subCallId, arguments: args } = event.data
+      if (name !== 'ask_user_question' && name !== 'job_output') return
+      const metric = name === 'job_output' ? 'jobOutputWaitMs' : 'questionWaitMs'
+      if (event.type === 'tool/ptc-dispatch') return this.endWait(metric, subCallId, time)
+      if (name === 'job_output' && !(args && typeof args === 'object' && 'wait' in args && args.wait === true)) return
+      return this.startWait(metric, subCallId, time)
     }
     if (event.type === 'assistant/message' && !event.data.interrupted && !this.diagnosed) {
       if (event.data.message.content.some(b => b.type === 'text' && DIAGNOSIS.test(b.text))) this.diagnosis(time)
@@ -295,6 +300,7 @@ export class RepairTurn {
     if (event.type === 'tool/call') {
       if (event.data.name === 'ask_user_question') return this.startWait('questionWaitMs', event.data.callId, time)
       const item = action(event.data.name, event.data.arguments, time)
+      if (item?.jobWait) this.startWait('jobOutputWaitMs', event.data.callId, time)
       if (item) this.pending.set(event.data.callId, item)
     }
     if (event.type === 'tool/result' && event.data.turn === this.turn) {
@@ -304,6 +310,8 @@ export class RepairTurn {
       const item = this.pending.get(message.toolCallId)
       if (!item) return
       this.pending.delete(message.toolCallId) // Compaction can replay a shorter result with the same id.
+      // A wait can time out or be interrupted before the job itself settles.
+      if (item.jobWait) this.endWait('jobOutputWaitMs', message.toolCallId, time)
       const result = item.test ? text(message.content) : ''
       const failed = message.isError || (item.test && FAILED.test(result))
       const pending = item.test && /still running|moved to background/i.test(result)

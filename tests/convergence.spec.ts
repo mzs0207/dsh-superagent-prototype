@@ -501,6 +501,7 @@ it('supervises a Worker without a repair keyword, ignoring quoted context and pr
 it.each([
   ['approvalWaitMs', 42_744_432],
   ['questionWaitMs', 893_054],
+  ['jobOutputWaitMs', 360_038],
 ] as const)('pauses the stall clock for %s, retaining the active time on both sides', async (metric, wait) => {
   const triggers: string[] = []
   const { driver } = await setup(undefined, async opts => {
@@ -516,10 +517,14 @@ it.each([
     d.emit('approval/asked', { id: 'private-id', toolName: 'bash', reason: 'private reason' })
     d.advance(wait)
     d.emit('approval/decided', { id: 'private-id', outcome: 'allowed-once' })
-  } else {
+  } else if (metric === 'questionWaitMs') {
     const answered = await d.tool('ask_user_question', { questions: [{ id: 'private-id', question: 'private question' }] },
       'private answer', false, wait)
     d.emit('tool/result', answered)
+  } else {
+    const result = await d.tool('job_output', { job_id: 'private-id', wait: true, timeout_ms: 360_000 },
+      'private output, still running', false, wait)
+    d.emit('tool/result', result)
   }
   d.advance(3_000); d.finish()
   expect(await d.next()).not.toContain('3 分钟')
@@ -535,6 +540,45 @@ it.each([
   const record = host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn')
   expect(record).toMatchObject({ durationMs: wait + 180_000, repair: { [metric]: wait, reminders: 1 } })
   expect(JSON.stringify(record)).not.toContain('private')
+})
+
+it('counts nonblocking job reads as active time and stops subtracting when a wait returns early', async () => {
+  const { driver } = await setup()
+  const d = driver()
+  d.start(); await d.next(human('看看这里'))
+  d.advance(179_000)
+  await d.tool('job_output', { job_id: 'job', wait: true }, 'still running', false, 15_000)
+  await d.tool('job_output', { job_id: 'job', wait: true, timeout_ms: 60_000 }, 'cancelled', true, 3_000)
+  await d.tool('job_output', { job_id: 'job', wait: false }, '', false, 500)
+  d.finish(); expect(await d.next()).not.toContain('3 分钟')
+  await d.tool('job_output', { job_id: 'job', timeout_ms: 60_000 }, '', false, 500)
+  d.finish(); expect(await d.next()).toContain('3 分钟')
+  d.finish(); d.end()
+  expect(host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn'))
+    .toMatchObject({ durationMs: 198_000, repair: { jobOutputWaitMs: 18_000 } })
+})
+
+it('merges concurrent job waits with approval and question waits without pausing for unrelated results', async () => {
+  const { driver } = await setup()
+  const d = driver()
+  d.start(); await d.next(human('看看这里')); d.advance(120_000)
+  const start = (callId: string) => d.emit('tool/call', { turn: 1, step: 1, callId, name: 'job_output',
+    arguments: JSON.stringify({ job_id: 'job', wait: true }) })
+  const finish = (toolCallId: string) => d.emit('tool/result', { turn: 1, step: 1, message: { toolCallId, content: [] } })
+  d.emit('approval/asked', { id: 'a' }); d.advance(5_000)
+  start('a'); d.advance(5_000)
+  d.emit('approval/decided', { id: 'a', outcome: 'allowed-once' })
+  start('b'); d.advance(5_000)
+  finish('a'); d.advance(5_000)
+  await d.tool('ask_user_question', { questions: [] }, '', false, 5_000)
+  d.advance(5_000); finish('b')
+  d.advance(59_999); d.finish()
+  expect(await d.next()).not.toContain('3 分钟')
+  d.advance(1); d.finish()
+  expect(await d.next()).toContain('3 分钟')
+  d.finish(); d.end()
+  expect(host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn'))
+    .toMatchObject({ durationMs: 210_000, repair: { jobOutputWaitMs: 25_000, approvalWaitMs: 10_000, questionWaitMs: 5_000 } })
 })
 
 it('subtracts the union of concurrent approvals, not their sum, including rejected or cancelled requests', async () => {
@@ -576,23 +620,29 @@ it('pauses once across overlapping questions and approval, ending on error or a 
     .toMatchObject({ durationMs: 230_000, repair: { questionWaitMs: 40_000, approvalWaitMs: 20_000 } })
 })
 
-it('excludes nested question dispatch only, not the outer program or unrelated tool results', async () => {
+it.each([
+  ['ask_user_question', 'questionWaitMs'],
+  ['job_output', 'jobOutputWaitMs'],
+] as const)('excludes only the nested %s wait, not the outer program or other tool results', async (name, metric) => {
   const { driver } = await setup()
   const d = driver()
   d.start(); await d.next(human('看看这里'))
   d.emit('tool/call', { turn: 1, step: 1, name: 'run_code', callId: 'root', arguments: '{}' })
   d.advance(120_000)
-  const question = { subCallId: 'root:ptc:1', name: 'ask_user_question' }
-  d.emit('tool/ptc-dispatch-start', question); d.advance(10_000)
+  const nested = { subCallId: 'root:ptc:1', name, arguments: name === 'job_output' ? { job_id: 'job', wait: true } : {} }
+  d.emit('tool/ptc-dispatch-start', nested); d.advance(10_000)
   d.emit('tool/ptc-dispatch', { subCallId: 'root:ptc:2', name: 'read' }); d.advance(15_000)
-  d.emit('tool/ptc-dispatch', { ...question, isError: false })
-  d.advance(59_999)
+  d.emit('tool/ptc-dispatch', { ...nested, isError: false })
+  const poll = { subCallId: 'root:ptc:3', name: 'job_output', arguments: { job_id: 'job', wait: false } }
+  d.emit('tool/ptc-dispatch-start', poll); d.advance(500)
+  d.emit('tool/ptc-dispatch', { ...poll, isError: false })
+  d.advance(59_499)
   d.emit('tool/result', { turn: 1, step: 1, message: { toolCallId: 'root', content: [] } })
   d.finish(); expect(await d.next()).not.toContain('3 分钟')
   d.advance(1); d.finish()
   expect(await d.next()).toContain('3 分钟')
   d.finish(); d.end()
-  expect(host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn')?.repair?.questionWaitMs).toBe(25_000)
+  expect(host.runtime.optimization.records().items.find(r => r.kind === 'repair-turn')?.repair?.[metric]).toBe(25_000)
 })
 
 it('subtracts only the part after the latest progress when another tool completes during approval', async () => {
