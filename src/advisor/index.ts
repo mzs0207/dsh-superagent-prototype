@@ -92,7 +92,7 @@ export function apply(ctx: Context, config: AdvisorConfig) {
     pending.add(work)
     return work
   }
-  // Local spawn catalogues even caller-delivered children as continuable. Their temporary guards cannot be restored.
+  // Reject direct host resumes too. DSH blocks normal subagent delivery from the durable one-shot descriptor.
   ctx.on('agent/created', ({ agent, source }) => {
     if (source === 'resume' && agent.session.header.origin === 'subagent' && agent.id.startsWith(CHILD_PREFIX)) {
       throw new Error('Advisor handoff expired. Continue in the parent session.')

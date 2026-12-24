@@ -1,9 +1,9 @@
 import { Context } from '@deepseek-ai/cordis'
-import { agentEvents, type Agent, type ModelSelection } from '@deepseek-ai/dsh-agent'
-import { createUserMessage, LlmAdapter, LlmRuntime, type GenerateOptions, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { agentEvents, type Agent, type CreateAgentOptions, type ModelSelection } from '@deepseek-ai/dsh-agent'
+import { createAssistantMessage, createUserMessage, LlmAdapter, LlmRuntime, type GenerateOptions, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import type { SubagentActivationSpec, SubagentResult } from '@deepseek-ai/dsh-subagent'
+import { foldSubagentDescriptor, type SubagentActivationSpec, type SubagentProvider, type SubagentResult } from '@deepseek-ai/dsh-subagent'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime, type ToolExecution, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -25,7 +25,38 @@ async function setup(answer = guide, options = { advisor: expert }) {
   const tools = new ToolRuntime(ctx), llm = new LlmRuntime(ctx)
   const calls: GenerateOptions[] = [], activations: SubagentActivationSpec[] = []
   const agents = new Map<string, Agent>()
-  ctx.reflect.provide('agents', agents)
+  const journals: Session[] = []
+  ctx.reflect.provide('agents', {
+    get: (id: string) => agents.get(id),
+    async create(options: CreateAgentOptions) {
+      const child = driver(options.sessionId, expert, options.meta?.parentSession).agent
+      const session = child.session
+      journals.push(session)
+      await options.setup!(child.ctx, child)
+      await agentEvents(ctx, child).serial('agent/created', { source: 'startup' })
+      let work: Promise<void>
+      Object.assign(child, {
+        followup() {
+          session.append('turn/start', { turn: 1 })
+          session.append('step/start', { turn: 1, step: 1 })
+          work = childRun(child).then(result => {
+            session.append('assistant/message', { turn: 1, step: 1, stream: [],
+              message: createAssistantMessage({ content: [...result.output], source: expert }) }, { surfaceOp: 'append' })
+            session.append('step/end', { turn: 1, step: 1 })
+            session.append('turn/end', { turn: 1, reason: result.stopReason === 'completed' ? { kind: 'completed' } :
+              { kind: 'aborted', reason: { kind: 'parent' } } })
+          })
+        },
+        whenIdle: () => work,
+      })
+      return { agent: child, async dispose() {
+        await dispose()
+        await work
+        agents.delete(child.id)
+        await child.ctx.fiber.dispose()
+      } }
+    },
+  })
   class Adapter extends LlmAdapter {
     async *stream(request: GenerateOptions): AsyncGenerator<StreamChunk> {
       calls.push(request)
@@ -34,7 +65,7 @@ async function setup(answer = guide, options = { advisor: expert }) {
     }
   }
   llm.registerAdapter(['test'], new Adapter())
-  ctx.reflect.provide('workingDirectory', { get: () => '/workspace' })
+  ctx.reflect.provide('workingDirectory', { get: () => '/workspace', set: async () => '/workspace' })
   ctx.reflect.provide('fs', {
     resolve: async (path: string) => path, contains: (_root: string, path: string) => !path.startsWith('../'),
     processPath: (path: string) => `/workspace/${path}`, stat: async () => undefined,
@@ -44,17 +75,19 @@ async function setup(answer = guide, options = { advisor: expert }) {
   const completed: SubagentResult = { stopReason: 'completed', output: [{ type: 'text', text: '已处理边界。' }] }
   let childRun: (child: Agent) => Promise<SubagentResult> = async () => completed
   const dispose = vi.fn(async () => {})
+  const providers = new Map<string, SubagentProvider>()
   ctx.reflect.provide('subagents', {
     resolveMaxDepth: () => 1,
+    registerProvider(provider: SubagentProvider) {
+      providers.set(provider.name, provider)
+      return () => providers.delete(provider.name)
+    },
     async startActivation(spec: SubagentActivationSpec) {
       activations.push(spec)
-      const child = driver(spec.childId!, expert, spec.parent.id).agent
-      await agentEvents(ctx, child).serial('agent/created', { source: 'startup' })
-      const result = childRun(child).finally(async () => {
-        agents.delete(child.id)
-        await child.ctx.fiber.dispose()
-      })
-      return { childId: child.id, result, dispose }
+      const run = await providers.get(spec.provider)!.start!({ ...spec, cwd: '/workspace' })
+      let released: Promise<void> | undefined
+      const release = () => released ??= run.dispose()
+      return { childId: run.id, result: run.result.finally(release), dispose: release }
     },
   })
   const plugin = ctx.plugin(advisor, options)
@@ -106,7 +139,7 @@ async function setup(answer = guide, options = { advisor: expert }) {
     const check = (result = '1 failed') => tool('bash', { command: 'pnpm test parse.spec.ts' }, result)
     return { start, input, next, emit, tool, edit, check, ask, agent, switchTo: (model: ModelSelection) => { route = model; emit('model/selection', model) } }
   }
-  return { ctx, tools, calls, activations, plugin, driver, dispose, completed,
+  return { ctx, tools, calls, activations, journals, plugin, driver, dispose, completed,
     onChild: (fn: typeof childRun) => { childRun = fn } }
 }
 
@@ -197,7 +230,7 @@ it('hands one reproducible blocker to the expert, enforces file scope and return
   expect(JSON.stringify(calls[0]!.messages)).not.toContain('private')
   expect(denied).toEqual([true, true, false, false])
   expect(activations).toHaveLength(1)
-  expect(activations[0]).toMatchObject({ provider: 'spawn', agentOptions: expert, delivery: 'caller', maxDepth: 1 })
+  expect(activations[0]).toMatchObject({ agentOptions: expert, delivery: 'caller', maxDepth: 1 })
   expect(activations[0]!.parent).toBe(d.agent)
   expect(note).toContain('已处理边界'); expect(note).toContain('重新验证')
   expect(d.agent.model.current()).toEqual(executor)
@@ -238,11 +271,21 @@ it.each([{ active: true }, { active: false, pending: true }])('respects native p
   expect(JSON.stringify(calls[0]!.messages)).toContain('allowHandoff')
 })
 
-it('refuses to revive a finished advisor as an unrestricted child and leaves normal child resumes alone', async () => {
-  const { driver, ctx, activations } = await setup(takeover)
+it('persists a non-continuable identity that DSH still recognizes after plugin disposal', async () => {
+  const { driver, journals, plugin } = await setup(takeover)
   const d = driver()
   await d.start(); await d.ask()
-  const id = activations[0]!.childId!
+  await plugin.dispose()
+  const child = journals[0]!
+  expect(child.header).toMatchObject({ origin: 'subagent', parentSession: d.agent.id })
+  expect(foldSubagentDescriptor(child.snapshotEvents())).toMatchObject({ mode: 'one-shot' })
+})
+
+it('refuses to revive a finished advisor as an unrestricted child and leaves normal child resumes alone', async () => {
+  const { driver, ctx, journals } = await setup(takeover)
+  const d = driver()
+  await d.start(); await d.ask()
+  const id = journals[0]!.id
   const restored = driver(id, expert, d.agent.id)
   await expect(agentEvents(ctx, restored.agent).serial('agent/created', { source: 'resume' })).rejects.toThrow('expired')
   const normal = driver('normal-child', expert, d.agent.id)

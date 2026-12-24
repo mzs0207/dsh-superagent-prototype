@@ -66,6 +66,8 @@ Start a request with `@advisor` to ask for guidance. The executor can also call 
 
 If advice alone is insufficient, the advisor can take over **one blocker per turn**, even before the first edit. The executor waits while a fresh local DSH child works in the same directory. `ask_advisor` can name up to eight related `files`, including planned files. Otherwise the scope is the last eight files accessed for the request; with no file context the child can discover files in the working directory. Existing files must be read before editing; `write` is for new files only. Planning, review and read-only requests do not grant editing. No shell, further delegation or remote operations. The limit is eight child steps or 90 seconds. After return or interruption, check actual changes and rerun the appropriate verification; interruption does not roll back edits.
 
+Advisor children are one-shot sessions. After a handoff, continue in the original conversation; the child cannot be messaged again, even after the advisor plugin is disabled.
+
 ### Background work and worker slots
 
 When a turn ends with shell jobs or subagents still running, the Ticket keeps its worker slot and stays working. It is not reported as waiting, and the main Session receives no waiting report. A completed job or subagent wakes the Executor with its result in the same slot. Once a turn ends with no background work, the Executor reports waiting normally.
