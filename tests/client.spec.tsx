@@ -22,6 +22,10 @@ function fixture(listed: string[]) {
     effect: (effect: () => unknown) => { effect() },
     sessions: { list: { getSnapshot: () => ({ phase: 'ready', byId: Object.fromEntries(listed.map(id => [id, {}])) }) }, refresh: vi.fn(async () => {}) },
     uiWorkspace: { openSession: vi.fn() },
+    remote: { session: { modelCatalog: vi.fn(async () => ({ ok: true, value: { groups: [
+      { id: 'local', name: 'Local', models: [{ id: 'small', name: 'Small' }, { id: 'large', name: 'Large' }] },
+      { id: 'cloud', name: 'Cloud', models: [{ id: 'large', name: 'Large' }] },
+    ] } })) } },
     // Omit config form service so Deployment renders read-only.
     get: () => undefined,
   }
@@ -58,6 +62,29 @@ it('registers a localized main panel, sidebar entry and Plugin Manager row page'
   expect(main.options).toMatchObject({ key: 'dsh-superagent', locale: 'dshSuperagent' })
   expect(nav.options).toMatchObject({ id: 'dsh-superagent', order: 10, locale: 'dshSuperagent' })
   expect(nav.options.label?.()).toBe('Superagent')
+})
+
+it('saves only the advisor, clearing the dependent model when the provider changes', async () => {
+  const { entries } = fixture([])
+  const entry = entries.find(item => item.options.key === 'dsh-superagent#dsh-superagent-advisor')!
+  const mutate = vi.fn(async () => true)
+  const view = await render(entry, { t, view: 'page', form: { state: { status: 'ready', value: {}, writable: true, revision: 9 }, mutate } })
+  try {
+    const [provider, advisor] = view.container.querySelectorAll('select')
+    const choose = async (select: HTMLSelectElement, index: number) => act(async () => {
+      select.selectedIndex = index
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await choose(provider!, 1); await choose(advisor!, 2); await choose(provider!, 2)
+    expect(advisor!.value).toBe('')
+    const save = view.container.querySelector<HTMLButtonElement>('button[type=submit]')!
+    expect(save.disabled).toBe(true)
+    await choose(advisor!, 1)
+    await act(async () => { save.click() })
+    expect(mutate).toHaveBeenCalledExactlyOnceWith([
+      { op: 'set', path: ['advisor'], value: { provider: 'cloud', model: 'large' } },
+    ], 9)
+  } finally { view.dispose() }
 })
 
 it('shows environment management inside the DSH settings section without opening a new page', async () => {

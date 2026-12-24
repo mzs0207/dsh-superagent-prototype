@@ -10,6 +10,10 @@
       name: dsh-superagent
     - id: dsh-superagent-supervisor
       name: dsh-superagent/supervisor
+    # Optional: unlike process supervision, technical advice can share task and code excerpts.
+    - id: dsh-superagent-advisor
+      name: dsh-superagent/advisor
+      disabled: true
     - id: dsh-superagent-github
       name: dsh-superagent/github-watch
     # Registered but off by default; configure the intranet host and select GitLab in Executor settings.

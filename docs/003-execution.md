@@ -58,6 +58,14 @@ The local stream guard watches for repeated empty reasoning or text blocks spann
 
 After two failed automatic summaries on the same session and summary route, further automatic calls to that route pause for five minutes. The existing transcript and files are preserved; the notice reports progress, not a synthetic summary. A successful manual compaction or a different summary route can recover immediately. A model switch that requires a summary still cannot proceed without one.
 
+### Optional technical advisor
+
+Ordinary conversations and Workers keep their selected model. The advisor skips the router, subagents, turns without an addressed request and sessions already using the advisor's provider and model. A new model choice wins. The plugin never changes the session or DSH default model.
+
+Start a request with `@advisor` to ask for guidance. The executor can also call `ask_advisor` for a specific blocker. Sensitive design decisions, a second failed check, a three-minute stall (excluding approval, question and blocking job waits), or a successful check after a risky change can trigger advice. The limit is two consultations per turn, with 30 seconds per consultation. Routine work needs none.
+
+If advice alone is insufficient, the advisor can take over **one blocker per turn**, even before the first edit. The executor waits while a fresh local DSH child works in the same directory. `ask_advisor` can name up to eight related `files`, including planned files. Otherwise the scope is the last eight files accessed for the request; with no file context the child can discover files in the working directory. Existing files must be read before editing; `write` is for new files only. Planning, review and read-only requests do not grant editing. No shell, further delegation or remote operations. The limit is eight child steps or 90 seconds. After return or interruption, check actual changes and rerun the appropriate verification; interruption does not roll back edits.
+
 ### Background work and worker slots
 
 When a turn ends with shell jobs or subagents still running, the Ticket keeps its worker slot and stays working. It is not reported as waiting, and the main Session receives no waiting report. A completed job or subagent wakes the Executor with its result in the same slot. Once a turn ends with no background work, the Executor reports waiting normally.

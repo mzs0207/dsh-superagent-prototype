@@ -20,6 +20,7 @@
     "./zentao-watch": "./lib/zentao-watch.js",
     "./remote-ops": "./lib/remote-ops.js",
     "./supervisor": "./lib/supervisor.js",
+    "./advisor": "./lib/advisor.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },

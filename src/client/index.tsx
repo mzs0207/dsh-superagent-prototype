@@ -10,7 +10,9 @@ import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { PluginConfigViewProps } from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
+import type {} from '@deepseek-ai/dsh-api-session-controller/remote'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import { AdvisorPage } from '../advisor/page.tsx'
 import { openKnownSession, SessionNavigationError } from '../navigation.ts'
 import { RemotePage } from '../remote-ops/page.tsx'
 import { App } from './app.tsx'
@@ -49,7 +51,7 @@ function Mounted({ ctx, t }: { ctx: ClientContext; t: T }) {
   return <App t={t} openSession={openSession} deploymentForm={form} />
 }
 
-export const inject = ['slots', 'locale', 'sessions', 'uiWorkspace']
+export const inject = ['slots', 'locale', 'sessions', 'uiWorkspace', 'remote', 'remote.session']
 /** Registers browser surfaces; `configForms` is optional (without it, machine settings are read-only). */
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-superagent: dictionaries')
@@ -65,4 +67,11 @@ export function apply(ctx: ClientContext): void {
   }, (props: { t: T }) => <div className="dt-embedded"><style>{STYLES}</style><RemotePage t={props.t} /></div>))
   ctx.slots.inject('plugins.row.config', () => ctx.slots.register({ name: 'plugins.row.config', key: `${ENTRY}#${ENTRY}`, locale: NS },
     (props: PluginConfigViewProps & { t: T }) => <PluginConfig t={props.t} view={props.view} form={props.form} />))
+  const catalog = async () => {
+    const result = await ctx.remote.session.modelCatalog()
+    return result.ok ? result.value.groups : null
+  }
+  ctx.slots.inject('plugins.row.config', () => ctx.slots.register({ name: 'plugins.row.config', key: `${ENTRY}#${ENTRY}-advisor`, locale: NS },
+    ({ t, view, form }: PluginConfigViewProps & { t: T }) => view === 'summary' ? <>{t('advisorSummary')}</>
+      : <div className="dt-embedded"><style>{STYLES}</style><AdvisorPage t={t} form={form} catalog={catalog} /></div>))
 }

@@ -260,6 +260,12 @@ After the first start, edit machine limits in **Settings → Deployment** or the
 
 The bundle loads `dsh-superagent-supervisor` alongside the host. Its own plugin settings select `provider`, `model` and `reasoningEffort` (defaults: `openai-codex`, `gpt-6-luna`, `low`). By default every executing turn, including router and subagent turns, starts a separate, potentially billable assessment of [bounded task signals](003-execution.md#session-supervisor). Each turn can make up to four assessment calls in total. Set `useModel: false` to keep local checks without sending any supervision requests. Disable the entry to remove supervision altogether. See the [profile example](../examples/profile.cordis.patch.yml); do not replace an existing profile on upgrade. Deploy the new bundle entry and backend files together.
 
+### Technical advisor (optional)
+
+In **Plugins → dsh-superagent**, enable `dsh-superagent/advisor` (off by default). On that row's configuration page select the provider and advisor from the DSH catalog and save. The setting applies to new turns; clear the provider to pause it. The executor follows each conversation's or Worker's own selection. There is no second executor setting. The advisor is independent of the [session supervisor](003-execution.md#session-supervisor).
+
+Enable only for a trusted provider. Unlike process supervision, [technical advice](003-execution.md#optional-technical-advisor) can send task and question text, bounded excerpts of code and failed checks, file paths and progress signals. A temporary child can read task files in the current working directory. Filtering cannot guarantee the absence of sensitive content.
+
 ## Start and stop
 
 ```sh

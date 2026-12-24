@@ -1,0 +1,347 @@
+import { Context } from '@deepseek-ai/cordis'
+import { agentEvents, type Agent, type ModelSelection } from '@deepseek-ai/dsh-agent'
+import { createUserMessage, LlmAdapter, LlmRuntime, type GenerateOptions, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { createScope } from '@deepseek-ai/dsh-scope'
+import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import type { SubagentActivationSpec, SubagentResult } from '@deepseek-ai/dsh-subagent'
+import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
+import { ToolRuntime, type ToolExecution, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { afterEach, expect, it, vi } from 'vitest'
+import * as advisor from '../src/advisor/index.ts'
+
+const executor = { provider: 'test', model: 'small' }, expert = { provider: 'test', model: 'large' }
+const takeover = JSON.stringify({ action: 'takeover', advice: '修正空输入分支，再跑原用例。' })
+const guide = JSON.stringify({ action: 'guide', advice: '先验证空输入。' })
+const contexts: Context[] = []
+afterEach(async () => {
+  for (const ctx of contexts.splice(0)) await ctx.fiber.dispose()
+  vi.restoreAllMocks()
+})
+
+async function setup(answer = guide, options = { advisor: expert }) {
+  const ctx = new Context()
+  contexts.push(ctx)
+  new SystemPrompt(ctx, SystemPrompt.Config({}))
+  const tools = new ToolRuntime(ctx), llm = new LlmRuntime(ctx)
+  const calls: GenerateOptions[] = [], activations: SubagentActivationSpec[] = []
+  const agents = new Map<string, Agent>()
+  ctx.reflect.provide('agents', agents)
+  class Adapter extends LlmAdapter {
+    async *stream(request: GenerateOptions): AsyncGenerator<StreamChunk> {
+      calls.push(request)
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: answer } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  llm.registerAdapter(['test'], new Adapter())
+  ctx.reflect.provide('workingDirectory', { get: () => '/workspace' })
+  ctx.reflect.provide('fs', {
+    resolve: async (path: string) => path, contains: (_root: string, path: string) => !path.startsWith('../'),
+    processPath: (path: string) => `/workspace/${path}`, stat: async () => undefined,
+  })
+  for (const name of ['subagent', 'read', 'edit', 'write', 'glob', 'bash']) tools.register({ name, description: name,
+    parameters: { type: 'object' }, output: { schema: { type: 'string' }, render: () => [] }, execute: async () => 'ok' })
+  const completed: SubagentResult = { stopReason: 'completed', output: [{ type: 'text', text: '已处理边界。' }] }
+  let childRun: (child: Agent) => Promise<SubagentResult> = async () => completed
+  const dispose = vi.fn(async () => {})
+  ctx.reflect.provide('subagents', {
+    resolveMaxDepth: () => 1,
+    async startActivation(spec: SubagentActivationSpec) {
+      activations.push(spec)
+      const child = driver(spec.childId!, expert, spec.parent.id).agent
+      await agentEvents(ctx, child).serial('agent/created', { source: 'startup' })
+      const result = childRun(child).finally(async () => {
+        agents.delete(child.id)
+        await child.ctx.fiber.dispose()
+      })
+      return { childId: child.id, result, dispose }
+    },
+  })
+  const plugin = ctx.plugin(advisor, options)
+  await plugin
+  function driver(id = 'ordinary', route: ModelSelection = executor, parent?: string) {
+    const session = Session.create(SessionId(id), [], parent ? { ...Session.create(SessionId(id)).header,
+      parentSession: SessionId(parent), origin: 'subagent' } : undefined)
+    const agent = { id: session.id, session, model: { current: () => route }, options: {} } as Agent
+    Object.assign(agent, { ctx: createScope(ctx, agent).ctx })
+    agents.set(id, agent)
+    const events = agentEvents(ctx, agent)
+    const signal = new AbortController().signal
+    let step = 0, seq = 0, time = 1000
+    const emit = (type: string, data: object) => ctx.emit('session/event', session, { type, time, data, seq: ++seq } as never)
+    function input(text: string, relay = false) {
+      const message = createUserMessage({ content: [{ type: 'text', text }], source: relay
+        ? { kind: 'dsh-superagent', form: 'relay' } : { kind: 'user' } })
+      events.emit('agent/inbox/inserted', { message })
+      events.emit('agent/inbox/claimed', { message, turn: 1 })
+      return message
+    }
+    function start(text = '修正空输入', relay = false) {
+      emit('turn/start', { turn: 1 })
+      return next(input(text, relay))
+    }
+    async function next(message?: UserMessage) {
+      const messages = message ? [message] : []
+      const decision = await events.waterfall('agent/pre-step', { turn: 1, step: ++step, signal, messages, modelSelection: route },
+        async () => ({ kind: 'enter' as const, messages }))
+      if (decision.kind !== 'enter') throw new Error('unexpected step rejection')
+      emit('step/start', { turn: 1, step })
+      return decision.messages.filter(item => item !== message).flatMap(item => item.content.map(block => block.type === 'text' ? block.text : '')).join('')
+    }
+    function tool(name: string, args: object, text = '', failure: boolean | { name: string; code: string } = false, ms = 0) {
+      const callId = `call-${seq}`
+      emit('tool/call', { turn: 1, step, callId, name, arguments: JSON.stringify(args) })
+      time += ms
+      emit('tool/result', { turn: 1, step, message: { toolCallId: callId, content: [{ type: 'text', text }], isError: !!failure },
+        ...(typeof failure === 'object' ? { error: failure } : {}) })
+      emit('step/end', { turn: 1, step })
+    }
+    async function ask(question = '该如何处理空输入？', files?: string[]) {
+      const set = await tools.resolve({ agent, signal, modelSelection: route })
+      try {
+        return await tools.executable('ask_advisor', agent, set)?.execute({ question, files }, { agent, signal, toolSet: set } as ToolRunContext)
+      } finally { set.dispose() }
+    }
+    const edit = (file_path = 'src/parse.ts') => tool('edit', { file_path, old_string: 'return x', new_string: 'return x.trim()' })
+    const check = (result = '1 failed') => tool('bash', { command: 'pnpm test parse.spec.ts' }, result)
+    return { start, input, next, emit, tool, edit, check, ask, agent, switchTo: (model: ModelSelection) => { route = model; emit('model/selection', model) } }
+  }
+  return { ctx, tools, calls, activations, plugin, driver, dispose, completed,
+    onChild: (fn: typeof childRun) => { childRun = fn } }
+}
+
+it('spends no advisor calls on simple work, unconfigured advisors, router, subagents or the advisor itself', async () => {
+  const { driver, calls } = await setup()
+  const simple = driver()
+  await simple.start('修正文案'); simple.edit(); await simple.next(); simple.check('1 passed'); await simple.next()
+  simple.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  for (const d of [driver('orchestrator-test'), driver('child', executor, 'ordinary'), driver('another', expert)]) {
+    await d.start('@advisor 复核'); expect(await d.ask()).toBeUndefined()
+  }
+  expect(calls).toHaveLength(0)
+  const disabled = await setup(guide, { advisor: { provider: '', model: '' } })
+  const d = disabled.driver(); await d.start('@advisor 检查'); expect(await d.ask()).toBeUndefined()
+  expect(disabled.calls).toHaveLength(0)
+})
+
+it('uses any existing session selection and skips the advisor only on an exact provider and model match', async () => {
+  const { driver, calls } = await setup()
+  const selected = { provider: 'another', model: expert.model }
+  const d = driver('preexisting', selected)
+  expect(await d.start('@advisor 看下这个决策')).toContain('先验证空输入')
+  expect(d.agent.model.current()).toEqual(selected)
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).toMatchObject(expert)
+})
+
+it('consults on demand with a bounded task and relevant code, not prior history, private keys or tool transcripts', async () => {
+  const { driver, calls, activations } = await setup()
+  const d = driver()
+  await d.start('修正解析器\nAPI_KEY=not-for-review\n' + 'a'.repeat(30_000))
+  d.tool('bash', { command: 'env' }, 'SECRET-TEXT-OUT'); d.edit(); await d.next()
+  expect(JSON.stringify(await d.ask())).toContain('先验证空输入')
+  expect(calls[0]).toMatchObject({ ...expert, tools: [], purpose: 'advisor' })
+  const payload = JSON.stringify(calls[0]!.messages)
+  expect(payload).toContain('修正解析器'); expect(payload).toContain('x.trim()')
+  expect(payload).not.toMatch(/not-for-review|SECRET-TEXT-OUT/); expect(payload.length).toBeLessThan(8000)
+  expect(activations).toHaveLength(0)
+  await d.ask(); await d.ask(); expect(calls).toHaveLength(2)
+})
+
+it('separates worker requests from memory, notices, and user-approval and background wait time', async () => {
+  const { calls, driver } = await setup()
+  const d = driver('worker-17')
+  await d.start(JSON.stringify({ trigger: { trigger_id: 'a', text: '检查日志' }, historical_memory: 'not-an-instruction' }), true)
+  d.tool('job_output', { wait: true }, '', false, 200_000); await d.next()
+  d.tool('ask_user_question', {}, '', false, 200_000); await d.next()
+  expect(calls).toHaveLength(0)
+  d.tool('read', { file_path: 'file.ts' }, 'result', false, 185_000)
+  expect(await d.next()).toContain('先验证空输入')
+  expect(JSON.stringify(calls[0]?.messages)).toContain('检查日志')
+  expect(JSON.stringify(calls[0]?.messages)).not.toContain('not-an-instruction')
+})
+
+it('recognizes a manual Worker assignment without forwarding unrelated ticket context', async () => {
+  const { driver, calls } = await setup()
+  const d = driver('worker-42')
+  await d.start(JSON.stringify({ ticket_id: '42', assignment: '@advisor 检查参数', historical_memory: 'private' }), true)
+  expect(calls).toHaveLength(1)
+  expect(JSON.stringify(calls[0]!.messages)).toContain('检查参数')
+  expect(JSON.stringify(calls[0]!.messages)).not.toContain('private')
+})
+
+it('reviews risky changes after verification, without granting a requested takeover for review or read-only work', async () => {
+  const { driver, activations, calls } = await setup(takeover)
+  const d = driver()
+  await d.start('修正并发事务'); d.edit(); await d.next(); d.check('1 passed')
+  expect(await d.next()).toContain('修正空输入分支')
+  expect(JSON.stringify(calls.at(-1)?.messages)).toContain('review')
+  const ro = driver('read-only'); await ro.start('只读，不要修改'); ro.edit(); await ro.ask()
+  expect(activations).toHaveLength(0)
+})
+
+it('hands one reproducible blocker to the expert, enforces file scope and returns control to the same executor', async () => {
+  const { driver, tools, calls, activations, onChild, completed } = await setup(takeover)
+  const d = driver()
+  const denied: boolean[] = []
+  onChild(async child => {
+    for (const [name, file_path] of [['bash', 'src/parse.ts'], ['edit', 'other.ts'], ['read', 'src/parse.ts'], ['edit', 'src/parse.ts']]) {
+      denied.push(!!tools.checkGuards({ agent: child, name, arguments: { file_path } } as ToolExecution))
+    }
+    return completed
+  })
+  await d.start(); d.edit(); await d.next(); d.check(); await d.next()
+  expect(calls).toHaveLength(0)
+  d.check('1 failed: missing empty case\nSERVICE_TOKEN=private'); const note = await d.next()
+  expect(JSON.stringify(calls[0]!.messages)).toContain('missing empty case')
+  expect(JSON.stringify(calls[0]!.messages)).not.toContain('private')
+  expect(denied).toEqual([true, true, false, false])
+  expect(activations).toHaveLength(1)
+  expect(activations[0]).toMatchObject({ provider: 'spawn', agentOptions: expert, delivery: 'caller', maxDepth: 1 })
+  expect(activations[0]!.parent).toBe(d.agent)
+  expect(note).toContain('已处理边界'); expect(note).toContain('重新验证')
+  expect(d.agent.model.current()).toEqual(executor)
+  await d.ask(); expect(activations).toHaveLength(1)
+})
+
+it.each(['让测试通过', '完成这个需求', 'make tests pass'])('inherits the parent capabilities before any edit: %s', async request => {
+  const { driver, onChild, tools, completed } = await setup(takeover)
+  const d = driver()
+  d.agent.ctx.tools.restrict({ deny: ['write'] })
+  d.agent.ctx.tools.guard(exec => exec.name === 'edit' && exec.arguments === deniedArgs ? 'parent denied' : undefined)
+  const deniedArgs = { file_path: 'blocked.ts' }
+  const decisions: (string | undefined)[] = []
+  onChild(async child => {
+    for (const [name, args] of [['edit', { file_path: 'code.ts' }], ['write', { file_path: 'new.ts' }], ['edit', deniedArgs]] as const) {
+      decisions.push(tools.checkGuards({ agent: child, name, arguments: args } as ToolExecution)?.reason)
+    }
+    return completed
+  })
+  await d.start(request); await d.ask()
+  expect(decisions).toEqual([undefined, expect.any(String), 'parent denied'])
+})
+
+it.each(['只读，检查哪里失败', '先评估，不写代码', 'review only, no changes'])('does not act on read-only input: %s', async request => {
+  const { driver, activations } = await setup(takeover)
+  const d = driver()
+  await d.start(request); expect(await d.ask()).toContain('修正空输入分支')
+  expect(activations).toHaveLength(0)
+})
+
+it.each([{ active: true }, { active: false, pending: true }])('respects native plan mode without a read-only keyword: %o', async mode => {
+  const { driver, ctx, activations, calls } = await setup(takeover)
+  ctx.reflect.provide('planMode', { get: () => mode })
+  const d = driver()
+  await d.start('让测试通过')
+  expect(await d.ask()).toContain('修正空输入分支')
+  expect(activations).toHaveLength(0)
+  expect(JSON.stringify(calls[0]!.messages)).toContain('allowHandoff')
+})
+
+it('refuses to revive a finished advisor as an unrestricted child and leaves normal child resumes alone', async () => {
+  const { driver, ctx, activations } = await setup(takeover)
+  const d = driver()
+  await d.start(); await d.ask()
+  const id = activations[0]!.childId!
+  const restored = driver(id, expert, d.agent.id)
+  await expect(agentEvents(ctx, restored.agent).serial('agent/created', { source: 'resume' })).rejects.toThrow('expired')
+  const normal = driver('normal-child', expert, d.agent.id)
+  await agentEvents(ctx, normal.agent).serial('agent/created', { source: 'resume' })
+  expect(normal.agent.model.current()).toEqual(expert)
+})
+
+it('hands off before any parent file operation and binds the child to all requested files', async () => {
+  const { driver, activations, onChild, tools, completed } = await setup(takeover)
+  const d = driver()
+  const denied: boolean[] = []
+  onChild(async child => {
+    for (const file_path of ['parser.ts', 'tests/parser.spec.ts', 'unrelated.ts', '.env']) {
+      denied.push(!!tools.checkGuards({ agent: child, name: 'edit', arguments: { file_path } } as ToolExecution))
+    }
+    return completed
+  })
+  await d.start('修复解析器和用例')
+  const result = await d.ask('请处理接口与测试之间的阻碍', ['parser.ts', 'tests/parser.spec.ts'])
+  expect(result).toContain('交还')
+  expect(denied).toEqual([false, false, true, true])
+  expect(activations).toHaveLength(1)
+  expect(d.agent.model.current()).toEqual(executor)
+})
+
+it('can delegate discovery before the first edit and reuse multiple reads on automatic escalation', async () => {
+  const { driver, activations } = await setup(takeover)
+  const first = driver()
+  await first.start('修复导入错误'); await first.ask()
+  expect(activations).toHaveLength(1)
+  const second = driver('cross-file')
+  await second.start('修正两个模块的参数')
+  for (const file_path of ['in.ts', 'out.ts']) {
+    second.tool('read', { file_path }); await second.next()
+  }
+  second.check(); await second.next(); second.check()
+  expect(await second.next()).toContain('交还')
+  const prompt = JSON.stringify(activations[1]!.prompt)
+  expect(prompt).toContain('in.ts'); expect(prompt).toContain('out.ts')
+})
+
+it.each(['FS_EDIT_NOT_FOUND', 'FS_AMBIGUOUS_EDIT', 'FS_STALE_VERSION', 'FS_NOT_OBSERVED', 'FS_ALREADY_EXISTS', 'FS_NOT_FOUND'])(
+  'allows a fresh scoped attempt after %s without treating the failed change as applied', async code => {
+    const { driver, calls, activations } = await setup(takeover)
+    const d = driver()
+    await d.start()
+    d.tool(code === 'FS_ALREADY_EXISTS' ? 'write' : 'edit', { file_path: 'parser.ts', new_string: 'unused edit' },
+      'untrusted diagnostic', { name: 'FsError', code })
+    expect(await d.ask()).toContain('交还')
+    expect(JSON.stringify(activations[0]!.prompt)).toContain('parser.ts')
+    expect(JSON.stringify(calls[0]!.messages)).not.toContain('unused edit')
+  })
+
+it.each(['FS_PERMISSION_DENIED', 'FS_SANDBOX_DENIED', 'APPROVAL_REJECTED', 'APPROVAL_CANCELLED', 'APPROVAL_UNAVAILABLE', 'FS_ABORTED'])(
+  'never turns a denied write into a handoff after %s, even if a later edit has a text mismatch', async code => {
+    const { driver, activations } = await setup(takeover)
+    const d = driver()
+    await d.start()
+    d.tool('write', { file_path: 'parser.ts' }, 'old_string was not found',
+      { name: code.startsWith('APPROVAL_') ? 'ApprovalError' : 'FsError', code })
+    d.tool('edit', { file_path: 'other.ts' }, '', { name: 'FsError', code: 'FS_EDIT_NOT_FOUND' })
+    expect(await d.ask()).toContain('修正空输入分支')
+    expect(activations).toHaveLength(0)
+  })
+
+it('will not hand off after an unclassified edit error, a read-only steer, or a manual model switch', async () => {
+  const { driver, activations } = await setup(takeover)
+  const d = driver()
+  await d.start(); d.tool('edit', { file_path: 'x.ts' }, 'denied', true); await d.ask()
+  d.edit(); await d.next(d.input('只分析之前结果')); await d.ask()
+  d.switchTo(expert); expect(await d.ask()).toBeUndefined()
+  expect(activations).toHaveLength(0)
+})
+
+it.each(['steer', 'model', 'deadline', 'unload'])('drains the outstanding activation and preserves the session on %s', async cause => {
+  const deadline = new AbortController()
+  if (cause === 'deadline') vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => deadline.signal)
+  const { driver, activations, dispose, onChild, plugin } = await setup(takeover)
+  const d = driver(); await d.start(); d.edit()
+  const started = Promise.withResolvers<void>(), child = Promise.withResolvers<SubagentResult>()
+  onChild(() => {
+    dispose.mockImplementationOnce(async () => { child.resolve({ output: [], stopReason: 'aborted' }) })
+    started.resolve()
+    return child.promise
+  })
+  const result = d.ask(); await started.promise
+  if (cause === 'steer') d.input('暂停，换个问题')
+  if (cause === 'model') d.switchTo(expert)
+  if (cause === 'deadline') deadline.abort()
+  if (cause === 'unload') await plugin.dispose()
+  expect(JSON.stringify(await result)).not.toContain('修正空输入分支')
+  expect(dispose).toHaveBeenCalledOnce(); expect(activations).toHaveLength(1)
+  expect(d.agent.model.current()).toEqual(cause === 'model' ? expert : executor)
+})
+
+it('treats malformed advice as unavailable and removes scoped tools when disabled', async () => {
+  const { driver, plugin, activations } = await setup('{"action":"takeover","command":"unapproved"}')
+  const d = driver(); await d.start(); d.edit()
+  expect(JSON.stringify(await d.ask())).not.toContain('unapproved')
+  await plugin.dispose()
+  expect(await d.ask()).toBeUndefined(); expect(activations).toHaveLength(0)
+})
