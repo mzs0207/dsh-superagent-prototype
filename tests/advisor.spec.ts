@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { isAbsolute, join, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent, type CreateAgentOptions, type ModelSelection } from '@deepseek-ai/dsh-agent'
 import { createAssistantMessage, createUserMessage, LlmAdapter, LlmRuntime, ToolCallId, type GenerateOptions, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
@@ -9,6 +13,7 @@ import { ToolRuntime, type ToolExecution, type ToolRunContext } from '@deepseek-
 import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
 import { afterEach, expect, it, vi } from 'vitest'
 import * as advisor from '../src/advisor/index.ts'
+import { scopedTarget } from '../src/advisor/paths.ts'
 
 const executor = { provider: 'test', model: 'small' }, expert = { provider: 'test', model: 'large' }
 const takeover = JSON.stringify({ action: 'takeover', advice: '修正空输入分支，再跑原用例。' })
@@ -19,7 +24,7 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-async function setup(answer: string | string[] = guide, options = { advisor: expert }) {
+async function setup(answer: string | string[] = guide, options = { advisor: expert }, workspace?: string) {
   const ctx = new Context()
   contexts.push(ctx)
   new SystemPrompt(ctx, SystemPrompt.Config({}))
@@ -69,8 +74,14 @@ async function setup(answer: string | string[] = guide, options = { advisor: exp
     }
   }
   llm.registerAdapter(['test'], new Adapter())
-  ctx.reflect.provide('workingDirectory', { get: () => '/workspace', set: async () => '/workspace' })
-  ctx.reflect.provide('fs', {
+  let cwd = workspace ?? '/workspace'
+  ctx.reflect.provide('workingDirectory', { get: () => cwd, set: async () => cwd })
+  ctx.reflect.provide('fs', workspace ? {
+    resolve: (file: string, options?: { cwd?: string }) => realpath(isAbsolute(file) ? file : `${options?.cwd ?? workspace}${sep}${file}`),
+    processPath: (path: string) => path,
+    contains: (root: string, file: string) => file === root || file.startsWith(root + sep),
+    readBytes: (file: string) => readFile(file),
+  } : {
     resolve: async (path: string) => path, contains: (_root: string, path: string) => !path.startsWith('../'),
     processPath: (path: string) => `/workspace/${path}`, stat: async () => undefined,
   })
@@ -144,6 +155,7 @@ async function setup(answer: string | string[] = guide, options = { advisor: exp
     return { start, input, next, emit, tool, edit, check, ask, agent, switchTo: (model: ModelSelection) => { route = model; emit('model/selection', model) } }
   }
   return { ctx, tools, calls, activations, journals, plugin, driver, dispose, completed,
+    moveTo: (path: string) => { cwd = path },
     onChild: (fn: typeof childRun) => { childRun = fn } }
 }
 
@@ -209,6 +221,194 @@ it('recognizes a manual Worker assignment without forwarding unrelated ticket co
 
 const plan = JSON.stringify({ goal: '保留解析行为', files: ['src/parse.ts'], steps: ['拆出校验', '复用解析器'],
   constraints: ['不改变返回值'], checks: ['空输入仍返回空串'] })
+
+it('keeps simple deployment and access lookups local, not design or implementation requests', async () => {
+  const { driver, calls } = await setup(plan)
+  for (const task of ['帮我查一下服务部署在哪，给个文档链接', '为什么这个接口没有权限？', '查看生产环境的部署地址',
+    '只读，排查鉴权失败的原因', '只查权限，不要修改', '查询迁移状态', 'Where is the production deployment?', 'Check the current auth configuration']) {
+    const d = driver(task)
+    await d.start(task)
+  }
+  const worker = driver('worker-lookup')
+  await worker.start(JSON.stringify({ trigger: { trigger_id: 'r', text: '查询生产环境配置' } }), true)
+  expect(calls).toHaveLength(0)
+  for (const task of ['修复鉴权失败的问题', '先查权限再修改校验', '如何设计权限迁移方案？', '请部署到生产环境', '重构登录模块']) {
+    expect(await driver(task).start(task)).toContain('保留解析行为')
+  }
+  const explicit = await setup()
+  expect(await explicit.driver().start('@advisor 为什么授权失败？')).toContain('先验证空输入')
+})
+
+it('keeps the actual test summary when the shell job settles before its foreground result', async () => {
+  const { ctx, calls, driver } = await setup()
+  const d = driver(), observations: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', row => { observations.push(row.metrics) })
+  await d.start(); d.edit()
+  const command = 'set -e\nPYTHONPATH="$ROOT/src" "$ROOT/.venv/bin/python" -m pytest tests/test_parse.py -q'
+  function run(callId: string, output: string, code: number, suffix = '') {
+    const data = { owner: d.agent.id, jobId: `j-${callId}` }
+    d.emit('tool/call', { turn: 1, step: 2, callId, name: 'bash', arguments: JSON.stringify({ command: command + suffix }) })
+    d.emit('job/registered', { ...data, toolCall: { callId } })
+    d.emit('job/settled', { ...data, status: 'completed', detail: `exit code: ${code}` })
+    d.emit('tool/result', { turn: 1, step: 2, message: { toolCallId: callId, content: [{ type: 'text', text: output }] } })
+  }
+  run('a', 'FAILED tests/test_parse.py::test_null\n1 failed, 199 passed\n[exit code: 1]', 1)
+  await d.next()
+  expect(calls).toHaveLength(0)
+  run('b', 'FAILED tests/test_parse.py::test_null\n1 failed, 199 passed\n[exit code: 1]', 1)
+  expect(await d.next()).toContain('先验证空输入')
+  expect(JSON.stringify(calls[0]!.messages)).toContain('test_null')
+  run('c', '200 passed', 0, '\ngit diff --check')
+  d.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  expect(observations).toMatchObject([{ verification: 'passed', afterGuidance: true, calls: 1 }])
+})
+
+it.each([
+  ['env ONE=a TWO="value with spaces" .venv/bin/python3.12 -m pytest tests -q', '2 passed, 1 skipped', 'passed'],
+  ['for f in a.py b.py; do PYTHONPATH=. "$PY" -m pytest "$f" -q; done', '1 passed\n1 failed', 'failed'],
+  ['set -e\nPYTHONPATH=src "${PYTHON}" -m pytest tests -q', '20 passed\n[exit code: 4]', 'failed'],
+  ['PYTHONPATH=src python -m pytest', '1 passed\n[timed out after 1000ms]', 'unconfirmed'],
+  ['python - <<\'PY\'\nimport subprocess\nsubprocess.run([sys.executable, "-m", "pytest", "tests"])\nPY', '3 passed', 'passed'],
+  ['git push origin x && pytest tests', '1 failed', 'failed'],
+  ['echo "pytest smoke; pytest tests" # demo', '2 passed', 'unconfirmed'],
+  ['rg "pytest" tests', '2 passed', 'unconfirmed'],
+  ['cat <<EOF\npytest hidden.py\nEOF', '2 passed', 'unconfirmed'],
+  [`python -c "print('pytest')"`, '2 passed', 'unconfirmed'],
+])('classifies wrapped checks without executing or trusting examples: %s', async (command, output, verification) => {
+  const { ctx, driver } = await setup()
+  const outcomes: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', row => { outcomes.push(row.metrics.verification) })
+  const d = driver()
+  await d.start(); d.edit(); d.tool('bash', { command }, output)
+  d.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  expect(outcomes).toEqual([verification])
+})
+
+it('does not clear a failing loop by running a different set of targets or switching workdirs', async () => {
+  const { ctx, driver } = await setup()
+  const outcomes: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', row => { outcomes.push(row.metrics.verification) })
+  const loop = (target: string) => `for f in ${target}; do PYTHONPATH=. "$PY" -m pytest "$f"; done`
+  for (const id of ['range', 'directory']) {
+    const d = driver(id)
+    await d.start(); d.edit()
+    d.tool('bash', { command: loop('a.py b.py'), workdir: 'src' }, '1 failed')
+    d.tool('bash', { command: loop(id === 'range' ? 'a.py' : 'a.py b.py'), workdir: id === 'range' ? 'src' : 'another' }, '1 passed')
+    d.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  }
+  expect(outcomes).toEqual(['failed', 'failed'])
+})
+
+it('confines discovery handoffs when a symlink followed by a parent segment has an in-root lexical twin', async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'advisor-boundary-')))
+  const cwd = join(base, 'project'), outside = join(base, 'sibling')
+  try {
+    await mkdir(cwd)
+    await mkdir(join(outside, 'subdir'), { recursive: true })
+    await symlink(join(outside, 'subdir'), join(cwd, 'link'), 'dir')
+    await writeFile(join(cwd, 'example.ts'), 'inside')
+    await writeFile(join(outside, 'example.ts'), 'outside')
+    const { ctx, driver, onChild, completed } = await setup(takeover, { advisor: expert }, cwd)
+    const fs = ctx.get('fs'), signal = new AbortController().signal
+    const root = await fs.resolve(cwd, { signal })
+    const traversal = 'link/../example.ts'
+    if (process.platform !== 'win32') {
+      expect(await fs.resolve(traversal, { cwd, signal })).toBe(join(outside, 'example.ts'))
+    }
+    for (const raw of [traversal, `${cwd}/${traversal}`]) {
+      expect(await scopedTarget(fs, root, cwd, raw, signal)).toBeUndefined()
+    }
+    const allowed: string[] = []
+    onChild(async agent => {
+      const pipeline = new ToolExecutionPipeline(ctx)
+      for (const file of [traversal, 'example.ts']) {
+        for (const name of ['read', 'edit']) {
+          const prepared = await pipeline.prepare({ name, agent, callId: ToolCallId(`${name}-${file}`), arguments: { file_path: file }, signal })
+          const dispatch = prepared.kind === 'dispatch' ? await pipeline.dispatch(prepared.exec) : prepared
+          const result = await pipeline.complete(prepared.exec, dispatch)
+          if (!result.isError) allowed.push(`${name}:${file}`)
+        }
+      }
+      return completed
+    })
+    const d = driver()
+    await d.start()
+    await d.ask('先定位再修正')
+    expect(allowed).toEqual(['read:example.ts', 'edit:example.ts'])
+  } finally { await rm(base, { recursive: true, force: true }) }
+})
+
+it('tracks evidence, manual scope and handoff only in a linked checkout, including a change of cwd', async () => {
+  const repo = await realpath(await mkdtemp(join(tmpdir(), 'advisor-root-')))
+  const worktree = join(repo, '.worktrees', 'feature')
+  const relative = '.worktrees/feature/parser.ts'
+  try {
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' })
+    git('init', '-q')
+    git('worktree', 'add', '--orphan', '-b', 'feature', worktree)
+    await writeFile(join(repo, relative), 'return x')
+    await writeFile(join(repo, 'private.ts'), 'outside checkout')
+    await symlink(join(repo, 'private.ts'), join(worktree, 'link.ts'))
+    await mkdir(join(repo, '.worktrees', 'fake'))
+    await writeFile(join(repo, '.worktrees', 'fake', '.git'), await readFile(join(worktree, '.git')))
+    await writeFile(join(repo, '.worktrees', 'fake', 'parser.ts'), 'fake')
+    const { driver, calls, activations, onChild, completed, moveTo, ctx } = await setup([takeover, guide], { advisor: expert }, repo)
+    const d = driver()
+    await d.start(); d.edit(relative)
+    for (const unsafe of ['.worktrees/fake/parser.ts', '.worktrees/feature/link.ts', '../private.ts']) {
+      await expect(d.ask('核实范围', [unsafe])).rejects.toThrow()
+    }
+    for (const name of ['.env', '.git', 'secret.yml', 'private-key.pem']) {
+      await expect(d.ask('核实范围', [`.worktrees/feature/${name}`])).rejects.toThrow()
+    }
+    expect(calls).toHaveLength(0)
+    const accepted: string[] = []
+    onChild(async agent => {
+      const pipeline = new ToolExecutionPipeline(ctx)
+      for (const name of ['read', 'edit']) {
+        const prepared = await pipeline.prepare({ name, agent, callId: ToolCallId(name),
+          arguments: { file_path: relative }, signal: new AbortController().signal })
+        const dispatch = prepared.kind === 'dispatch' ? await pipeline.dispatch(prepared.exec) : prepared
+        const result = await pipeline.complete(prepared.exec, dispatch)
+        if (!result.isError) accepted.push(name)
+      }
+      return completed
+    })
+    expect(await d.ask('处理已确认的文件', [join(repo, relative)])).toContain('交还')
+    expect(accepted).toEqual(['read', 'edit'])
+    expect(JSON.stringify(calls[0]!.messages)).toContain('x.trim()')
+    expect(JSON.stringify(calls[0]!.messages)).not.toContain(repo)
+    expect(JSON.stringify(activations[0]!.prompt)).toContain(relative)
+    moveTo(worktree)
+    await d.ask('核对修改', ['parser.ts'])
+    expect(JSON.stringify(calls[1]!.messages)).toContain('x.trim()')
+    expect(JSON.stringify(calls[1]!.messages)).not.toContain(repo)
+    const automatic = await setup(takeover, { advisor: expert }, repo)
+    const other = automatic.driver()
+    await other.start()
+    other.edit('.worktrees/fake/parser.ts')
+    other.check(); other.check()
+    await other.next()
+    expect(automatic.calls).toHaveLength(1)
+    expect(JSON.stringify(automatic.calls[0]!.messages)).not.toMatch(/fake|x\.trim/)
+    expect(automatic.activations).toHaveLength(0)
+  } finally { await rm(repo, { recursive: true, force: true }) }
+})
+
+it('does not turn successful git delivery, environment checks and validation into stalled advice', async () => {
+  const { driver, calls } = await setup()
+  const d = driver()
+  await d.start()
+  d.tool('bash', { command: 'git -C repo push origin main' }, 'done', false, 182_000)
+  await d.next()
+  d.tool('remote_ops_resource_sql', { mode: 'read', resource: 'db' }, 'result', false, 182_000)
+  await d.next()
+  d.tool('bash', { command: 'PYTHONPATH=src "$PY" -m pytest tests -q' }, '3 passed', false, 182_000)
+  await d.next()
+  expect(calls).toHaveLength(0)
+  d.tool('bash', { command: 'git status' }, 'unchanged', false, 181_000)
+  expect(await d.next()).toContain('先验证空输入')
+})
 
 it('gives a scoped plan without treating its file suggestions as permissions', async () => {
   const { driver, calls, activations } = await setup(plan)

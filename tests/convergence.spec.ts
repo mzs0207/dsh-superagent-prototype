@@ -739,6 +739,51 @@ it('carries a sensitive diagnosis into its repair follow-up without suppressing 
   expect(calls).toEqual(['agent/max', 'agent/max', 'agent/max', 'agent/max', 'agent/max', 'agent/medium'])
 })
 
+it('uses real test output after job settlement, redacts wrapper details and notices continued progress', async () => {
+  const seen: { trigger: string; checks: number; checked: boolean; recent: string[] }[] = []
+  const { driver } = await setup(undefined, async options => {
+    const block = options.messages[0]!.content[0]!
+    if (block.type !== 'text') throw new Error('Missing evidence')
+    seen.push(JSON.parse(block.text))
+    return '{"effort":"original","action":"continue"}'
+  })
+  const d = driver()
+  d.start(); await d.next(human(request)); await setImmediate()
+  await d.tool('edit', { file_path: 'parser.py' }); d.finish()
+  await d.next()
+  const command = 'env PYTHONPATH=/private-repo API_TOKEN=private-key "$PYTHON" -m pytest tests/test_parser.py -q'
+  d.emit('tool/call', { turn: 1, step: 2, name: 'bash', arguments: JSON.stringify({ command }), callId: 'test' })
+  d.emit('job/registered', { owner: 'ordinary', jobId: 'visible', toolCall: { callId: 'test' } })
+  d.advance(181_000)
+  d.emit('job/settled', { owner: 'ordinary', jobId: 'visible', status: 'completed', detail: 'exit code: 0' })
+  d.emit('tool/result', { turn: 1, step: 2, message: { toolCallId: 'test', content: [{ type: 'text', text: '10 passed' }] } })
+  d.finish()
+  expect(await d.next()).toContain('定向验证已通过')
+  await setImmediate()
+  expect(seen.at(-1)).toMatchObject({ trigger: 'verified', checks: 1, checked: true })
+  expect(JSON.stringify(seen)).not.toMatch(/private-key|private-repo|test_parser|API_TOKEN/)
+  expect(seen.some(row => row.trigger === 'stalled')).toBe(false)
+  d.end()
+})
+
+it('credits a delivered background push once, but not failed commands, repeated probes or polling', async () => {
+  const { driver } = await setup()
+  const d = driver()
+  d.start(); await d.next(human('检查一下进展'))
+  await d.tool('bash', { command: 'git -C repo push origin main' }, 'moved to background job publish', false, 1000, 'publish')
+  d.advance(155_000)
+  d.emit('job/settled', { owner: 'ordinary', jobId: 'publish', status: 'completed', detail: 'exit code: 0' })
+  d.advance(30_000); d.finish()
+  expect(await d.next()).not.toContain('3 分钟')
+  await d.tool('remote_ops_inspect', { host: 'test' }, 'ready')
+  d.advance(100_000)
+  await d.tool('remote_ops_inspect', { host: 'test' }, 'ready')
+  await d.tool('bash', { command: 'git status' }, 'clean')
+  await d.tool('bash', { command: 'git merge next' }, '[exit code: 1]', false, 81_000)
+  d.finish()
+  expect(await d.next()).toContain('3 分钟')
+  d.end()
+})
 it('restores full effort for a promoted failing test even when the shell job itself completed', async () => {
   const { driver, calls } = await setup()
   const d = driver()

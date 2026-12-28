@@ -1,8 +1,10 @@
 /** Technical advice uses a separate, opt-in evidence boundary from process supervision. */
+import { resolve } from 'node:path'
 import { BlockAssembler, type LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { z } from 'zod'
-import { checkOutcome, RepairTurn, type RepairJobEvent, type SupervisorEvent } from '../supervisor/repair.ts'
+import { type checkOutcome, RepairTurn, type RepairJobEvent, type RepairJobs, type SupervisorEvent } from '../supervisor/repair.ts'
 import { excerpt, failureEvidence, sensitive, type Question } from './evidence.ts'
+import { candidateFile } from './paths.ts'
 import { countUsage, type AdvisorMetrics } from './usage.ts'
 import type { Route } from './index.ts'
 
@@ -54,7 +56,7 @@ export class AdvisorTurn {
   private readonly access = new Map<string, { file: string; change?: Change }>()
   private version = 0
   private readonly tests = new Map<string, { target: string; version: number; guidance: number }>()
-  private readonly jobs = new Map<string, string>()
+  private readonly jobs: RepairJobs = new Map()
   private readonly unresolved = new Set<string>()
   private signature?: string
   private reason?: Reason
@@ -161,17 +163,10 @@ export class AdvisorTurn {
     this.metrics.afterGuidance = afterGuidance
   }
 
-  observe(event: SupervisorEvent | RepairJobEvent) {
-    if (event.type === 'job/registered') {
-      const callId = event.data.toolCall?.callId
-      if (callId && this.tests.has(callId)) this.jobs.set(event.data.jobId, callId)
-      return
-    }
-    if (event.type === 'job/settled') {
-      const { jobId, status, detail = '' } = event.data
-      const id = this.jobs.get(jobId)
-      this.jobs.delete(jobId)
-      if (id) this.checked(id, checkOutcome(detail, status !== 'completed'), detail, true)
+  observe(event: SupervisorEvent | RepairJobEvent, cwd?: string) {
+    if (event.type === 'job/registered' || event.type === 'job/settled') {
+      const job = RepairTurn.observeJob(this.jobs, event, this.progress)
+      if (job) this.checked(job.callId, job.outcome, job.output, true)
       return
     }
     const check = this.progress.observe(event)
@@ -187,8 +182,9 @@ export class AdvisorTurn {
       if (!['read', 'edit', 'write'].includes(name)) return
       let args: Record<string, unknown>
       try { args = JSON.parse(raw) } catch { return }
-      const file = args?.file_path
-      if (typeof file === 'string' && file && file.length <= 512 && !sensitive.test(file)) {
+      const path = args?.file_path
+      if (typeof path === 'string' && path.length <= 512 && candidateFile(path)) {
+        const file = cwd ? resolve(cwd, path) : path
         const change = name === 'read' ? undefined :
           { file, before: excerpt(args.old_string, 400), after: excerpt(args.new_string ?? args.content, 800) }
         this.access.set(callId, { file, change })
@@ -232,11 +228,11 @@ export class AdvisorTurn {
 }
 
 /** Never stream a partial recommendation or allow an auxiliary response to invoke a tool. */
-export async function consult(llm: LlmRuntime, run: AdvisorTurn, reason: Reason, allowHandoff: boolean, files: string[],
-  lifetime: AbortSignal, question?: Question) {
+export async function consult(llm: LlmRuntime, run: AdvisorTurn, reason: Reason, allowHandoff: boolean,
+  scope: { files: string[]; changes: Change[] }, lifetime: AbortSignal, question?: Question) {
   const signal = AbortSignal.any([lifetime, AbortSignal.timeout(30_000)])
   const input = JSON.stringify({ reason, request: run.request, ...question, previousAdvice: run.previousAdvice,
-    evidence: run.progress.evidence(), changes: run.changes, failure: run.failure, files, allowHandoff })
+    evidence: run.progress.evidence(), changes: scope.changes, failure: run.failure, files: scope.files, allowHandoff })
   const blocks = new BlockAssembler()
   let size = 0, complete = false
   async function read() {

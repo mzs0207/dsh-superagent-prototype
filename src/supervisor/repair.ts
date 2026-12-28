@@ -4,6 +4,7 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { key } from '../core/ids.ts'
 import type { SupervisorFailure, Trigger, Verdict } from './judge.ts'
 import { actionArea, summarizeGoal } from './summary.ts'
+import { shellSignals } from './commands.ts'
 
 const FULL_SUITE = /(?:全量|全部|完整|整套|全服务)(?:回归|单元)?测试|(?:全部|全量)回归|\b(?:full (?:test )?suite|all tests)\b/i
 // Route literals such as /api/auth/login are not themselves a request to change authentication.
@@ -17,14 +18,19 @@ const FOLLOW_UP = /这个|该问题|此问题|上面|上述|\b(?:it|this|that)\b
 const LOCAL = /(?:[一1]行|只改|仅改|局部|单个函数|就改|\bone.line\b|\btypo\b|\b\w+\(\))/i
 const DIAGNOSIS = /根因(?:是|在|已|：|:)|已(?:经)?定位|原因是|建议修复|(?:缺少|漏了|少了|未过滤|没有过滤|没把).{0,16}(?:`|条件|字段|校验)|root cause (?:is|was|confirmed)|root cause:/i
 const SHELL_RISK = /(?:^|[\n;&|])\s*(?:(?:sudo|uv run|python[\d.]* -m)\s+)?(?:[\w./-]+\/)?(?:alembic|deploy(?:\.\w+)?|kubectl|terraform|psql|git (?:push|merge|rebase|reset))(?=\s|$|[;&|])/i
-const CHECK = /(?:^|[\n;&|])\s*(?:(?:uv run|poetry run|pnpm exec|npx)\s+)?(?:[\w./-]+\/)?(?:python[\d.]*\s+-m\s+)?(?:pytest|vitest|unittest|jest|go test|cargo test|node --test|(?:npm|pnpm|yarn|bun) (?:run )?test)\b/i
+const LOOKUP = /查找|查一下|查下|查一查|查询|查看|核实|核对|排查|调研|了解|看看|看一下|解释|说明|哪里|在哪|为什么|为何|怎么|如何|是否|能否|有没有|什么|哪些|[吗？?]|\b(?:check|show|inspect|where|why|what|which|how|explain|look up|read.only)\b/i
+const DESIGN = /方案|设计|规划|\b(?:design|plan)\b/i
+const CHANGE = /重构|改造|修复|解决|实现|添加|新增|更新|修改|调整|优化|部署到|上线|发布到|重新部署|开通|授予|撤销|(?:^|帮我|请|再|并)(?:部署|重启|发布|迁移)(?!地址|位置|情况|文档|环境|在)|\b(?:refactor\w*|migrate|implement|fix|change|modify|upgrade|deploy|grant|revoke)\b/i
+const RUNNING = /still running|moved to background/i
+const INTERRUPTED = /\[(?:timed out after|stopped:|killed by signal:)/i
 // Recognize both count-first summaries and line-leading test statuses. A zero count proves neither failure nor success.
 const FAILED = /\b[1-9]\d* (?:failed|failures?|errors?)\b|(?:exit code|exit status)[: ]+[1-9]|^[^\w\r\n]*(?:not ok\b|fail(?:ed)?\b(?![ \t:=]*0\b))/im
 const PASSED = /\b[1-9]\d* (?:passed|tests? successful)\b|^ok\s+\S+|^[^\w\r\n]*pass(?:ed)?\b(?![ \t:=]*0\b)/im
 
 export function checkOutcome(output: string, error: boolean) {
+  if (RUNNING.test(output)) return 'pending'
+  if (INTERRUPTED.test(output)) return 'unconfirmed'
   if (error || FAILED.test(output)) return 'failed'
-  if (/still running|moved to background/i.test(output)) return 'pending'
   return PASSED.test(output) ? 'passed' : 'unconfirmed'
 }
 
@@ -78,6 +84,9 @@ interface Action {
   edit?: string
   query?: string
   test?: string
+  milestone?: string
+  settled?: 'failed' | 'completed'
+  promoted?: boolean
   jobWait?: boolean
   diagnosis?: boolean
   risk?: boolean
@@ -93,21 +102,24 @@ function action(name: string, raw: string, start: number): Action | undefined {
       risk: /(?:^|[\\/])(?:alembic|migrations?|security|auth|permissions?|payments?|billing|transactions?)(?:[\\/._-]|$)/i.test(file) || file.endsWith('.sql') }
   }
   if (name === 'remote_ops_resource_write' || (name === 'remote_ops_resource_sql' && args.mode !== 'read'))
-    return { start, activity: '远程写入:业务资源', risk: true }
+    return { start, activity: '远程写入:业务资源', risk: true, milestone: name }
   if (name === 'subagent' || name === 'subagent_fork') return { start, activity: '委派:子任务' }
   if (name === 'job_output') return { start, activity: '收集:后台任务', jobWait: args.wait === true }
-  if (name === 'remote_ops_inspect') return { start, activity: '核对:运行环境' }
+  if (name === 'remote_ops_inspect') return { start, activity: '核对:运行环境', milestone: name }
   if (name === 'bash' || name === 'pwsh') {
     const command = String(args.command ?? '').trim()
     const area = actionArea(command)
-    if (SHELL_RISK.test(command)) return { start, activity: `变更操作:${area}`, risk: true }
-    if (CHECK.test(command)) {
+    const { test, milestone, risk } = shellSignals(command, String(args.workdir ?? ''))
+    const sensitive = risk || SHELL_RISK.test(command)
+    if (test) {
       const targeted = /(?:\.[cm]?[jt]sx?|\.(?:py|go)|::\w+|\s-k\s|--filter\b|--test-name-pattern\b)/i.test(command)
       let category = '测试范围未定'
       if (targeted) category = '定向测试'
       else if (/(?:^|\s)(?:\S+\/)?tests?\/?(?=\s|$)|\b(?:npm|pnpm|yarn) test\s*$/.test(command)) category = '整目录测试'
-      return { start, activity: `${category}:${area}`, test: key(command) }
+      return { start, activity: `${category}:${area}`, test, risk: sensitive }
     }
+    if (sensitive) return { start, activity: `变更操作:${area}`, risk: true, milestone }
+    if (milestone) return { start, activity: `执行命令:${area}`, milestone }
     if (/(?:^|[;&|\n])\s*(?:rg|grep|cat|head|tail|find|ls|sed -n|git (?:show|diff|log|status|merge-base))(?=\s|$)/.test(command))
       return { start, activity: `检索:${area}`, query: key(name, command) }
     return { start, activity: `执行命令:${area}` }
@@ -115,7 +127,8 @@ function action(name: string, raw: string, start: number): Action | undefined {
   if (['read', 'grep', 'glob', 'remote_ops_resource_sql', 'remote_ops_resource_read', 'remote_ops_resources'].includes(name)) {
     const { description: _, ...query } = args
     const area = name === 'remote_ops_resource_sql' ? '数据库' : actionArea(String(args.file_path ?? args.path ?? args.pattern ?? ''))
-    return { start, activity: `${name === 'grep' || name === 'glob' ? '检索' : '读取'}:${area}`, query: key(name, JSON.stringify(query)) }
+    return { start, activity: `${name === 'grep' || name === 'glob' ? '检索' : '读取'}:${area}`, query: key(name, JSON.stringify(query)),
+      milestone: name.startsWith('remote_ops_') ? name : undefined }
   }
 }
 
@@ -125,9 +138,10 @@ type WaitMetric = 'approvalWaitMs' | 'questionWaitMs' | 'jobOutputWaitMs'
 export type SupervisorEvent = SessionEvent
   | { type: 'approval/asked' | 'approval/decided'; time: number; data: { id: string } }
   | { type: 'tool/ptc-dispatch-start' | 'tool/ptc-dispatch'; time: number; data: { name: string; subCallId: string; arguments?: unknown } }
-export type RepairJobEvent =
+export type RepairJobEvent = { time: number } & (
   | { type: 'job/registered'; data: { owner: string; jobId: string; toolCall?: { callId: string } } }
-  | { type: 'job/settled'; data: { owner: string; jobId: string; status: string; detail?: string } }
+  | { type: 'job/settled'; data: { owner: string; jobId: string; status: string; detail?: string } })
+export type RepairJobs = Map<string, { callId: string; item: Action }>
 
 export class RepairTurn {
   readonly metrics: RepairMetrics = { steps: 0, investigationSteps: 0, checks: 0, verificationMs: 0, reminders: 0,
@@ -147,6 +161,7 @@ export class RepairTurn {
   private firstFile?: string
   private readonly pending = new Map<string, Action>()
   private readonly queries = new Set<string>()
+  private readonly milestones = new Set<string>()
   private readonly sent = new Set<string>()
   private notes: string[] = []
   private goal = ''
@@ -184,8 +199,10 @@ export class RepairTurn {
     this.readOnly ||= READ_ONLY.test(request)
     this.fullSuite ||= FULL_SUITE.test(prose)
     this.reviewRisk = REVIEW_RISK.test(prose)
-    this.needsPlan = this.reviewRisk || COMPLEX.test(prose)
-    this.risk ||= uncertain || this.needsPlan || prior === 'risk' || prior === 'failed-test'
+    const complex = this.reviewRisk || COMPLEX.test(prose)
+    // Suppress only speculative planning. Risk, effort and post-edit review remain conservative.
+    this.needsPlan = complex && (DESIGN.test(prose) || (!this.readOnly && (!LOOKUP.test(prose) || CHANGE.test(prose))))
+    this.risk ||= uncertain || complex || prior === 'risk' || prior === 'failed-test'
     this.local = LOCAL.test(prose) || DIAGNOSIS.test(prose) || prior === 'diagnosed'
     const goal = summarizeGoal(prose)
     if (this.checked || (this.inputs > 1 && goal && goal !== this.goal)) {
@@ -258,14 +275,37 @@ export class RepairTurn {
 
   testTarget(callId: string) { return this.pending.get(callId)?.test }
 
-  /** Registration belongs to a tool call; settlement can occur with no open turn. */
-  static failedJob(jobs: Set<string>, event: RepairJobEvent, run?: RepairTurn): boolean {
+  private progressAt(milestone: string, time: number) {
+    // Polling an unchanged probe must not keep the stall clock alive indefinitely.
+    if (this.milestones.has(milestone)) return
+    this.milestones.add(milestone)
+    this.lastProgress = time
+  }
+
+  /** DSH registers foreground shells too. Their exit marker precedes the actual diagnostic by a few ms. */
+  static observeJob(jobs: RepairJobs, event: RepairJobEvent, run?: RepairTurn) {
+    const { jobId } = event.data
     if (event.type === 'job/registered') {
-      if (event.data.toolCall && run?.pending.get(event.data.toolCall.callId)?.test) jobs.add(event.data.jobId)
-      return false
+      const callId = event.data.toolCall?.callId
+      const item = callId && run?.pending.get(callId)
+      if (callId && item && (item.test || item.milestone)) jobs.set(jobId, { callId, item })
+      return
     }
-    const { jobId, status, detail } = event.data
-    return jobs.delete(jobId) && (status !== 'completed' || FAILED.test(detail ?? ''))
+    const entry = jobs.get(jobId)
+    if (!entry) return
+    jobs.delete(jobId)
+    const { item, callId } = entry
+    const { status, detail = '' } = event.data
+    const failed = status !== 'completed' || FAILED.test(detail)
+    if (run?.pending.get(callId) === item) {
+      item.settled = failed ? 'failed' : 'completed'
+      return
+    }
+    if (!item.promoted) return
+    if (!failed && item.milestone) run?.progressAt(item.milestone, event.time)
+    if (!item.test) return
+    if (!failed) run?.progressAt(item.test, event.time)
+    return { callId, outcome: checkOutcome(detail, failed), output: detail } as const
   }
 
   failedCheck() {
@@ -326,10 +366,13 @@ export class RepairTurn {
       this.pending.delete(message.toolCallId) // Compaction can replay a shorter result with the same id.
       // A wait can time out or be interrupted before the job itself settles.
       if (item.jobWait) this.endWait('jobOutputWaitMs', message.toolCallId, time)
-      const result = item.test ? text(message.content) : ''
-      const check = item.test ? checkOutcome(result, !!message.isError) : undefined
-      const failed = message.isError || check === 'failed'
-      const pending = check === 'pending'
+      const result = item.test || item.milestone ? text(message.content) : ''
+      const failedExit = !!message.isError || item.settled === 'failed'
+      const pending = !item.settled && RUNNING.test(result)
+      item.promoted = pending
+      let check: ReturnType<typeof checkOutcome> | undefined = item.test ? checkOutcome(result, failedExit) : undefined
+      if (check === 'pending' && item.settled) check = failedExit ? 'failed' : 'unconfirmed'
+      const failed = failedExit || check === 'failed' || (!!item.milestone && FAILED.test(result))
       const passed = check === 'passed'
       let outcome = '成功'
       if (failed) outcome = '失败'
@@ -350,12 +393,14 @@ export class RepairTurn {
         if (this.queries.size < 128) this.queries.add(item.query)
       }
       if (item.risk || message.isError) this.risk = true
-      if (item.risk && !message.isError) this.reviewRisk = true
+      if (item.risk && !failed) this.reviewRisk = true
+      if (item.milestone && !failed && !pending && !INTERRUPTED.test(result)) this.progressAt(item.milestone, time)
       if (item.test && check) {
         this.metrics.checks++
         this.metrics.verificationMs += Math.max(0, time - Math.max(item.start, this.lastCheckEnd))
         this.lastCheckEnd = time
-        if (failed) {
+        if (passed) this.progressAt(item.test, time)
+        if (check === 'failed') {
           this.failedCheck()
         } else if (pending || !passed) {
           this.checked = false
@@ -363,7 +408,6 @@ export class RepairTurn {
           this.revision++
         } else if (this.firstFile && !this.readOnly) {
           this.acceptance = '修改后测试通过，原场景未确认'
-          this.lastProgress = time
           if (!this.checked) {
             this.checked = true
             this.revision++
@@ -382,6 +426,7 @@ export class RepairTurn {
         this.lastProgress = time
         this.checked = false
         this.queries.clear()
+        this.milestones.clear()
         this.revision++
         if (this.advisedEffort !== 'original') this.advisedEffort = undefined
         this.trigger = undefined

@@ -1,4 +1,5 @@
 /** Independent DSH advisor. Parent model choices and request headers are never rewritten. */
+import { relative, resolve } from 'node:path'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, type ContextFormed, type UserMessage } from '@deepseek-ai/dsh-llm'
@@ -8,7 +9,8 @@ import s from '@deepseek-ai/schemastery'
 import { z } from 'zod'
 import { repairInput, type RepairJobEvent, type SupervisorEvent } from '../supervisor/repair.ts'
 import { AdvisorTurn, consult, type Reason } from './consult.ts'
-import { brief, excerpt, sensitive } from './evidence.ts'
+import { brief, excerpt } from './evidence.ts'
+import { candidateFile, scopedTarget } from './paths.ts'
 import { countEvent } from './usage.ts'
 import { CHILD_PREFIX, handoff } from './handoff.ts'
 
@@ -23,7 +25,7 @@ const Question = z.object({
   question: z.string().trim().min(1).max(1600),
   tried: z.string().trim().min(1).max(400).optional(),
   ruledOut: z.string().trim().min(1).max(400).optional(),
-  files: z.array(z.string().trim().min(1).max(512).refine(file => !sensitive.test(file))).min(1).max(8).optional(),
+  files: z.array(z.string().trim().min(1).max(512).refine(candidateFile)).min(1).max(8).optional(),
 }).strict()
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -56,6 +58,29 @@ function addressedRequest(agent: Agent, message: UserMessage) {
   } catch { /* A plain routing notice is not an assignment. */ }
 }
 
+/** Rebase recorded files after a directory change, before any path or excerpt leaves the execution world. */
+async function evidenceScope(ctx: Context, cwd: string | undefined, run: AdvisorTurn, signal: AbortSignal, requested?: string[]) {
+  const candidates = requested ?? [...run.files]
+  const accepted = new Map<string, string>()
+  const fs = ctx.get('fs')
+  if (candidates.length && cwd && fs) {
+    const root = await fs.resolve(cwd, { signal })
+    const verified = new Set<string>()
+    for (const file of candidates) {
+      if (!await scopedTarget(fs, root, cwd, file, signal, verified)) continue
+      const absolute = resolve(cwd, file)
+      accepted.set(absolute, relative(cwd, absolute))
+    }
+  }
+  const complete = accepted.size === candidates.length
+  if (requested && !complete) throw new Error('Advisor scope requires distinct, non-sensitive files inside this workspace or its registered Git worktrees.')
+  const changes = run.changes.flatMap(change => {
+    const file = accepted.get(change.file)
+    return file ? [{ ...change, file }] : []
+  })
+  return { complete, files: [...accepted.values()], changes }
+}
+
 export function apply(ctx: Context, config: AdvisorConfig) {
   ctx.inject(['settings'], child => { child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)) })
   const runs = new Map<Agent, AdvisorTurn>()
@@ -72,14 +97,24 @@ export function apply(ctx: Context, config: AdvisorConfig) {
   }
   function request(agent: Agent, run: AdvisorTurn, reason: Reason, signal: AbortSignal, input?: z.infer<typeof Question>) {
     if (!current(agent, run) || run.cancel || run.metrics.calls >= 2 || signal.aborted) return Promise.resolve('')
-    run.metrics.calls++
     const cancel = run.cancel = new AbortController()
     const lifetime = AbortSignal.any([signal, cancel.signal])
-    const active = () => !lifetime.aborted && current(agent, run)
+    const directory = ctx.get('workingDirectory')
+    const cwd = directory?.get(agent.session)
+    const active = () => !lifetime.aborted && current(agent, run) && directory?.get(agent.session) === cwd
     const work = (async () => {
-      const eligible = run.canHandoff(reason) && !planning(agent)
-      const scope = input?.files ?? [...run.files]
+      let scope
+      try {
+        scope = await evidenceScope(ctx, cwd, run, lifetime, input?.files)
+      } catch (error) {
+        if (!active()) return ''
+        if (error instanceof Error && error.name === 'FsError') return '无法确认当前工作目录，已跳过咨询。'
+        throw error
+      }
+      if (!active()) return ''
+      const eligible = scope.complete && run.canHandoff(reason) && !planning(agent)
       const question = input && brief(input)
+      run.metrics.calls++
       const reply = await consult(ctx.llm, run, reason, eligible, scope, lifetime, question)
       if (!active()) return ''
       if (!reply) return '指导模型未提供可用建议；继续按原要求处理，不要自动重试咨询。'
@@ -89,9 +124,9 @@ export function apply(ctx: Context, config: AdvisorConfig) {
         return advice
       }
       run.handedOff = true
-      const result = await handoff(ctx, agent, run.advisor, { files: scope, request: run.request,
+      const result = await handoff(ctx, agent, run.advisor, { files: scope.files, request: run.request,
         advice: excerpt(reply.advice, 2400), ...question, failure: run.failure, previousAdvice: run.previousAdvice,
-        attempts: run.changes.filter(change => scope.includes(change.file)).map(({ file, after }) => ({ file, after: after.slice(0, 240) })) },
+        attempts: scope.changes.map(({ file, after }) => ({ file, after: after.slice(0, 240) })) },
         run.metrics, lifetime, () => active() && !planning(agent))
       if (run.metrics.handoffs) run.invalidateChecks()
       else if (active() && result.completed) run.advised(reason, reply.advice)
@@ -133,7 +168,7 @@ export function apply(ctx: Context, config: AdvisorConfig) {
     if (!run.request) return
     if ((event.type === 'job/registered' || event.type === 'job/settled') && event.data.owner !== session.id) return
     if (event.type === 'assistant/message' || event.type === 'assistant/attempt') countEvent(run.metrics.executor, event)
-    run.observe(event)
+    run.observe(event, event.type === 'tool/call' ? ctx.get('workingDirectory')?.get(session) : undefined)
   })
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
     if (message.source.kind === 'user' || message.source.kind === 'dsh-superagent' && message.source.form === 'relay') {

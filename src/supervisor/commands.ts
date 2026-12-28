@@ -1,0 +1,70 @@
+import { key } from '../core/ids.ts'
+
+// Inspect only command positions. Do not expand variables, evaluate shell code, or expose the command to a model.
+const WORD = /(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s;&|"'\\])+|[;&|\n]/g
+const PYTHON = /^(?:python[\d.]*|py|\$\{?(?:py|python[\d]*|py_?bin|python_?(?:bin|exe)|venv_python)\}?)$/i
+const RUNNER = /^(?:pytest|unittest|vitest|jest)(?:\.exe)?$/i
+const GIT_CHANGE = /^(?:commit|merge|push|pull|rebase|cherry-pick)$/
+const HEREDOC = /<<-?\s*['"]?(\w+)['"]?[^\n]*\n([\s\S]*?)\n[\t ]*\1(?=\s|$)/g
+const PYTEST_CHILD = /^\s*(?:\w+\s*=\s*)?subprocess\.(?:run|Popen|call|check_call|check_output)\(\s*\[\s*(?:[^\],\n]+,\s*['"]-m['"]\s*,\s*)?['"]pytest['"]/m
+
+function runner(words: string[]) {
+  const program = words[0]!.split(/[\\/]/).at(-1)!
+  if (RUNNER.test(program)) return [program, ...words.slice(1)]
+  if (PYTHON.test(program) && words[1] === '-m' && RUNNER.test(words[2] ?? '')) return words.slice(2)
+  if ((program === 'node' && words[1] === '--test') || (['go', 'cargo'].includes(program) && words[1] === 'test')) return words
+  if (['npm', 'pnpm', 'yarn', 'bun'].includes(program) && words[words[1] === 'run' ? 2 : 1] === 'test') return words
+}
+
+/** Stable identities retain test arguments, cwd and loop targets, not incidental setup or trailing Git checks. */
+export function shellSignals(command: string, workdir: string) {
+  let milestone: string | undefined, risk = false, dir = workdir, loop = ''
+  const checks: string[] = []
+  // Here-doc examples and script text are not shell commands. Recognize a direct Python subprocess test separately.
+  if (command.includes('<<')) command = command.replace(HEREDOC, (_all, _delimiter, body: string, offset: number) => {
+    const line = command.slice(command.lastIndexOf('\n', offset) + 1, offset).trim()
+    if (/(?:^|\s)(?:[\w./-]+\/)?python[\d.]*\s+-?$/.test(line) && PYTEST_CHILD.test(body)) checks.push(key(dir, body))
+    return ''
+  })
+  let words: string[] = [], comment = false
+  function inspect() {
+    let start = 0
+    while (start < words.length) {
+      const word = words[start]!
+      if (/^[A-Za-z_]\w*=/.test(word) || /^(?:env|exec|then|do|if|time)$/.test(word)) start++
+      else if ((word === 'uv' || word === 'poetry') && words[start + 1] === 'run' || word === 'pnpm' && words[start + 1] === 'exec') start += 2
+      else if (word === 'npx') start++
+      else break
+    }
+    if (start >= words.length) return
+    const argv = start ? words.slice(start) : words
+    const program = argv[0]!
+    if (program === 'cd') dir = key(dir, ...argv)
+    if (program === 'for') loop = key(...argv)
+    if (program === 'done') loop = ''
+    const test = runner(argv)
+    if (test) checks.push(key(dir, loop, ...test))
+    if (program === 'git') {
+      let pos = 1
+      while (argv[pos] === '-C' || argv[pos] === '-c') pos += 2
+      const op = argv[pos] ?? ''
+      if (GIT_CHANGE.test(op) && !argv.includes('--dry-run')) {
+        milestone = `git:${op}`
+        if (op === 'merge' || op === 'push' || op === 'rebase') risk = true
+      } else if (op === 'diff' && argv.includes('--check')) milestone = 'git:diff-check'
+    }
+    if (/^(?:psql|mysql|sqlite3|pg_isready|alembic)$/.test(program)) milestone = 'database'
+    if (/^(?:docker|kubectl)$/.test(program) && /^(?:get|inspect|describe|ps|rollout)$/.test(argv[1] ?? '')) milestone = 'environment'
+  }
+  for (const match of command.replace(/\\\r?\n/g, ' ').matchAll(WORD)) {
+    const token = match[0]
+    if (token === '\n') comment = false
+    if (comment) continue
+    if (token.startsWith('#')) { comment = true; continue }
+    if (/^[;&|\n]$/.test(token)) {
+      if (words.length) { inspect(); words = [] }
+    } else words.push(token.replace(/^(["'])(.*)\1$/, '$2'))
+  }
+  if (words.length) inspect()
+  return { test: checks.length ? key(...checks) : undefined, milestone, risk }
+}

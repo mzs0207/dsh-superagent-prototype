@@ -8,7 +8,7 @@ import type { OptimizationLedger } from '../app/optimization.ts'
 import { Advisor } from './judge.ts'
 import { StreamWatch, STALLED } from './stream.ts'
 import type { SupervisorConfig } from './index.ts'
-import { RepairTurn, repairInput, type RepairContext, type RepairJobEvent, type SupervisorEvent } from './repair.ts'
+import { RepairTurn, repairInput, type RepairContext, type RepairJobEvent, type RepairJobs, type SupervisorEvent } from './repair.ts'
 import { RepairEffort } from './repair-effort.ts'
 import type { Store } from '../app/store.ts'
 
@@ -65,7 +65,7 @@ class SummaryGuard {
 interface State {
   worker?: string
   prior?: RepairContext
-  testJobs: Set<string>
+  jobs: RepairJobs
   guard: SummaryGuard
   run?: RepairTurn
   effort?: RepairEffort
@@ -102,7 +102,7 @@ export function installConvergence(ctx: Context, store: Store, ledger: Optimizat
         // Ticket membership controls relay attribution, not whether this session is supervised.
         const ticket = ticketOfSession(agent.id)
         const worker = ticket && store.tickets.get(ticket) ? ticket : undefined
-        state = { worker, testJobs: new Set(), guard: new SummaryGuard() }
+        state = { worker, jobs: new Map(), guard: new SummaryGuard() }
         states.set(agent, state)
       }
       state.run = new RepairTurn(event.time, event.data.turn, state.prior)
@@ -115,7 +115,7 @@ export function installConvergence(ctx: Context, store: Store, ledger: Optimizat
     const { run, effort } = state
     if (event.type === 'compaction/start' || event.type === 'compaction/end') return state.guard.observe(event, run)
     if (event.type === 'job/registered' || event.type === 'job/settled') {
-      if (event.data.owner !== session.id || !RepairTurn.failedJob(state.testJobs, event, run)) return
+      if (event.data.owner !== session.id || RepairTurn.observeJob(state.jobs, event, run)?.outcome !== 'failed') return
       // DSH records settlement before publishing the notice that wakes an idle owner.
       if (!run) { state.prior = 'failed-test'; return }
       run.failedCheck()

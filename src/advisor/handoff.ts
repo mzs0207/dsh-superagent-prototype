@@ -1,6 +1,5 @@
 /** A fresh native activation works synchronously for its caller, never as a durable model change. */
 import { randomUUID } from 'node:crypto'
-import { relative } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -9,7 +8,8 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { appendDelegatedPolicyOverrides, applyChildComposition, captureDelegatedPolicyOverrides, childSessionMeta,
   finalAssistantOutput, resolveChildAgentOptions, resolveChildDepth, SUBAGENT_DESCRIPTOR_VERSION,
   type SubagentResult } from '@deepseek-ai/dsh-subagent'
-import { sensitive, type Question } from './evidence.ts'
+import type { Question } from './evidence.ts'
+import { candidateFile, scopedTarget } from './paths.ts'
 import { countEvent, type AdvisorMetrics } from './usage.ts'
 import type { Route } from './index.ts'
 
@@ -53,7 +53,7 @@ export async function handoff(ctx: Context, parent: Agent, advisor: Route, task:
         if (args && typeof args === 'object' && 'path' in args && args.path !== '.') return DENIED
       } else {
         const file = filePath(args)
-        if (!file || sensitive.test(file) || (task.files.length && !task.files.includes(file))) return DENIED
+        if (!file || !candidateFile(file) || (task.files.length && !task.files.includes(file))) return DENIED
       }
       return ctx.tools.checkGuards({ ...exec, agent: parent })
     })
@@ -63,8 +63,8 @@ export async function handoff(ctx: Context, parent: Agent, advisor: Route, task:
       if (exec.name === 'glob') return next()
       const file = filePath(exec.arguments)
       if (!file || !allowed.includes(exec.name)) return { kind: 'deny', reason: DENIED }
-      const target = await fs.resolve(file, { cwd, signal: exec.signal })
-      if (!fs.contains(root, target) || sensitive.test(relative(cwd, fs.processPath(target)))) return { kind: 'deny', reason: DENIED }
+      const target = await scopedTarget(fs, root, cwd, file, exec.signal)
+      if (!target || !permitted()) return { kind: 'deny', reason: DENIED }
       if (exec.name === 'edit' && !seen.has(file)) return { kind: 'deny', reason: 'Read this file before editing it.' }
       if (exec.name === 'write' && await fs.stat(target, exec.signal)) return { kind: 'deny', reason: 'Use edit for existing files.' }
       return next()
