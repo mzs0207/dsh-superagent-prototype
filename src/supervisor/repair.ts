@@ -10,7 +10,9 @@ const FULL_SUITE = /(?:全量|全部|完整|整套|全服务)(?:回归|单元)?�
 const HTTP_PATH = /(?:https?:\/\/[^\s/]+)?\/[a-zA-Z0-9_./:{}%~-]+/g
 // Negate the action, not a symptom such as “不生效，请修复”.
 const READ_ONLY = /只(?:需|要)?(?:查|看|分析|排查|定位|读)|(?:不(?:要|用|必|许|准|允许|需要|得|想)?|别|禁止|无需)(?:\s*(?:现在|此时|此刻|暂时|马上|立即|立刻|急着|就|再|去|帮我|实际|直接|自动|擅自|尝试|进行|做|作|任何|对代码)){0,3}\s*(?:修改|改代码|改动|修复|动代码|兼容|适配|(?:新增|增加|添加|加)别名)|\b(?:read[ -]only|diagnose only|(?:do not|don't) (?:fix|edit|modify|adapt|add))\b/i
-const COMPLEX = /生产(?:库|环境|数据|上)|上线|发布到|部署|权限|授权|鉴权|认证|支付|结算|并发|事务|迁移|跨(?:库|服务|模块)|重构|架构|安全|表结构|数据修复|批量|\b(?:prod(?:uction)?|deploy|migrat\w*|schema|auth\w*(?!\s*:)|security|payment|concurren\w*|refactor\w*|cross.service)\b/i
+// A complex design can warrant a plan without making every later edit a sensitive change.
+const REVIEW_RISK = /生产(?:库|环境|数据|上)|上线|发布到|部署|权限|授权|鉴权|认证|支付|结算|资金|并发|事务|迁移|跨库|安全|表结构|数据修复|\b(?:prod(?:uction)?|deploy|migrat\w*|schema|auth\w*(?!\s*:)|security|permissions?|payments?|transactions?|concurren\w*)\b/i
+const COMPLEX = /跨(?:服务|模块)|重构|架构|批量|\b(?:refactor\w*|cross.service|architecture)\b/i
 const FOLLOW_UP = /这个|该问题|此问题|上面|上述|\b(?:it|this|that)\b|^(?:请|帮我)?修复(?:一下)?[。！!]?$/i
 const LOCAL = /(?:[一1]行|只改|仅改|局部|单个函数|就改|\bone.line\b|\btypo\b|\b\w+\(\))/i
 const DIAGNOSIS = /根因(?:是|在|已|：|:)|已(?:经)?定位|原因是|建议修复|(?:缺少|漏了|少了|未过滤|没有过滤|没把).{0,16}(?:`|条件|字段|校验)|root cause (?:is|was|confirmed)|root cause:/i
@@ -19,6 +21,12 @@ const CHECK = /(?:^|[\n;&|])\s*(?:(?:uv run|poetry run|pnpm exec|npx)\s+)?(?:[\w
 // Recognize both count-first summaries and line-leading test statuses. A zero count proves neither failure nor success.
 const FAILED = /\b[1-9]\d* (?:failed|failures?|errors?)\b|(?:exit code|exit status)[: ]+[1-9]|^[^\w\r\n]*(?:not ok\b|fail(?:ed)?\b(?![ \t:=]*0\b))/im
 const PASSED = /\b[1-9]\d* (?:passed|tests? successful)\b|^ok\s+\S+|^[^\w\r\n]*pass(?:ed)?\b(?![ \t:=]*0\b)/im
+
+export function checkOutcome(output: string, error: boolean) {
+  if (error || FAILED.test(output)) return 'failed'
+  if (/still running|moved to background/i.test(output)) return 'pending'
+  return PASSED.test(output) ? 'passed' : 'unconfirmed'
+}
 
 export interface RepairMetrics {
   steps: number
@@ -69,7 +77,7 @@ interface Action {
   activity: string
   edit?: string
   query?: string
-  test?: boolean
+  test?: string
   jobWait?: boolean
   diagnosis?: boolean
   risk?: boolean
@@ -82,7 +90,7 @@ function action(name: string, raw: string, start: number): Action | undefined {
   if (name === 'edit' || name === 'write') {
     const file = String(args.file_path ?? '')
     return { start, activity: `修改:${actionArea(file)}`, edit: key(file),
-      risk: /(?:^|\/)(?:alembic|migrations?|security|auth)(?:\/|\.)/i.test(file) || file.endsWith('.sql') }
+      risk: /(?:^|[\\/])(?:alembic|migrations?|security|auth|permissions?|payments?|billing|transactions?)(?:[\\/._-]|$)/i.test(file) || file.endsWith('.sql') }
   }
   if (name === 'remote_ops_resource_write' || (name === 'remote_ops_resource_sql' && args.mode !== 'read'))
     return { start, activity: '远程写入:业务资源', risk: true }
@@ -98,7 +106,7 @@ function action(name: string, raw: string, start: number): Action | undefined {
       let category = '测试范围未定'
       if (targeted) category = '定向测试'
       else if (/(?:^|\s)(?:\S+\/)?tests?\/?(?=\s|$)|\b(?:npm|pnpm|yarn) test\s*$/.test(command)) category = '整目录测试'
-      return { start, activity: `${category}:${area}`, test: true }
+      return { start, activity: `${category}:${area}`, test: key(command) }
     }
     if (/(?:^|[;&|\n])\s*(?:rg|grep|cat|head|tail|find|ls|sed -n|git (?:show|diff|log|status|merge-base))(?=\s|$)/.test(command))
       return { start, activity: `检索:${area}`, query: key(name, command) }
@@ -130,6 +138,8 @@ export class RepairTurn {
   private local = false
   private localSteps = 0
   private risk = false
+  reviewRisk = false
+  needsPlan = false
   private lastProgress: number
   private waiting?: { since: number } & Partial<Record<WaitMetric, { since: number; ids: Set<string> }>>
   private lastCheckEnd = 0
@@ -173,7 +183,9 @@ export class RepairTurn {
     const prose = request.replace(HTTP_PATH, ' ')
     this.readOnly ||= READ_ONLY.test(request)
     this.fullSuite ||= FULL_SUITE.test(prose)
-    this.risk ||= uncertain || COMPLEX.test(prose) || prior === 'risk' || prior === 'failed-test'
+    this.reviewRisk = REVIEW_RISK.test(prose)
+    this.needsPlan = this.reviewRisk || COMPLEX.test(prose)
+    this.risk ||= uncertain || this.needsPlan || prior === 'risk' || prior === 'failed-test'
     this.local = LOCAL.test(prose) || DIAGNOSIS.test(prose) || prior === 'diagnosed'
     const goal = summarizeGoal(prose)
     if (this.checked || (this.inputs > 1 && goal && goal !== this.goal)) {
@@ -244,6 +256,8 @@ export class RepairTurn {
     this.diagnosed = true
   }
 
+  testTarget(callId: string) { return this.pending.get(callId)?.test }
+
   /** Registration belongs to a tool call; settlement can occur with no open turn. */
   static failedJob(jobs: Set<string>, event: RepairJobEvent, run?: RepairTurn): boolean {
     if (event.type === 'job/registered') {
@@ -313,9 +327,10 @@ export class RepairTurn {
       // A wait can time out or be interrupted before the job itself settles.
       if (item.jobWait) this.endWait('jobOutputWaitMs', message.toolCallId, time)
       const result = item.test ? text(message.content) : ''
-      const failed = message.isError || (item.test && FAILED.test(result))
-      const pending = item.test && /still running|moved to background/i.test(result)
-      const passed = item.test && !pending && !failed && PASSED.test(result)
+      const check = item.test ? checkOutcome(result, !!message.isError) : undefined
+      const failed = message.isError || check === 'failed'
+      const pending = check === 'pending'
+      const passed = check === 'passed'
       let outcome = '成功'
       if (failed) outcome = '失败'
       else if (pending) outcome = '后台执行'
@@ -335,7 +350,8 @@ export class RepairTurn {
         if (this.queries.size < 128) this.queries.add(item.query)
       }
       if (item.risk || message.isError) this.risk = true
-      if (item.test) {
+      if (item.risk && !message.isError) this.reviewRisk = true
+      if (item.test && check) {
         this.metrics.checks++
         this.metrics.verificationMs += Math.max(0, time - Math.max(item.start, this.lastCheckEnd))
         this.lastCheckEnd = time
@@ -354,6 +370,7 @@ export class RepairTurn {
             this.trigger = 'verified'
           }
         }
+        return { target: item.test, outcome: check, output: result } as const
       }
       if (message.isError) return
       if (item.edit) {
@@ -368,6 +385,7 @@ export class RepairTurn {
         this.revision++
         if (this.advisedEffort !== 'original') this.advisedEffort = undefined
         this.trigger = undefined
+        return 'edited' as const
       }
     }
     if (event.type !== 'step/end') return

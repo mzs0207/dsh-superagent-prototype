@@ -8,6 +8,7 @@ import type { HealthEntry } from '../infra/health.ts'
 import type { Store } from './store.ts'
 import type { EffectKind } from './effects.ts'
 import type { RepairMetrics } from '../supervisor/repair.ts'
+import type { AdvisorMetrics, AdvisorObservation } from '../advisor/usage.ts'
 
 declare const __SUPERAGENT_VERSION__: string
 declare const __SUPERAGENT_BUILD__: string
@@ -39,6 +40,7 @@ export interface OptimizationRecord {
   id: string; at: string; kind: string; component: string; status: string; reason?: string; ticket?: string; assignment?: string; durationMs?: number
   episode?: string
   repair?: RepairMetrics
+  advisor?: AdvisorMetrics
   versions: { version: string; build: string; settings: number; prompts: number; workerModel: string; evalModel: string }
   verification?: { reproduction: boolean; tests: boolean; testWorktree: boolean; live: boolean; published: boolean; resolved: boolean }
   errors?: FailureDiagnostic[]
@@ -55,13 +57,20 @@ export interface OptimizationPage<T> { items: T[]; next_offset: number | null; s
 export interface OptimizationGroup {
   kind: string; component: string; status: string; reason: string | null; count: number; averageDurationMs: number | null; maxDurationMs: number | null
 }
+interface AdvisorSummary {
+  turns: number; completed: number; independentCompleted: number; independentCompletionRate: number | null
+  calls: number; guidance: number; reviews: number; handoffs: number
+  guidedChecks: number; guidedPassRate: number | null
+  passed: number; failed: number; unconfirmed: number; durationMs: number
+  executorTokens: number; advisorTokens: number; executorMissing: number; advisorMissing: number
+}
 export interface OptimizationReport {
   since: string; until: string; recordingSince: string | undefined
   /** Verified observations older than this are deleted. */
   retentionDays: number
   /** Recorded lessons are never deleted; this states it so no consumer mistakes `retentionDays` for their lifetime. */
   lessonRetention: 'indefinite'
-  groups: OptimizationGroup[]; caveats: string[]
+  groups: OptimizationGroup[]; advisor: AdvisorSummary; caveats: string[]
 }
 const elapsed = (start: string, end: string) => Math.max(0, Date.parse(end) - Date.parse(start))
 const ERROR_NAMES: Readonly<Record<string, true>> = {
@@ -169,6 +178,12 @@ export class OptimizationLedger {
       kind: 'repair-turn', component: ticketId ? 'worker' : 'conversation', status, durationMs: Math.max(0, end - start),
       ...(ticketId ? { ticket: key(ticketId) } : {}), repair }))
   }
+  /** Separate from repair-turn: neither optional plugin depends on the other. */
+  advisorTurn({ sessionId, turn, start, end, status, metrics }: AdvisorObservation, ticketId?: string): void {
+    this.observe(() => this.insert({ id: key('advisor-turn', sessionId, String(turn), String(start)), at: new Date(end).toISOString(),
+      kind: 'advisor-turn', component: ticketId ? 'worker' : 'conversation', status, durationMs: Math.max(0, end - start),
+      ...(ticketId ? { ticket: key(ticketId) } : {}), advisor: metrics }))
+  }
   workerRetry(ticketId: string, assignmentId: string, error: unknown, id: string): void {
     this.observe(() => { this.insert({ id: key('worker-retry', id), at: new Date(this.now()).toISOString(), kind: 'worker-retry',
       component: 'execution', status: 'scheduled', ticket: key(ticketId), assignment: key(assignmentId), ...optimizationFailure(error) }) })
@@ -255,12 +270,30 @@ export class OptimizationLedger {
       value ->> '$.status' AS status, value ->> '$.reason' AS reason, COUNT(*) AS count,
       AVG(value ->> '$.durationMs') AS averageDurationMs, MAX(value ->> '$.durationMs') AS maxDurationMs
       FROM optimization_record WHERE at >= ? AND at <= ? GROUP BY kind, component, status, reason ORDER BY count DESC, kind, component, status, reason`).all(since, until) as unknown as OptimizationGroup[]
+    // A review of an already green check and an expert doing the repair are not evidence that guidance worked.
+    const advisor = this.store.db.prepare(`WITH turns AS (
+        SELECT value ->> '$.status' = 'completed' AS done, value ->> '$.durationMs' AS elapsed,
+          value ->> '$.advisor.calls' AS calls, value ->> '$.advisor.verification' AS result,
+          value ->> '$.advisor.afterGuidance' AND NOT (value ->> '$.advisor.handoffs') AS guided,
+          value -> '$.advisor' AS m
+        FROM optimization_record WHERE at >= ? AND at <= ? AND value ->> '$.kind' = 'advisor-turn')
+      SELECT COUNT(*) AS turns, TOTAL(done) AS completed, TOTAL(done AND calls = 0) AS independentCompleted,
+        AVG(calls = 0) FILTER (WHERE done) AS independentCompletionRate, TOTAL(elapsed) AS durationMs,
+        TOTAL(calls) AS calls, TOTAL(m ->> '$.guidance') AS guidance, TOTAL(m ->> '$.reviews') AS reviews,
+        TOTAL(m ->> '$.handoffs') AS handoffs, TOTAL(result = 'passed') AS passed, TOTAL(result = 'failed') AS failed,
+        TOTAL(result = 'unconfirmed') AS unconfirmed, COUNT(*) FILTER (WHERE guided AND result <> 'unconfirmed') AS guidedChecks,
+        AVG(result = 'passed') FILTER (WHERE guided AND result <> 'unconfirmed') AS guidedPassRate,
+        TOTAL(m ->> '$.executor.tokens') AS executorTokens, TOTAL(m ->> '$.advisor.tokens') AS advisorTokens,
+        TOTAL(m ->> '$.executor.missing') AS executorMissing, TOTAL(m ->> '$.advisor.missing') AS advisorMissing
+      FROM turns`).get(since, until) as unknown as AdvisorSummary
     return { since, until, recordingSince: this.store.get(KV.optimization.startedAt), retentionDays: 90,
-      lessonRetention: 'indefinite', groups,
+      lessonRetention: 'indefinite', groups, advisor,
       caveats: ['Only events observed since recording began; no historical backfill.', 'Durations include waiting; not model time or token cost.',
         'Ready/completed is not proof of deployment or verification.', 'Explicit retries may originate in the panel, a human follow-up or the main agent; they do not prove human intervention.',
         'Human inputs and resumed tickets are separate observations, not a count of distinct people.',
         'Model fingerprints describe observed settings, not confirmed provider usage.',
+        'Advisor rates are zero-call share of completed turns and observed post-guidance check pass rate without handoff. Null means no samples.',
+        'Token totals include reported cache usage; missing counts identify calls without usage. They are not costs or estimated savings.',
         'Retention differs: observations expire after ninety days, recorded lessons persist until removed.'] }
   }
   lessons(query: OptimizationQuery = {}): OptimizationPage<OptimizationLesson> {

@@ -32,6 +32,36 @@ it('keeps failure, manual recovery and completion evidence without copying task 
   expect(items.filter(row => row.kind === 'ticket-ended')).toHaveLength(1)
 })
 
+it('summarizes eligible advisor turns without confusing reviews, handoffs and successful verification', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('advisor', 'private instructions'))
+  const start = Date.now() - 2_000
+  const record = (turn: number, calls: number, guidance: number, reviews: number, handoffs: number,
+    verification: 'passed' | 'failed' | 'unconfirmed', afterGuidance = false) => {
+    h.ctx.emit('dsh-superagent/advisor-turn', { sessionId: turn === 1 ? sessionId : 'private-conversation', turn,
+      start, end: start + 100, status: turn === 6 ? 'aborted' : 'completed',
+      metrics: { calls, guidance, reviews, handoffs, verification, afterGuidance,
+        executor: { tokens: 12, missing: 0 }, advisor: { tokens: calls * 10, missing: turn === 3 ? 1 : 0 } } })
+  }
+  record(1, 0, 0, 0, 0, 'passed')
+  record(1, 0, 0, 0, 0, 'passed')
+  record(2, 1, 1, 0, 0, 'passed', true)
+  record(3, 1, 1, 0, 0, 'failed', true)
+  record(4, 2, 1, 0, 1, 'passed', true)
+  record(5, 1, 0, 1, 0, 'passed')
+  record(6, 0, 0, 0, 0, 'unconfirmed')
+  const row = h.runtime.optimization.records().items.find(item => item.kind === 'advisor-turn' && item.component === 'worker')
+  expect(row).toMatchObject({ durationMs: 100, advisor: { calls: 0, verification: 'passed' } })
+  expect(row?.ticket).toBe(h.runtime.optimization.records().items.find(item => item.kind === 'ticket-created')?.ticket)
+  expect(JSON.stringify(row)).not.toContain(ticket.id)
+  const summary = (await h.api('GET', 'optimization')).body.advisor
+  expect(summary).toMatchObject({ turns: 6, completed: 5, independentCompleted: 1, independentCompletionRate: 0.2,
+    calls: 5, guidance: 3, reviews: 1, handoffs: 1, guidedChecks: 2, guidedPassRate: 0.5,
+    passed: 4, failed: 1, unconfirmed: 1, executorTokens: 72, advisorTokens: 50, advisorMissing: 1, durationMs: 600 })
+  expect(JSON.stringify(summary)).not.toContain('private')
+  expect(h.runtime.optimization.summary({ until: new Date(start - 1).toISOString() }).advisor)
+    .toMatchObject({ turns: 0, independentCompletionRate: null, guidedPassRate: null })
+})
+
 it('deduplicates assignment starts and discards evidence from rolled-back commands', async () => {
   const { ticket } = await h.acceptedTicket(feishu('optimization2', 'Fix a regression'))
   const assignment = ticket.assignments[0]!

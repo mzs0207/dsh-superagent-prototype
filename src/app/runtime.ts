@@ -367,6 +367,11 @@ export class Runtime extends Service implements SourceHost {
   private async initialize(): Promise<void> {
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
     this.disposers.push(registerHttp(this.ctx, this.httpHost()))
+    const stopAdvisorRecords = this.ctx.on('dsh-superagent/advisor-turn', observation => {
+      const id = ticketOfSession(observation.sessionId)
+      this.optimization.advisorTurn(observation, id && this.store.tickets.get(id) ? id : undefined)
+    })
+    this.disposers.push(() => { stopAdvisorRecords() })
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return

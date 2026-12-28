@@ -19,7 +19,7 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-async function setup(answer = guide, options = { advisor: expert }) {
+async function setup(answer: string | string[] = guide, options = { advisor: expert }) {
   const ctx = new Context()
   contexts.push(ctx)
   new SystemPrompt(ctx, SystemPrompt.Config({}))
@@ -42,6 +42,7 @@ async function setup(answer = guide, options = { advisor: expert }) {
           session.append('step/start', { turn: 1, step: 1 })
           work = childRun(child).then(result => {
             session.append('assistant/message', { turn: 1, step: 1, stream: [],
+              usage: { inputTokens: 10, outputTokens: 4, cacheReadTokens: 7, reasoningTokens: 2 },
               message: createAssistantMessage({ content: [...result.output], source: expert }) }, { surfaceOp: 'append' })
             session.append('step/end', { turn: 1, step: 1 })
             session.append('turn/end', { turn: 1, reason: result.stopReason === 'completed' ? { kind: 'completed' } :
@@ -61,7 +62,9 @@ async function setup(answer = guide, options = { advisor: expert }) {
   class Adapter extends LlmAdapter {
     async *stream(request: GenerateOptions): AsyncGenerator<StreamChunk> {
       calls.push(request)
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: answer } }
+      const text = typeof answer === 'string' ? answer : answer[calls.length - 1]!
+      yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+      yield { type: 'usage', usage: { inputTokens: 4, outputTokens: 3, cacheWriteTokens: 8, totalTokens: 15 } }
       yield { type: 'finish', reason: { kind: 'stop' } }
     }
   }
@@ -130,10 +133,10 @@ async function setup(answer = guide, options = { advisor: expert }) {
         ...(typeof failure === 'object' ? { error: failure } : {}) })
       emit('step/end', { turn: 1, step })
     }
-    async function ask(question = '该如何处理空输入？', files?: string[]) {
+    async function ask(question = '该如何处理空输入？', files?: string[], brief?: { tried: string; ruledOut: string }) {
       const set = await tools.resolve({ agent, signal, modelSelection: route })
       try {
-        return await tools.executable('ask_advisor', agent, set)?.execute({ question, files }, { agent, signal, toolSet: set } as ToolRunContext)
+        return await tools.executable('ask_advisor', agent, set)?.execute({ question, files, ...brief }, { agent, signal, toolSet: set } as ToolRunContext)
       } finally { set.dispose() }
     }
     const edit = (file_path = 'src/parse.ts') => tool('edit', { file_path, old_string: 'return x', new_string: 'return x.trim()' })
@@ -204,6 +207,149 @@ it('recognizes a manual Worker assignment without forwarding unrelated ticket co
   expect(JSON.stringify(calls[0]!.messages)).not.toContain('private')
 })
 
+const plan = JSON.stringify({ goal: '保留解析行为', files: ['src/parse.ts'], steps: ['拆出校验', '复用解析器'],
+  constraints: ['不改变返回值'], checks: ['空输入仍返回空串'] })
+
+it('gives a scoped plan without treating its file suggestions as permissions', async () => {
+  const { driver, calls, activations } = await setup(plan)
+  const d = driver()
+  const note = await d.start('重构解析器')
+  for (const part of ['保留解析行为', 'src/parse.ts', '拆出校验', '复用解析器', '不改变返回值', '空输入仍返回空串'])
+    expect(note).toContain(part)
+  d.edit(); d.edit('tests/parse.spec.ts'); d.check('1 passed'); await d.next()
+  expect(calls).toHaveLength(1)
+  expect(activations).toHaveLength(0)
+})
+
+it('rejects incomplete or actionable instructions in a planning response', async () => {
+  const { driver, activations } = await setup(takeover)
+  const note = await driver().start('重构解析器')
+  expect(note).toContain('未提供可用建议')
+  expect(note).not.toContain('修正空输入分支')
+  expect(activations).toHaveLength(0)
+})
+
+it('does not review a routine edit and its tests after local recovery, but reviews sensitive files', async () => {
+  const { driver, calls } = await setup()
+  const d = driver()
+  await d.start(); d.edit(); d.edit('tests/parse.spec.ts')
+  d.check('1 failed'); await d.next(); d.edit(); d.check('1 passed'); await d.next()
+  expect(calls).toHaveLength(0)
+  d.edit('src/auth/claims.ts'); d.check('1 passed'); await d.next()
+  expect(calls).toHaveLength(1)
+  const input = calls[0]!.messages[0]!.content[0]!
+  if (input.type !== 'text') throw new Error('Expected advisor evidence')
+  expect(JSON.parse(input.text)).toMatchObject({ reason: 'review', allowHandoff: false })
+})
+
+it('keeps distinct failures or test targets local, resets a streak on success, and condenses long output', async () => {
+  const { driver, calls, activations } = await setup()
+  const d = driver()
+  await d.start(); d.edit()
+  const log = (name: string, ms: number) => `${'PASS OK\n'.repeat(300)}FAIL parse > ${name} (${ms} ms)\nAssertionError: invalid result\nExpected: 17\nReceived: 42\n  at src/parse.ts:8:2\nAPI_TOKEN=hidden\n1 failed`
+  d.check(log('blank', 3)); await d.next()
+  d.check(log('tabs', 4)); await d.next()
+  d.tool('bash', { command: 'pnpm test other.spec.ts' }, log('tabs', 5)); await d.next()
+  d.check(log('tabs', 6)); await d.next()
+  d.check('1 passed'); await d.next(); d.check(log('tabs', 7)); await d.next()
+  expect(calls).toHaveLength(0)
+  d.check(log('tabs', 548)); await d.next()
+  expect(calls).toHaveLength(1)
+  const input = JSON.stringify(calls[0]!.messages)
+  expect(input).toContain('Expected: 17')
+  expect(input).toContain('src/parse.ts:8')
+  expect(input).not.toMatch(/hidden|PASS OK/)
+  expect(activations).toHaveLength(0)
+})
+
+it.each(['sh: vitest: command not found', 'spawn pytest ENOENT', "ModuleNotFoundError: No module named 'pytest'",
+  'Permission denied', 'approval rejected'])('does not escalate a blocked check: %s', async diagnostic => {
+  const { driver, calls, activations } = await setup(takeover)
+  const d = driver()
+  await d.start(); d.edit()
+  for (let retry = 0; retry < 2; retry++) {
+    d.tool('bash', { command: 'pnpm test' }, diagnostic, true, 190_000)
+    await d.next()
+  }
+  expect(calls).toHaveLength(0)
+  await d.ask()
+  expect(activations).toHaveLength(0)
+})
+
+it('uses only settled test jobs from this request and does not count a replay twice', async () => {
+  const { driver, calls } = await setup()
+  const d = driver()
+  await d.start(); d.edit()
+  function fail(id: string) {
+    const data = { owner: d.agent.id, jobId: id }
+    d.emit('tool/call', { turn: 1, step: 1, callId: id, name: 'bash', arguments: '{"command":"pnpm test"}' })
+    d.emit('job/registered', { ...data, toolCall: { callId: id } })
+    d.emit('tool/result', { turn: 1, step: 1, message: { toolCallId: id, content: [{ type: 'text', text: 'still running' }] } })
+    const result = { ...data, status: 'failed', detail: 'FAIL parse > slash' }
+    d.emit('job/settled', { ...result, owner: 'other' })
+    d.emit('job/settled', result); d.emit('job/settled', result)
+  }
+  fail('one'); await d.next()
+  expect(calls).toHaveLength(0)
+  fail('two'); await d.next()
+  expect(calls).toHaveLength(1)
+  expect(JSON.stringify(calls[0]!.messages)).toContain('FAIL parse > slash')
+})
+
+it.each(['late failure', 'early failure', 'late pass', 'recheck first', 'recheck last'] as const)(
+  'requires a current check after editing during a background test: %s', async order => {
+    const { ctx, driver, calls } = await setup()
+    const outcomes: unknown[] = []
+    ctx.on('dsh-superagent/advisor-turn', row => { outcomes.push(row.metrics) })
+    const d = driver()
+    await d.start(); d.edit('src/auth/tokenize.ts')
+    const job = { owner: d.agent.id, jobId: 'test-in-flight' }
+    d.emit('tool/call', { turn: 1, step: 1, callId: 'test', name: 'bash', arguments: '{"command":"pnpm test parse.spec.ts"}' })
+    d.emit('job/registered', { ...job, toolCall: { callId: 'test' } })
+    d.emit('tool/result', { turn: 1, step: 1, message: { toolCallId: 'test', content: [{ type: 'text', text: 'still running' }] } })
+    d.edit('src/auth/claims.ts')
+    const settle = () => d.emit('job/settled', { ...job, ...(order === 'late pass'
+      ? { status: 'completed', detail: '1 passed' } : { status: 'failed', detail: 'FAIL parse > private message' }) })
+    if (order === 'early failure') settle()
+    d.tool('bash', { command: 'pnpm test unrelated.spec.ts' }, '1 passed')
+    await d.next()
+    expect(calls).toHaveLength(0)
+    if (order === 'recheck first') d.check('1 passed')
+    if (order !== 'early failure') settle()
+    const note = await d.next()
+    if (order === 'late failure') expect(note).toContain('修改前')
+    if (order === 'recheck last') { d.check('1 passed'); await d.next() }
+    d.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    const rechecked = order.startsWith('recheck')
+    expect(outcomes).toMatchObject([{ verification: rechecked ? 'passed' : 'unconfirmed', reviews: rechecked ? 1 : 0 }])
+    expect(JSON.stringify(calls)).not.toContain('private message')
+  })
+
+it('does not credit a check started before guidance to the advisor', async () => {
+  const { ctx, driver } = await setup()
+  const outcomes: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', row => { outcomes.push(row.metrics) })
+  const d = driver()
+  await d.start(); d.edit()
+  d.emit('tool/call', { turn: 1, step: 1, callId: 'test', name: 'bash', arguments: '{"command":"pnpm test"}' })
+  await d.ask()
+  d.emit('tool/result', { turn: 1, step: 1, message: { toolCallId: 'test', content: [{ type: 'text', text: '1 passed' }] } })
+  d.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  expect(outcomes).toMatchObject([{ verification: 'passed', afterGuidance: false }])
+})
+
+it('does not turn a stale retry or a later user steer into a handoff', async () => {
+  const { driver, calls, activations } = await setup(takeover)
+  const d = driver()
+  await d.start(); d.edit(); d.check(); d.check(); d.check('1 passed'); await d.next()
+  expect(calls).toHaveLength(0)
+  d.check(); d.check(); await d.next()
+  await d.next(d.input('现在处理另一个问题'))
+  d.check(); await d.next()
+  expect(calls).toHaveLength(1)
+  expect(activations).toHaveLength(0)
+})
+
 it('reviews risky changes after verification, without granting a requested takeover for review or read-only work', async () => {
   const { driver, activations, calls } = await setup(takeover)
   const d = driver()
@@ -215,7 +361,7 @@ it('reviews risky changes after verification, without granting a requested takeo
 })
 
 it('hands one reproducible blocker to the expert, enforces file scope and returns control to the same executor', async () => {
-  const { driver, tools, calls, activations, onChild, completed } = await setup(takeover)
+  const { driver, tools, calls, activations, onChild, completed } = await setup([guide, takeover])
   const d = driver()
   const denied: boolean[] = []
   onChild(async child => {
@@ -224,9 +370,16 @@ it('hands one reproducible blocker to the expert, enforces file scope and return
     }
     return completed
   })
-  await d.start(); d.edit(); await d.next(); d.check(); await d.next()
+  const failure = '1 failed: missing empty case\nSERVICE_TOKEN=private'
+  await d.start(); d.edit(); await d.next(); d.check(failure); await d.next()
   expect(calls).toHaveLength(0)
-  d.check('1 failed: missing empty case\nSERVICE_TOKEN=private'); const note = await d.next()
+  d.check(failure); expect(await d.next()).toContain('先验证空输入')
+  expect(activations).toHaveLength(0)
+  d.edit(); d.check(failure); const note = await d.next()
+  const brief = JSON.stringify(activations[0]!.prompt)
+  expect(brief).toContain('missing empty case')
+  expect(brief).toContain('先验证空输入')
+  expect(brief).not.toContain('private')
   expect(JSON.stringify(calls[0]!.messages)).toContain('missing empty case')
   expect(JSON.stringify(calls[0]!.messages)).not.toContain('private')
   expect(denied).toEqual([true, true, false, false])
@@ -334,7 +487,13 @@ it('hands off before any parent file operation and binds the child to all reques
     return completed
   })
   await d.start('修复解析器和用例')
-  const result = await d.ask('请处理接口与测试之间的阻碍', ['parser.ts', 'tests/parser.spec.ts'])
+  const result = await d.ask('请处理接口与测试之间的阻碍', ['parser.ts', 'tests/parser.spec.ts'],
+    { tried: '已验证入口\npassword=do-not-forward', ruledOut: '排除编码问题' })
+  const brief = JSON.stringify(activations[0]!.prompt)
+  expect(brief).toContain('已验证入口')
+  expect(brief).toContain('排除编码问题')
+  expect(brief).toContain('请处理接口与测试之间的阻碍')
+  expect(brief).not.toContain('do-not-forward')
   expect(result).toContain('交还')
   expect(denied).toEqual([false, false, true, true])
   expect(activations).toHaveLength(1)
@@ -342,7 +501,7 @@ it('hands off before any parent file operation and binds the child to all reques
 })
 
 it('can delegate discovery before the first edit and reuse multiple reads on automatic escalation', async () => {
-  const { driver, activations } = await setup(takeover)
+  const { driver, activations } = await setup([takeover, guide, takeover])
   const first = driver()
   await first.start('修复导入错误'); await first.ask()
   expect(activations).toHaveLength(1)
@@ -352,7 +511,8 @@ it('can delegate discovery before the first edit and reuse multiple reads on aut
     second.tool('read', { file_path }); await second.next()
   }
   second.check(); await second.next(); second.check()
-  expect(await second.next()).toContain('交还')
+  expect(await second.next()).toContain('先验证空输入')
+  second.check(); expect(await second.next()).toContain('交还')
   const prompt = JSON.stringify(activations[1]!.prompt)
   expect(prompt).toContain('in.ts'); expect(prompt).toContain('out.ts')
 })
@@ -409,6 +569,48 @@ it.each(['steer', 'model', 'deadline', 'unload'])('drains the outstanding activa
   expect(JSON.stringify(await result)).not.toContain('修正空输入分支')
   expect(dispose).toHaveBeenCalledOnce(); expect(activations).toHaveLength(1)
   expect(d.agent.model.current()).toEqual(cause === 'model' ? expert : executor)
+})
+
+it('counts provider usage, including failed attempts and the one-shot child, only on addressed parent turns', async () => {
+  const { ctx, driver } = await setup(takeover)
+  const observed: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', turn => { observed.push(turn.metrics) })
+  const d = driver('worker-17')
+  await d.start(JSON.stringify({ trigger: { trigger_id: 'abc', text: '修正解析器' } }), true)
+  d.emit('assistant/message', { turn: 1, step: 1, message: { content: [] }, usage: { inputTokens: 11, outputTokens: 5, cacheReadTokens: 7 } })
+  d.emit('assistant/attempt', { turn: 1, step: 2, stream: [{ type: 'chunk', chunk: { type: 'usage',
+    usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 } } }] })
+  d.emit('assistant/message', { turn: 1, step: 3, message: { content: [] } })
+  d.edit(); d.check('1 passed'); await d.ask('private task')
+  d.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  expect(observed).toHaveLength(1)
+  expect(observed[0]).toMatchObject({ calls: 1, handoffs: 1, verification: 'unconfirmed',
+    executor: { tokens: 26, missing: 1 }, advisor: { tokens: 36, missing: 0 } })
+  expect(JSON.stringify(observed)).not.toMatch(/private task|parse.ts|修正解析器|test|small|large/)
+})
+
+it('distinguishes post-guidance checks from old successes, unrelated tests and unverified edits', async () => {
+  const { ctx, driver } = await setup()
+  const outcomes: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', turn => { outcomes.push(turn.metrics) })
+  for (const scenario of ['passed', 'failed', 'stale', 'earlier', 'no-call']) {
+    const d = driver(scenario)
+    await d.start(); d.edit()
+    if (scenario === 'earlier') d.check('1 passed')
+    if (scenario !== 'no-call') await d.ask()
+    if (scenario === 'failed') {
+      d.check(); d.tool('bash', { command: 'pnpm test unrelated.spec.ts' }, '1 passed')
+    } else if (scenario !== 'earlier') d.check('1 passed')
+    if (scenario === 'stale') d.edit()
+    d.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  }
+  expect(outcomes).toMatchObject([
+    { guidance: 1, verification: 'passed', afterGuidance: true },
+    { guidance: 1, verification: 'failed', afterGuidance: true },
+    { verification: 'unconfirmed', afterGuidance: false },
+    { verification: 'passed', afterGuidance: false },
+    { calls: 0, verification: 'passed', afterGuidance: false },
+  ])
 })
 
 it('treats malformed advice as unavailable and removes scoped tools when disabled', async () => {

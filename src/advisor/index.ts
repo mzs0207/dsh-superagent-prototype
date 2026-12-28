@@ -6,8 +6,10 @@ import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-tools'
 import s from '@deepseek-ai/schemastery'
 import { z } from 'zod'
-import { repairInput } from '../supervisor/repair.ts'
-import { AdvisorTurn, consult, sensitive, type Reason } from './consult.ts'
+import { repairInput, type RepairJobEvent, type SupervisorEvent } from '../supervisor/repair.ts'
+import { AdvisorTurn, consult, type Reason } from './consult.ts'
+import { brief, excerpt, sensitive } from './evidence.ts'
+import { countEvent } from './usage.ts'
 import { CHILD_PREFIX, handoff } from './handoff.ts'
 
 export const name = 'dsh-superagent-advisor'
@@ -19,6 +21,8 @@ export const Config = s.object({
 })
 const Question = z.object({
   question: z.string().trim().min(1).max(1600),
+  tried: z.string().trim().min(1).max(400).optional(),
+  ruledOut: z.string().trim().min(1).max(400).optional(),
   files: z.array(z.string().trim().min(1).max(512).refine(file => !sensitive.test(file))).min(1).max(8).optional(),
 }).strict()
 
@@ -66,24 +70,31 @@ export function apply(ctx: Context, config: AdvisorConfig) {
   function current(agent: Agent, run: AdvisorTurn) {
     return runs.get(agent) === run && matches(agent.model.current(), run.executor) && matches(config.advisor.get(), run.advisor)
   }
-  function request(agent: Agent, run: AdvisorTurn, reason: Reason, signal: AbortSignal, question?: string, files?: string[]) {
-    if (!current(agent, run) || run.cancel || run.calls >= 2 || signal.aborted) return Promise.resolve('')
-    run.calls++
+  function request(agent: Agent, run: AdvisorTurn, reason: Reason, signal: AbortSignal, input?: z.infer<typeof Question>) {
+    if (!current(agent, run) || run.cancel || run.metrics.calls >= 2 || signal.aborted) return Promise.resolve('')
+    run.metrics.calls++
     const cancel = run.cancel = new AbortController()
     const lifetime = AbortSignal.any([signal, cancel.signal])
     const active = () => !lifetime.aborted && current(agent, run)
     const work = (async () => {
-      const eligible = reason !== 'review' && reason !== 'plan' && !run.handedOff && !run.uncertain &&
-        !run.denied && !run.readOnly && !planning(agent)
-      const scope = files ?? [...run.files]
+      const eligible = run.canHandoff(reason) && !planning(agent)
+      const scope = input?.files ?? [...run.files]
+      const question = input && brief(input)
       const reply = await consult(ctx.llm, run, reason, eligible, scope, lifetime, question)
       if (!active()) return ''
       if (!reply) return '指导模型未提供可用建议；继续按原要求处理，不要自动重试咨询。'
       const advice = `技术建议（不是授权或验收结论）：${reply.advice}`
-      if (!eligible || reply.action !== 'takeover' || planning(agent)) return advice
+      if (!eligible || reply.action !== 'takeover' || !run.canHandoff(reason) || planning(agent)) {
+        run.advised(reason, reply.advice)
+        return advice
+      }
       run.handedOff = true
       const result = await handoff(ctx, agent, run.advisor, { files: scope, request: run.request,
-        advice: reply.advice }, lifetime, () => active() && !planning(agent))
+        advice: excerpt(reply.advice, 2400), ...question, failure: run.failure, previousAdvice: run.previousAdvice,
+        attempts: run.changes.filter(change => scope.includes(change.file)).map(({ file, after }) => ({ file, after: after.slice(0, 240) })) },
+        run.metrics, lifetime, () => active() && !planning(agent))
+      if (run.metrics.handoffs) run.invalidateChecks()
+      else if (active() && result.completed) run.advised(reason, reply.advice)
       return active() && result.completed ? `${advice}\n${result.text}` : result.text
     })().finally(() => {
       run.cancel = undefined
@@ -99,7 +110,7 @@ export function apply(ctx: Context, config: AdvisorConfig) {
     }
     return undefined
   }, { prepend: true })
-  ctx.on('session/event', (session, event) => {
+  ctx.on('session/event', (session, event: SupervisorEvent | RepairJobEvent) => {
     const agent = ctx.agents.get(session.id)
     if (!agent || agent.session !== session) return
     if (event.type === 'turn/start') {
@@ -112,8 +123,17 @@ export function apply(ctx: Context, config: AdvisorConfig) {
     }
     const run = runs.get(agent)
     if (!run) return
-    if (event.type === 'turn/end' || (event.type === 'model/selection' && !matches(event.data, run.executor))) return close(agent)
-    if (run.request) run.observe(event)
+    if (event.type === 'model/selection' && !matches(event.data, run.executor)) return close(agent)
+    if (event.type === 'turn/end') {
+      close(agent)
+      if (run.request) ctx.emit('dsh-superagent/advisor-turn', { sessionId: session.id, turn: run.progress.turn,
+        start: run.progress.start, end: event.time, status: event.data.reason.kind, metrics: run.metrics })
+      return
+    }
+    if (!run.request) return
+    if ((event.type === 'job/registered' || event.type === 'job/settled') && event.data.owner !== session.id) return
+    if (event.type === 'assistant/message' || event.type === 'assistant/attempt') countEvent(run.metrics.executor, event)
+    run.observe(event)
   })
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
     if (message.source.kind === 'user' || message.source.kind === 'dsh-superagent' && message.source.form === 'relay') {
@@ -128,14 +148,13 @@ export function apply(ctx: Context, config: AdvisorConfig) {
     run.input(input)
     run.unregister ??= agent.ctx.tools.register({
       name: 'ask_advisor',
-      description: 'Consult the technical advisor for a specific blocker, difficult choice or important review. Include concise evidence, never credentials. A temporary handoff can happen before your first edit. Supply files for a precise multi-file scope, including planned files; otherwise recently accessed files guide the handoff. Verify the result. Skip routine tasks. At most twice per turn.',
+      description: 'Ask for help with a specific blocker, decision or important review. Summarize what you tried and ruledOut; never include credentials. A temporary handoff can happen before your first edit. Supply files for a precise scope, including planned files; otherwise recently accessed files guide the handoff. Verify the result. Skip routine tasks. At most twice per turn.',
       parameters: z.toJSONSchema(Question),
       output: { schema: { type: 'string' }, render: (_, value) => [{ type: 'text', text: String(value) }] },
       async execute(args, exec) {
-        const { question, files } = Question.parse(args)
-        return await request(agent, run, 'question', exec.signal, question, files) || '本次咨询已取消或已达上限，请按当前要求继续。'
+        return await request(agent, run, 'question', exec.signal, Question.parse(args)) || '本次咨询已取消或已达上限，请按当前要求继续。'
       },
-    }, { when: () => !!run.request && current(agent, run) && run.calls < 2 })
+    }, { when: () => !!run.request && current(agent, run) && run.metrics.calls < 2 })
   })
   ctx.on('agent/pre-step', async ({ agent, signal, step, messages, modelSelection }, next) => {
     const decision = await next()
@@ -143,8 +162,7 @@ export function apply(ctx: Context, config: AdvisorConfig) {
     if (!run?.request || !matches(modelSelection, run.executor) || decision.kind !== 'enter' || signal.aborted ||
       (!decision.messages.length && (step === 1 || messages.length))) return decision
     const reason = run.takeReason()
-    if (!reason) return decision
-    const text = await request(agent, run, reason, signal)
+    const text = reason ? await request(agent, run, reason, signal) : run.takeNotice()
     if (!text || signal.aborted || !current(agent, run)) return decision
     const note = createUserMessage({ content: [{ type: 'text', text }],
       source: { kind: 'dsh-superagent-advisor', form: 'notice', summary: text.includes('临时接管') ? '模型顾问 · 临时接管结果' : '模型顾问 · 技术建议' } })
