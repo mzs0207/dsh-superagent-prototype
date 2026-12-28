@@ -468,16 +468,9 @@ it('lets ordinary sessions and admitted Workers reach non-production SQL without
   } finally { await tools.dispose() }
 })
 
-it.each(['unknown', 'committed', 'aborted'] as const)(
-  'does not repeat a %s SQL write even when no user authorization check is needed', async outcome => {
-  const h = await host(), { environment, id: hostId } = await h.create()
-  const added = await h.call('POST', `environments/${environment}/resources`, { revision: 2, type: 'postgresql', name: 'Test PG',
-    host: 'db.example.invalid', database: 'user_db', username: 'qa', password: secret })
-  const resource = added.body.environments[0]!.resources![0]!.id
-  const write = { environment, host: hostId, resource, mode: 'write', sql: 'UPDATE items SET cover = NULL WHERE id = 7',
-    verifySql: 'SELECT true', expectedRows: 1 }
-  const id = SessionId('same-turn-sql'), session = Session.create(id), agent = { id, session }
-  const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router-sql', allowsWorkerWrite: () => false })
+function sqlJournal() {
+  const id = SessionId('same-turn-sql'), session = Session.create(id)
+  session.append('turn/start', { turn: 1 })
   const record = (args: object, text: string, code?: string) => {
     const turn = 1, step = session.seq, callId = ToolCallId(`sql-${step}`)
     const call = session.append('tool/call', { turn, step, callId, name: 'remote_ops_resource_sql', arguments: JSON.stringify(args) })
@@ -485,8 +478,21 @@ it.each(['unknown', 'committed', 'aborted'] as const)(
       message: createToolResultMessage({ callId, content: [{ type: 'text', text }], isError: code !== undefined }),
       ...(code ? { error: { name: 'HarnessError', code } } : {}) }, { surfaceOp: 'append', sourceEventSeqs: [call.seq] })
   }
+  return { agent: { id, session }, record }
+}
+
+it.each(['unknown', 'committed', 'aborted'] as const)(
+  'blocks a legacy SQL write with outcome %s before and after adding a database', async outcome => {
+  const h = await host(), { environment, id: hostId } = await h.create()
+  const path = `environments/${environment}/resources`
+  const fields = { type: 'postgresql', name: 'Test PG', host: 'db.example.invalid', database: 'user_db', username: 'qa' }
+  const added = await h.call('POST', path, { ...fields, revision: 2, password: secret })
+  const resource = added.body.environments[0]!.resources![0]!.id
+  const write = { environment, host: hostId, resource, mode: 'write', sql: 'UPDATE items SET cover = NULL WHERE id = 7',
+    verifySql: 'SELECT true', expectedRows: 1 }
+  const { agent, record } = sqlJournal()
+  const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router-sql', allowsWorkerWrite: () => false })
   try {
-    session.append('turn/start', { turn: 1 })
     record({ ...write, mode: 'preview' }, '{"ok":true,"mode":"preview","committed":false,"rowCount":1}')
     await expect(tools.run('sql', write, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
     if (outcome === 'unknown') {
@@ -497,9 +503,44 @@ it.each(['unknown', 'committed', 'aborted'] as const)(
       record(write, '{"ok":true,"mode":"write","committed":true,"rowCount":1}')
     }
     record({ ...write, sql: 'UPDATE other SET flag = true WHERE id = 7' }, '{"ok":true,"mode":"write","committed":true,"rowCount":1}')
-    await expect(tools.run('sql', { ...write, expectedRows: 2 }, agent)).rejects.toMatchObject({
-      code: outcome === 'committed' ? 'database_retry_not_safe' : 'database_commit_unknown',
+    const code = outcome === 'committed' ? 'database_retry_not_safe' : 'database_commit_unknown'
+    await expect(tools.run('sql', { ...write, expectedRows: 2 }, agent)).rejects.toMatchObject({ code })
+    const expanded = await h.call('PUT', `${path}/${resource}`, {
+      ...fields, revision: added.body.revision, additionalDatabases: ['oms_db'],
     })
+    expect(expanded.status).toBe(200)
+    const retry = { ...write, database: 'oms_db' }
+    if (outcome !== 'committed') retry.sql = 'UPDATE items SET cover = NULL WHERE id = 8'
+    await expect(tools.run('sql', retry, agent)).rejects.toMatchObject({ code })
+  } finally { await tools.dispose() }
+})
+
+it.each([
+  { change: 'renaming the environment', selector: '开发环境V2', name: '新开发环境', aliases: ['dev2'] },
+  { change: 'removing the alias', selector: 'dev2', name: '开发环境V2', aliases: [] },
+])('keeps SQL commit guards scoped to the resource and database after $change', async ({ selector, name, aliases }) => {
+  const h = await host(), { environment, id: hostId } = await h.create()
+  const path = `environments/${environment}/resources`
+  const fields = { type: 'postgresql', name: 'PG', host: 'db.example.invalid', database: 'user_db',
+    additionalDatabases: ['oms_db', 'other_db'], username: 'qa', password: secret }
+  const first = await h.call('POST', path, { ...fields, revision: 2 })
+  const resource = first.body.environments[0]!.resources![0]!.id
+  const second = await h.call('POST', path, { ...fields, revision: first.body.revision, name: 'Other PG', host: 'other.example.invalid' })
+  const other = second.body.environments[0]!.resources!.find(item => item.id !== resource)!.id
+  const { agent, record } = sqlJournal()
+  const write = { environment: selector, resource, host: hostId, database: 'user_db', mode: 'write',
+    sql: 'UPDATE items SET hits = hits + 1 WHERE id = 7', expectedRows: 1 }
+  record(write, '{"ok":true,"mode":"write","committed":true}')
+  record({ ...write, database: 'oms_db', sql: 'DELETE FROM items WHERE id = 8' }, 'Unknown COMMIT', 'database_commit_unknown')
+  expect((await h.call('PUT', `environments/${environment}`, { revision: second.body.revision, name, aliases })).status).toBe(200)
+  const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router-sql', allowsWorkerWrite: () => false })
+  try {
+    const retry = { ...write, environment: name }
+    await expect(tools.run('sql', retry, agent)).rejects.toMatchObject({ code: 'database_retry_not_safe' })
+    await expect(tools.run('sql', { ...retry, database: 'oms_db' }, agent)).rejects.toMatchObject({ code: 'database_commit_unknown' })
+    // Unrelated targets pass the history check and stop at SSH trust, without opening a connection.
+    await expect(tools.run('sql', { ...retry, database: 'other_db' }, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    await expect(tools.run('sql', { ...retry, resource: other }, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
   } finally { await tools.dispose() }
 })
 

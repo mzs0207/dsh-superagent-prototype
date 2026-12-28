@@ -1,5 +1,4 @@
 import { SessionSeq, type Session } from '@deepseek-ai/dsh-session'
-import { normalizeName } from './inventory.ts'
 import type { DatabaseWriteTarget } from './managed.ts'
 import { DatabaseSqlSchema, RemoteManagementError, type DatabaseSqlMutation } from './managed-types.ts'
 
@@ -14,12 +13,11 @@ function committedWrite(text: string | undefined): boolean {
   } catch { return false }
 }
 
-function sameDatabase(previous: DatabaseSqlMutation, { environment, database, request }: DatabaseWriteTarget): boolean {
-  const selector = normalizeName(previous.environment)
-  // Older calls did not record the database name; block possible duplicate/unknown writes conservatively.
-  return previous.resource === request.resource
+function sameDatabase(previous: DatabaseSqlMutation, { database, request }: DatabaseWriteTarget): boolean {
+  // Resource IDs are unique across environments; names and aliases can change after a write.
+  // Older calls without a database name conservatively match any database on that resource.
+  return previous.resource === database.id
     && (previous.database === undefined || previous.database === (request.database ?? database.database))
-    && [environment.id, environment.name, ...environment.aliases].some(value => normalizeName(value) === selector)
 }
 
 /** Refuse duplicate and indeterminate commits independently of any user authorization. */
