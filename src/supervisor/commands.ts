@@ -27,10 +27,22 @@ function runner(words: string[]) {
 
 export type Delivery = 'push' | 'remote-write'
 
-/** Only simple inspections can race an unfinished plan. Compound or opaque commands wait. */
-export function simpleRead(command: string) {
-  return /^(?:cat|head|tail|pwd|ls|wc|grep|rg|stat|uptime|whoami|git\s+(?:status|diff|log|show|rev-parse))(?=\s|$)[\w\s./:@=,+-]*$/.test(command.trim()) &&
-    !/[\r\n]|--(?:pre|ext-diff|textconv|output|exec|open-files-in-pager)|\s-O/.test(command)
+const LOOKUP = /^(?:which|command\s+-[vV]|type(?:\s+-[apP]+)?|whereis)(?:\s+[\w.][\w.-]*)+$/
+const VERSION = /^(?:git|node|python[\d.]*|psql|pg_dump|pg_restore|docker|curl|ssh|rg|go|cargo|rustc|bun)\s+(?:--version|-V)$/
+
+function inspection(command: string) {
+  return /^(?:cat|head|tail|pwd|ls|wc|grep|rg|stat|uptime|whoami|git\s+(?:status|diff|log|show|rev-parse))(?=\s|$)[\w\s./:@=,+-]*$/.test(command) &&
+    !/--(?:pre|ext-diff|textconv|output|exec|open-files-in-pager)|\s-O/.test(command)
+}
+
+/** Admit only literal lookups and inspections. No expansions, script interpreters, file output or arbitrary flags. */
+export function simpleRead(command: string, powershell = false) {
+  if (powershell) return /^Get-Command(?:\s+[\w.][\w.-]*)+$/i.test(command.trim())
+  if (/[\r\n]/.test(command)) return false
+  return command.split(/;|&&/).every(part => {
+    const literal = part.trim().replace(/\s+2>\s*\/dev\/null$/, '')
+    return inspection(literal) || LOOKUP.test(literal) || VERSION.test(literal)
+  })
 }
 
 function remoteMutation(argv: string[]) {
@@ -39,6 +51,7 @@ function remoteMutation(argv: string[]) {
     return !argv.includes('--dry-run') && !argv.includes('-n') && (program === 'sftp' || /^[^/]+:/.test(argv.at(-1)!))
   }
   if (program === 'ssh' || program === 'ssh.exe' || program === 'sshpass') {
+    if (argv.length === 2 && argv[1] === '-V') return false
     let pos = program === 'sshpass' ? argv.indexOf('ssh', 1) + 1 : 1
     if (!pos) return true
     while (argv[pos]?.startsWith('-')) {
@@ -55,7 +68,7 @@ function remoteMutation(argv: string[]) {
       else break
     }
     const remote = argv.slice(pos + 1, end).join(' ')
-    return !remote.split('|').every(simpleRead)
+    return !remote.split('|').every(segment => simpleRead(segment))
   }
   if (program === 'curl' || program === 'curl.exe') {
     return argv.some((arg, i) => /^(-[dFT]|--(?:data|json|form|upload-file)\b)/.test(arg) ||
@@ -110,13 +123,13 @@ export function shellSignals(command: string, workdir: string) {
       const op = argv[pos] ?? ''
       if (GIT_CHANGE.test(op) && !argv.includes('--dry-run') && !(op === 'push' && argv.includes('-n'))) {
         if (op === 'push') delivery = 'push'
-        milestone = `git:${op}`
+        milestone = key(dir, ...argv)
         if (op === 'merge' || op === 'push' || op === 'rebase') risk = true
-      } else if (op === 'diff' && argv.includes('--check')) milestone = 'git:diff-check'
+      } else if (op === 'diff' && argv.includes('--check')) milestone = key(dir, ...argv)
     }
     if (!delivery && remoteMutation(argv)) delivery = 'remote-write'
-    if (/^(?:psql|mysql|sqlite3|pg_isready|alembic)$/.test(program)) milestone = 'database'
-    if (/^(?:docker|kubectl)$/.test(program) && /^(?:get|inspect|describe|ps|rollout)$/.test(argv[1] ?? '')) milestone = 'environment'
+    if (/^(?:psql|mysql|sqlite3|pg_isready|alembic)$/.test(program) && !probe(argv)) milestone = key(dir, ...argv)
+    if (/^(?:docker|kubectl)$/.test(program) && /^(?:get|inspect|describe|ps|rollout)$/.test(argv[1] ?? '')) milestone = key(dir, ...argv)
   }
   for (const match of command.replace(/\\\r?\n/g, ' ').matchAll(WORD)) {
     const token = match[0]

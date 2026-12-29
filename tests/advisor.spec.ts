@@ -104,7 +104,7 @@ async function setup(answer: string | string[] = guide, options = { advisor: exp
     processPath: (path: string) => `/workspace/${path}`, stat: async () => undefined,
   })
   const executed: string[] = []
-  for (const name of ['subagent', 'read', 'edit', 'write', 'glob', 'bash', 'pwsh', 'remote_ops_resource_write', 'remote_ops_resource_sql']) tools.register({ name, description: name,
+  for (const name of ['subagent', 'read', 'edit', 'write', 'glob', 'bash', 'pwsh', 'todo_write', 'remote_ops_resource_write', 'remote_ops_resource_sql']) tools.register({ name, description: name,
     parameters: { type: 'object' }, output: { schema: { type: 'string' }, render: () => [] },
     execute: async () => { executed.push(name); return 'ok' } })
   const completed: SubagentResult = { stopReason: 'completed', output: [{ type: 'text', text: '已处理边界。' }] }
@@ -352,6 +352,31 @@ it.each(['ordinary', 'worker-77'])('carries only a one-turn task summary into a 
   expect(payload(intents.at(-1)!)).not.toHaveProperty('previous')
 })
 
+it('keeps the original goal across permission and action follow-ups but not a new task', async () => {
+  const { driver, intents, calls, onIntent } = await setup(plan)
+  const d = driver()
+  await d.start('把开发环境的数据库同步到测试环境，内部名称 private-catalog')
+  d.end()
+  await d.start('权限已经开通了，怎么还是不能看？')
+  d.end()
+  onIntent(() => '{"needsPlan":true}')
+  await d.start('帮我完成吧')
+  const previous = payload(intents.at(-1)!).previous
+  expect(previous.goal).toContain('同步')
+  expect(previous.goal).toContain('数据库')
+  expect(previous.scope).toEqual(expect.arrayContaining(['开发', '测试', '远程']))
+  expect(payload(calls.at(-1)!)).toMatchObject({ previous, allowHandoff: false })
+  expect(JSON.stringify(previous)).not.toMatch(/private-catalog|开通了|帮我/)
+  d.end()
+  onIntent(() => '{"needsPlan":false}')
+  await d.start('帮我检查页面布局')
+  expect(payload(intents.at(-1)!)).not.toHaveProperty('previous')
+  d.end()
+  await d.start('按你的建议做')
+  expect(payload(intents.at(-1)!).previous.goal).toContain('客户端')
+  expect(JSON.stringify(payload(intents.at(-1)!))).not.toContain('数据库')
+})
+
 it('does not reuse a previous turn across a workspace switch or a failed turn', async () => {
   const { driver, moveTo, intents } = await setup()
   const d = driver()
@@ -365,6 +390,8 @@ it('does not reuse a previous turn across a workspace switch or a failed turn', 
 })
 
 it.each([['read', { file_path: 'src/entry.ts' }], ['bash', { command: 'git status --short' }],
+  ['todo_write', { todos: [] }], ['bash', { command: 'which ssh psql 2>/dev/null; command -v pg_dump' }],
+  ['bash', { command: 'type -p git && python3 --version' }], ['pwsh', { command: 'Get-Command git' }],
   ['remote_ops_resource_sql', { mode: 'read' }]] as const)('overlaps Luna with %s exploration, then waits before any edit', async (name, args) => {
   const { driver, executed, onIntent, calls } = await setup(plan)
   const delayed = Promise.withResolvers<string>()
@@ -385,6 +412,17 @@ it.each([['read', { file_path: 'src/entry.ts' }], ['bash', { command: 'git statu
   expect(calls).toHaveLength(1)
   expect(await d.next()).toBe('')
 })
+
+it.each(['which git && git push', 'command -v ssh > local.txt', 'type -p $(touch local.txt)', 'which x | bash',
+  'python -c "print(1)"', 'command -v docker; ssh host custom-tool', 'git status --output=result'])(
+  'does not let a compound or opaque probe run ahead of a plan: %s', async command => {
+    const { driver, onIntent, executed } = await setup(plan)
+    onIntent(() => '{"needsPlan":true}')
+    const d = driver()
+    await d.start()
+    expect((await d.invoke('bash', { command })).error?.info?.code).toBe('ADVISOR_PAUSED')
+    expect(executed).toEqual([])
+  })
 
 it('keeps a mixed shell operation behind Luna and preserves native denial on a negative verdict', async () => {
   const { driver, executed, onIntent, calls } = await setup(plan)
@@ -844,13 +882,233 @@ it('does not turn successful git delivery, environment checks and validation int
   await d.start()
   d.tool('bash', { command: 'git -C repo push origin main' }, 'done', false, 182_000)
   await d.next()
-  d.tool('remote_ops_resource_sql', { mode: 'read', resource: 'db' }, 'result', false, 182_000)
+  d.tool('remote_ops_resource_sql', { mode: 'read', resource: 'db', sql: 'SELECT 1' },
+    '{"ok":true,"mode":"read","committed":false,"rows":[["1"]]}', false, 182_000)
   await d.next()
   d.tool('bash', { command: 'PYTHONPATH=src "$PY" -m pytest tests -q' }, '3 passed', false, 182_000)
   await d.next()
   expect(calls).toHaveLength(0)
   d.tool('bash', { command: 'git status' }, 'unchanged', false, 181_000)
   expect(await d.next()).toContain('先验证空输入')
+})
+
+const sqlTool = 'remote_ops_resource_sql'
+const mutation = { resource: 'private-id', environment: 'test', mode: 'write', sql: 'UPDATE hidden SET x=1', expectedRows: 1 }
+const committed = '{"ok":true,"mode":"write","committed":true,"rowCount":1,"rows":[]}'
+const readReceipt = '{"ok":true,"mode":"read","committed":false,"rowCount":1,"rows":[["confidential-row"]]}'
+const statementError = { name: 'HarnessError', code: 'database_statement_failed' }
+
+it('diagnoses partial success instead of stalling, without sharing SQL, results or credentials', async () => {
+  const { driver, calls, ctx, activations } = await setup(takeover)
+  const observed: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', ({ metrics }) => { observed.push(metrics) })
+  const d = driver('worker-sync')
+  await d.start(JSON.stringify({ trigger: { trigger_id: 'one', text: '同步两端的数据库' } }), true)
+  d.tool(sqlTool, { ...mutation, verifySql: 'SELECT private-check' }, committed)
+  d.tool(sqlTool, { ...mutation, sql: 'INSERT private-statement' }, 'Error: private-error', statementError, 182_000)
+  expect((await d.invoke('bash', { command: 'git push' })).error?.info?.code).toBe('ADVISOR_PAUSED')
+  const note = await d.next()
+  expect(note).toContain('部分')
+  expect(note).toContain('修正空输入分支')
+  expect(payload(calls[0]!)).toMatchObject({ reason: 'operation', allowHandoff: false,
+    incident: { kind: 'database', outcome: 'partial', cause: 'statement', confirmed: 1 } })
+  d.tool(sqlTool, { ...mutation, mode: 'read', sql: 'SELECT result' }, readReceipt)
+  await d.next()
+  d.end()
+  expect(calls).toHaveLength(1)
+  expect(activations).toEqual([])
+  expect(observed).toMatchObject([{ verification: 'unconfirmed', operations: {
+    confirmedWrites: 1, failedWrites: 1, partial: true, databaseVerified: 1, databaseReadbacks: 1 } }])
+  expect(JSON.stringify([observed, calls[0]!.messages])).not.toMatch(/hidden|confidential-row|private-|UPDATE|INSERT|SELECT/)
+})
+
+it.each([
+  [sqlTool, mutation, 'Error: connection lost', 'database_commit_unknown'],
+  [sqlTool, mutation, 'cancelled while committing', 'ABORTED'],
+  [sqlTool, mutation, 'transport interruption', 'TIMEOUT'],
+  [sqlTool, mutation, '{"ok":true,"mode":"write"}', ''],
+  ['remote_ops_resource_write', { body: 'private-body' }, '{"ok":false,"path":"/private"}', ''],
+  ['remote_ops_resource_write', { body: 'private-body' }, '{"ok":false,"status":504}', ''],
+  ['bash', { command: 'ssh host custom-change' }, '[timed out after 2s]', ''],
+] as const)('treats ambiguous %s writes as unknown and never authorizes a retry: %s %s', async (name, args, text, code) => {
+  const { driver, calls, activations, executed } = await setup(takeover)
+  const d = driver()
+  await d.start()
+  d.tool(name, args, text, code ? { name: 'Error', code } : false)
+  expect(await d.next()).toContain('结果不明')
+  expect(payload(calls[0]!)).toMatchObject({ reason: 'operation', incident: { outcome: 'unknown' }, allowHandoff: false })
+  expect((await d.invoke(name, args)).isError).toBe(true)
+  expect((await d.invoke(sqlTool, { mode: 'read' })).isError).toBeFalsy()
+  expect(executed).toEqual([sqlTool])
+  expect(activations).toHaveLength(0)
+  expect(JSON.stringify(calls[0]!.messages)).not.toMatch(/private-body|private-id|custom-change|connection lost/)
+})
+
+it.each([
+  [sqlTool, mutation, 'rejected', statementError, 'database'],
+  ['remote_ops_resource_write', { method: 'POST' }, '{"ok":false,"status":409}', false, 'website'],
+  ['remote_ops_resource_write', { method: 'POST' }, '{"ok":true,"status":200,"data":{"code":12345}}', false, 'website'],
+  ['bash', { command: 'git push origin main' }, 'error: failed to push some refs\n[exit code: 1]', true, 'push'],
+] as const)('classifies a definite %s failure without claiming a committed change', async (name, args, text, error, kind) => {
+  const { driver, calls } = await setup()
+  const d = driver()
+  await d.start()
+  d.tool(name, args, text, error)
+  expect(await d.next()).toContain('操作失败')
+  expect(payload(calls[0]!)).toMatchObject({ incident: { kind, outcome: 'failed', confirmed: 0 } })
+  expect(await d.next()).toBe('')
+  expect(calls).toHaveLength(1)
+})
+
+it('never escalates policy refusals or counts an approval denial as a failed write', async () => {
+  const { driver, calls, ctx } = await setup(takeover)
+  const rows: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', ({ metrics }) => { rows.push(metrics) })
+  const d = driver()
+  await d.start()
+  for (const code of ['APPROVAL_REJECTED', 'database_write_not_authorized', 'resource_not_allowed', 'ABORTED_BEFORE_DISPATCH']) {
+    d.tool(sqlTool, mutation, 'not permitted', { name: 'HarnessError', code })
+    expect(await d.next()).not.toContain('技术建议')
+  }
+  d.end()
+  expect(calls).toHaveLength(0)
+  expect(JSON.stringify(rows)).not.toMatch(/failedWrites|unknownWrites/)
+})
+
+it('does not treat a business error in an HTTP 200 or a truncated service response as health evidence', async () => {
+  const { ctx, driver, calls } = await setup()
+  const rows: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', ({ metrics }) => { rows.push(metrics) })
+  const d = driver()
+  await d.start()
+  d.tool('remote_ops_resource_read', { path: '/health' }, '{"ok":true,"data":{"code":102,"status":"OK"}}')
+  d.tool('remote_ops_resource_read', { path: '/health' }, '{"ok":true,"truncated":true,"data":{"status":"UP"}}')
+  d.tool('bash', { command: 'systemctl is-active app.service' }, 'inactive\n[exit code: 3]', true)
+  expect(await d.next()).toContain('操作失败')
+  expect(payload(calls[0]!)).toMatchObject({ incident: { kind: 'health', cause: 'unhealthy' } })
+  d.end()
+  expect(rows).toMatchObject([{ operations: { healthy: 0, unhealthy: 1, confirmedWrites: 0 } }])
+})
+
+it('separates a partial multi-host check from a partially committed write', async () => {
+  const { ctx, driver, calls } = await setup()
+  const rows: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', ({ metrics }) => { rows.push(metrics) })
+  const d = driver()
+  await d.start()
+  d.tool('remote_ops_inspect', { environment: 'test', action: 'status' }, JSON.stringify({
+    ok: false, readOnly: true, results: [{ ok: true, stdout: '(healthy)' }, { ok: false, stderr: 'secret-host-diagnostic' }] }))
+  expect(await d.next()).toContain('部分')
+  expect(payload(calls[0]!).incident).toMatchObject({ kind: 'inspection', outcome: 'partial', confirmed: 0 })
+  d.end()
+  expect(rows).toMatchObject([{ operations: { partial: false, confirmedWrites: 0, healthy: 0 } }])
+  expect(JSON.stringify([calls[0]!.messages, rows])).not.toContain('secret-host-diagnostic')
+})
+
+it('waits for final background delivery evidence and diagnoses an ambiguous remote job only once', async () => {
+  const { driver, calls } = await setup()
+  const d = driver()
+  await d.start()
+  d.emit('tool/call', { turn: 1, step: 1, name: 'bash', callId: 'upload', arguments: '{"command":"scp local host:/remote"}' })
+  const job = { owner: d.agent.id, jobId: 'transfer' }
+  d.emit('job/registered', { ...job, toolCall: { callId: 'upload' } })
+  d.emit('tool/result', { turn: 1, step: 1, message: { toolCallId: 'upload', content: [{ type: 'text', text: 'still running' }] } })
+  expect(await d.next()).toBe('')
+  d.emit('job/settled', { ...job, status: 'failed', detail: 'exit code: 1' })
+  d.emit('job/settled', { ...job, status: 'failed', detail: 'exit code: 1' })
+  expect(await d.next()).toContain('结果不明')
+  expect(calls).toHaveLength(1)
+})
+
+it('reports unknown writes locally when the budget is exhausted and never hides them behind a later read', async () => {
+  const { driver, calls, executed } = await setup()
+  const d = driver()
+  await d.start('@advisor 检查方案')
+  await d.ask()
+  d.tool(sqlTool, mutation, 'unknown', { name: 'HarnessError', code: 'database_commit_unknown' })
+  d.tool(sqlTool, { ...mutation, mode: 'read' }, readReceipt)
+  expect(await d.next()).toContain('结果不明')
+  expect((await d.invoke('remote_ops_resource_write', {})).isError).toBe(true)
+  expect(calls).toHaveLength(2)
+  expect(executed).toHaveLength(0)
+})
+
+it.each(['steer', 'next', 'interrupted', 'model'] as const)('keeps an unknown database commit scoped across %s without trusting a generic read', async transition => {
+  const { driver, executed, calls } = await setup()
+  const d = driver()
+  await d.start('同步测试数据')
+  d.tool(sqlTool, mutation, 'connection lost', { name: 'HarnessError', code: 'database_commit_unknown' })
+  if (transition === 'steer') await d.next(d.input('继续'))
+  else {
+    d.emit('turn/end', { turn: 1, reason: { kind: transition === 'interrupted' ? 'aborted' : 'completed' } })
+    if (transition === 'model') d.switchTo(expert)
+    await d.start('继续')
+  }
+  d.tool(sqlTool, { ...mutation, mode: 'read', sql: 'SELECT 1' }, readReceipt)
+  const retried = await d.invoke(sqlTool, { ...mutation, sql: mutation.sql + ';', environment: 'renamed', planId: 'new-plan' })
+  expect(retried.error?.message).toContain('结果不明')
+  expect(executed).toEqual([])
+  expect(calls).toHaveLength(0)
+  expect((await d.invoke(sqlTool, { ...mutation, resource: 'another' })).isError).toBeFalsy()
+  const other = driver('independent')
+  await other.start()
+  expect((await other.invoke(sqlTool, mutation)).isError).toBeFalsy()
+  expect(executed).toEqual([sqlTool, sqlTool])
+})
+
+it.each([
+  ['remote_ops_resource_write', { resource: 'site', path: '/api/submit', method: 'POST', body: 'private' }],
+  ['bash', { command: 'scp file host:/remote/path' }],
+] as const)('does not resubmit an ambiguous %s after a Worker follow-up', async (name, args) => {
+  const { driver, executed } = await setup()
+  const d = driver('worker-ambiguous')
+  await d.start(JSON.stringify({ trigger: { trigger_id: 'first', text: '上传' } }), true)
+  d.tool(name, args, 'network loss', { name: 'Error', code: 'ABORTED' })
+  d.end()
+  await d.start(JSON.stringify({ trigger: { trigger_id: 'next', text: '继续' } }), true)
+  const retry = await d.invoke(name, args)
+  expect(retry.error?.message).toContain('结果不明')
+  expect(JSON.stringify(retry)).not.toMatch(/private|remote\/path/)
+  expect(executed).toEqual([])
+})
+
+it('only diagnoses repeated read errors on the same target, not isolated failed lookups', async () => {
+  const { driver, calls } = await setup()
+  const d = driver()
+  await d.start()
+  for (const sql of ['SELECT a', 'SELECT b']) {
+    d.tool(sqlTool, { mode: 'read', resource: 'db', sql }, 'failed', statementError)
+    await d.next()
+  }
+  expect(calls).toHaveLength(0)
+  d.tool(sqlTool, { mode: 'read', resource: 'db', sql: 'SELECT b' }, 'failed', statementError)
+  expect(await d.next()).toContain('先验证空输入')
+  expect(payload(calls[0]!)).toMatchObject({ reason: 'operation', incident: { kind: 'database', outcome: 'failed' } })
+})
+
+it('counts only explicit postconditions and service evidence, not previews, empty replies, or successful shell exits', async () => {
+  const { driver, ctx } = await setup()
+  const observed: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', ({ metrics }) => { observed.push(metrics) })
+  const d = driver()
+  await d.start()
+  const checked = { ...mutation, verifySql: 'SELECT correct' }
+  d.tool(sqlTool, { ...checked, mode: 'preview' }, '{"ok":true,"mode":"preview","committed":false}')
+  d.tool(sqlTool, mutation, committed)
+  d.tool(sqlTool, { mode: 'read', resource: 'other', environment: 'test', sql: 'SELECT 1' }, readReceipt)
+  d.tool(sqlTool, checked, 'rolled back', { name: 'HarnessError', code: 'database_postcondition_failed' })
+  await d.next()
+  d.tool('remote_ops_resource_read', { path: '/health' }, '{"ok":true,"data":{"status":"UP"}}')
+  d.tool('remote_ops_resource_read', { path: '/other' }, '{"ok":true,"data":{"status":"UP"}}')
+  d.tool('remote_ops_inspect', { action: 'status' }, JSON.stringify({ ok: true, readOnly: true, results: [
+    { ok: true, stdout: '{"Status":"Up 2 minutes (healthy)"}' }, { ok: true, stdout: '{"Status":"Up 1 day (unhealthy)"}' }] }))
+  d.tool('remote_ops_inspect', { action: 'logs' }, '{"ok":true,"results":[{"stdout":"healthy"}]}')
+  d.tool('bash', { command: 'curl -fsS https://site/healthz' }, '{"status":"ok"}')
+  d.tool('bash', { command: 'curl -s https://site/health' }, '')
+  d.tool('bash', { command: 'echo healthy' }, 'healthy')
+  d.end()
+  expect(observed).toMatchObject([{ verification: 'unconfirmed', operations: {
+    databaseVerified: 0, databaseRejected: 1, databaseReadbacks: 0, healthy: 2, unhealthy: 1 } }])
 })
 
 it('gives a scoped plan without treating its file suggestions as permissions', async () => {

@@ -328,7 +328,7 @@ The independent remote-ops tool plugin preserves legacy inventoryFile/OpenSSH mo
 | --- | --- |
 | `src/index.ts` | The main plugin entry: reads the machine settings, starts the Runtime, and gives it the restart that a save of a Source's account uses |
 | `src/advisor/index.ts`, `intent.ts`, `consult.ts`, `evidence.ts`, `paths.ts`, `usage.ts`, `handoff.ts`, `page.tsx` | Optional technical advisor: tool-free intent decisions, structured plans, scoped worktree evidence, bounded native delegation, per-turn usage and advisor-only model selection in Plugin Manager |
-| `src/supervisor/commands.ts`, `verification.ts` | Recognize test runs, progress milestones and coverage of previously failing cases without executing shell text |
+| `src/supervisor/commands.ts`, `verification.ts`, `operations.ts` | Recognize test runs, target-specific progress, operation receipts and health evidence without executing shell text |
 | `src/deployment.ts` | The plugin `Config` and `Machine`; `resolveDeployment` and `resolveFeishuBot` read the repository and the accounts from the Source settings, each CLI run as Executor shells run it; `SETUP_FIELDS` lists the Source fields setup reads. The code names no person, account or organization |
 | `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, the main Session and the panel share |
 | `src/policy.ts` | The Policy: the settings schemas by block, the Policy version, the gate and Mandate revalidation |

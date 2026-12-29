@@ -8,6 +8,7 @@ import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import s from '@deepseek-ai/schemastery'
 import { z } from 'zod'
 import { shellSignals, simpleRead, type Delivery } from '../supervisor/commands.ts'
+import { remoteOperation, shellOperation } from '../supervisor/operations.ts'
 import { repairInput, type RepairJobEvent, type SupervisorEvent } from '../supervisor/repair.ts'
 import { AdvisorTurn, consult, type Reason } from './consult.ts'
 import { brief, excerpt } from './evidence.ts'
@@ -60,7 +61,7 @@ function addressedRequest(agent: Agent, message: UserMessage) {
   } catch { /* A plain routing notice is not an assignment. */ }
 }
 
-const INSPECTIONS = new Set(['read', 'grep', 'glob', 'web_fetch', 'web_search', 'job_output',
+const INSPECTIONS = new Set(['read', 'grep', 'glob', 'web_fetch', 'web_search', 'job_output', 'todo_write', 'list_subagent_models',
   'remote_ops_inventory', 'remote_ops_resources', 'remote_ops_inspect', 'remote_ops_resource_read'])
 
 function operation({ name, arguments: args }: ToolExecution, checkDelivery: boolean) {
@@ -72,7 +73,7 @@ function operation({ name, arguments: args }: ToolExecution, checkDelivery: bool
     if (args.mode === 'write') return 'remote-write'
   }
   if ((name === 'bash' || name === 'pwsh') && 'command' in args && typeof args.command === 'string') {
-    if (name === 'bash' && simpleRead(args.command)) return 'read'
+    if (simpleRead(args.command, name === 'pwsh')) return 'read'
     if (checkDelivery) return shellSignals(args.command, '').delivery
   }
 }
@@ -85,6 +86,7 @@ function notice(text: string) {
 const PAUSED = { kind: 'deny', reason: '本次操作尚未执行。先阅读顾问提示，核对证据和授权后重新决定，不要自动重试。',
   info: { name: 'AdvisorPause', code: 'ADVISOR_PAUSED' } } as const
 const WARNING = '仍有验证失败未解决，推送或远程写入尚未执行。先核对失败用例、断言和变更前版本；仅相同失败数不能证明是历史问题。顾问不能授权。'
+const UNKNOWN = { ...PAUSED, reason: '此前同一写入结果不明，本次未执行。请独立只读核对实际状态，不要自动重放。' }
 
 /** Rebase recorded files after a directory change, before any path or excerpt leaves the execution world. */
 async function evidenceScope(ctx: Context, cwd: string | undefined, run: AdvisorTurn, signal: AbortSignal, requested?: string[]) {
@@ -112,6 +114,8 @@ export function apply(ctx: Context, config: AdvisorConfig) {
   ctx.inject(['settings'], child => { child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)) })
   const runs = new Map<Agent, AdvisorTurn>()
   const previous = new WeakMap<Agent, { turn: number; cwd?: string; route: Route; task: ReturnType<typeof taskSummary> }>()
+  // Independent of task summaries and model selection. An unrelated SELECT cannot prove a retry is safe.
+  const unknownWrites = new WeakMap<Agent, Set<string>>()
   const pending = new Set<Promise<string>>()
   function close(agent: Agent) {
     const run = runs.get(agent)
@@ -142,7 +146,8 @@ export function apply(ctx: Context, config: AdvisorConfig) {
       const reason = trigger === 'intent' ? 'plan' : trigger
       let scope
       try {
-        scope = reason === 'plan' ? { files: [], changes: [], complete: true } : await evidenceScope(ctx, cwd, run, lifetime, input?.files)
+        scope = reason === 'plan' || reason === 'operation' ? { files: [], changes: [], complete: true }
+          : await evidenceScope(ctx, cwd, run, lifetime, input?.files)
       } catch (error) {
         if (!active()) { run.reject('cancelled'); return '' }
         if (error instanceof Error && error.name === 'FsError') {
@@ -200,12 +205,27 @@ export function apply(ctx: Context, config: AdvisorConfig) {
   // All siblings in the same batch see the same pause; only a new model step consumes the advice.
   ctx.on('tools/pre-execute', async (exec, next) => {
     const agent = exec.agent
-    const run = agent && runs.get(agent)
-    if (!agent || !run?.request || !current(agent, run)) return next()
+    if (!agent) return next()
+    const unknown = unknownWrites.get(agent)
+    if (unknown && exec.arguments && typeof exec.arguments === 'object') {
+      const args = exec.arguments as Record<string, unknown>
+      const action = operation(exec, true)
+      if (action && action !== 'read') {
+        const op = typeof args.command === 'string' && (exec.name === 'bash' || exec.name === 'pwsh')
+          ? shellOperation(args.command.trim(), String(args.workdir ?? ctx.get('workingDirectory')?.get(agent.session) ?? ''), action)
+          : remoteOperation(exec.name, args)
+        if (op && unknown.has(op.target)) return UNKNOWN
+      }
+    }
+    const run = runs.get(agent)
+    if (!run?.request || !current(agent, run)) return next()
     const review = !!run.failure && !run.deliveryReviewed
-    if (!run.queued && !review) return next()
-    const action = operation(exec, review)
+    const unresolved = run.incident?.outcome === 'unknown'
+    if (!run.queued && !review && !run.operationPending && !unresolved) return next()
+    const action = operation(exec, review || run.operationPending || unresolved)
     if (action === 'read') return next()
+    if (action && unresolved) return { ...PAUSED, reason: run.operationNotice() }
+    if (action && run.operationPending) return PAUSED
     if (run.queued) {
       const waiting = run.queued
       const text = await waiting.result
@@ -238,7 +258,11 @@ export function apply(ctx: Context, config: AdvisorConfig) {
       if (!executor || !advisor.provider || !advisor.model || matches(executor, advisor) ||
         session.header.origin === 'subagent' || session.header.delegationDepth ||
         session.header.agentPreset === 'dsh-superagent-router' || agent.id.startsWith('orchestrator-')) return
-      const run = new AdvisorTurn(event.time, event.data.turn, executor, advisor)
+      const run = new AdvisorTurn(event.time, event.data.turn, executor, advisor, target => {
+        let targets = unknownWrites.get(agent)
+        if (!targets) unknownWrites.set(agent, targets = new Set())
+        targets.add(target)
+      })
       if (prior && prior.turn + 1 === event.data.turn && matches(prior.route, advisor) &&
         prior.cwd === ctx.get('workingDirectory')?.get(session)) run.previous = prior.task
       runs.set(agent, run)
@@ -308,7 +332,10 @@ export function apply(ctx: Context, config: AdvisorConfig) {
         queue(agent, run, request(agent, run, reason, signal))
         return decision
       }
-      text = reason ? await request(agent, run, reason, signal) : run.takeNotice()
+      if (reason === 'operation') {
+        const guidance = run.denied ? '' : await request(agent, run, reason, signal)
+        text = [run.operationNotice(), guidance].filter(Boolean).join('\n')
+      } else text = reason ? await request(agent, run, reason, signal) : run.takeNotice()
     }
     if (!text || signal.aborted || !current(agent, run)) return decision
     return { ...decision, messages: [...decision.messages, notice(text)] }
@@ -320,6 +347,7 @@ export function apply(ctx: Context, config: AdvisorConfig) {
     if (text && (run.metrics.guidance || run.deliveryReviewed)) agent.steer(notice(text))
   })
   ctx.on('agent/disposed', ({ agent }) => {
+    unknownWrites.delete(agent)
     previous.delete(agent)
     close(agent)
   })

@@ -64,6 +64,8 @@ interface AdvisorSummary {
   calls: number; guidance: number; reviews: number; handoffs: number
   intentCalls: number; intentShared: number; intentPlans: number; intentFailures: number; intentTokens: number; intentMissing: number
   guidedChecks: number; guidedPassRate: number | null
+  confirmedWrites: number; failedWrites: number; unknownWrites: number; partialWriteTurns: number
+  databaseVerified: number; databaseRejected: number; databaseReadbacks: number; healthy: number; unhealthy: number
   passed: number; failed: number; unconfirmed: number; durationMs: number
   executorTokens: number; advisorTokens: number; executorMissing: number; advisorMissing: number
 }
@@ -296,6 +298,11 @@ export class OptimizationLedger {
         TOTAL(m ->> '$.intent.calls') AS intentCalls, TOTAL(m ->> '$.intent.shared') AS intentShared,
         TOTAL(m ->> '$.intent.plans') AS intentPlans, TOTAL(m ->> '$.intent.failures') AS intentFailures,
         TOTAL(m ->> '$.intent.tokens') AS intentTokens, TOTAL(m ->> '$.intent.missing') AS intentMissing,
+        TOTAL(m ->> '$.operations.confirmedWrites') AS confirmedWrites, TOTAL(m ->> '$.operations.failedWrites') AS failedWrites,
+        TOTAL(m ->> '$.operations.unknownWrites') AS unknownWrites, TOTAL(m ->> '$.operations.partial') AS partialWriteTurns,
+        TOTAL(m ->> '$.operations.databaseVerified') AS databaseVerified, TOTAL(m ->> '$.operations.databaseRejected') AS databaseRejected,
+        TOTAL(m ->> '$.operations.databaseReadbacks') AS databaseReadbacks,
+        TOTAL(m ->> '$.operations.healthy') AS healthy, TOTAL(m ->> '$.operations.unhealthy') AS unhealthy,
         TOTAL(handoffs) AS handoffs, TOTAL(result = 'passed') AS passed, TOTAL(result = 'failed') AS failed,
         TOTAL(result = 'unconfirmed') AS unconfirmed, COUNT(*) FILTER (WHERE guided AND result <> 'unconfirmed') AS guidedChecks,
         AVG(result = 'passed') FILTER (WHERE guided AND result <> 'unconfirmed') AS guidedPassRate,
@@ -318,6 +325,7 @@ export class OptimizationLedger {
         'Independence excludes advisor consultations and rejected attempts, not lightweight intent checks. Only trackedCompleted covers refusals.',
         'Intent tokens include shared assessments; never add intentShared to intentCalls or supervisorCalls.',
         'Guided pass rate covers observed post-guidance checks without handoff. Null means no samples.',
+        'Write receipts, database readbacks and health signals are not test results or proof that the task succeeded.',
         'Token totals include reported cache usage; missing counts identify calls without usage. They are not costs or estimated savings.',
         'Retention differs: observations expire after ninety days, recorded lessons persist until removed.'] }
   }

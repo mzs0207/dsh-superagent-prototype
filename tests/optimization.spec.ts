@@ -83,6 +83,19 @@ it('separates refused-only, retry-to-guidance, unavailable and legacy rows from 
     rejectedCompleted: 1, guidedCompleted: 1, unavailableCompleted: 1, rejectedTurns: 2, rejectionReasons: { scope: 2, permission: 1 },
     intentCalls: 1, intentShared: 1, intentTokens: 54, intentPlans: 0, intentFailures: 0, advisorTokens: 0, unconfirmed: 5 })
 })
+it('keeps operations and non-code evidence separate from tests, including older turns without those fields', async () => {
+  const start = Date.now() - 1_000
+  const base = { calls: 0, reviews: 0, guidance: 0, handoffs: 0, verification: 'unconfirmed' as const, afterGuidance: false,
+    executor: { tokens: 10, missing: 0 }, advisor: { tokens: 0, missing: 0 } }
+  for (const turn of [1, 2]) h.ctx.emit('dsh-superagent/advisor-turn', { sessionId: 'ordinary', turn, start, end: start + 10, status: 'completed',
+    metrics: turn === 1 ? base : { ...base, operations: { confirmedWrites: 2, failedWrites: 1, unknownWrites: 1, partial: true,
+      databaseVerified: 1, databaseRejected: 1, databaseReadbacks: 2, healthy: 3, unhealthy: 1 } } })
+  const report = (await h.api('GET', 'optimization')).body.advisor
+  expect(report).toMatchObject({ turns: 2, guidedChecks: 0, passed: 0, failed: 0, unconfirmed: 2, confirmedWrites: 2,
+    failedWrites: 1, unknownWrites: 1, partialWriteTurns: 1, databaseVerified: 1, databaseRejected: 1,
+    databaseReadbacks: 2, healthy: 3, unhealthy: 1 })
+})
+
 it('deduplicates assignment starts and discards evidence from rolled-back commands', async () => {
   const { ticket } = await h.acceptedTicket(feishu('optimization2', 'Fix a regression'))
   const assignment = ticket.assignments[0]!

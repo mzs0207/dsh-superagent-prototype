@@ -5,6 +5,7 @@ import { key } from '../core/ids.ts'
 import type { SupervisorFailure, Trigger, Verdict } from './judge.ts'
 import { actionArea, summarizeGoal } from './summary.ts'
 import { shellSignals } from './commands.ts'
+import { operationReceipt, remoteOperation, shellOperation, type Operation, type Receipt } from './operations.ts'
 import { Verification, type PytestRun } from './verification.ts'
 
 const FULL_SUITE = /(?:全量|全部|完整|整套|全服务)(?:回归|单元)?测试|(?:全部|全量)回归|\b(?:full (?:test )?suite|all tests)\b/i
@@ -84,6 +85,7 @@ interface Action {
   test?: string
   pytest?: PytestRun
   milestone?: string
+  operation?: Operation
   settled?: 'failed' | 'completed'
   promoted?: boolean
   jobWait?: boolean
@@ -100,34 +102,43 @@ function action(name: string, raw: string, start: number, cwd?: string): Action 
     return { start, activity: `修改:${actionArea(file)}`, edit: key(file),
       risk: /(?:^|[\\/])(?:alembic|migrations?|security|auth|permissions?|payments?|billing|transactions?)(?:[\\/._-]|$)/i.test(file) || file.endsWith('.sql') }
   }
-  if (name === 'remote_ops_resource_write' || (name === 'remote_ops_resource_sql' && args.mode !== 'read'))
-    return { start, activity: '远程写入:业务资源', risk: true, milestone: name }
+  if (name.startsWith('remote_ops_')) {
+    const operation = remoteOperation(name, args)
+    if (operation) {
+      const area = operation.kind === 'database' ? '数据库' : '运行环境'
+      return { start, operation, activity: `${operation.write ? '远程写入' : '核对'}:${area}`,
+        query: operation.write ? undefined : operation.target, risk: operation.write }
+    }
+  }
   if (name === 'subagent' || name === 'subagent_fork') return { start, activity: '委派:子任务' }
   if (name === 'job_output') return { start, activity: '收集:后台任务', jobWait: args.wait === true }
-  if (name === 'remote_ops_inspect') return { start, activity: '核对:运行环境', milestone: name }
   if (name === 'bash' || name === 'pwsh') {
     const command = String(args.command ?? '').trim()
     const area = actionArea(command)
-    const { test, pytest, milestone, risk } = shellSignals(command, String(args.workdir ?? cwd ?? ''))
-    const sensitive = risk || SHELL_RISK.test(command)
+    const directory = String(args.workdir ?? cwd ?? '')
+    const { test, pytest, milestone, risk, delivery } = shellSignals(command, directory)
+    const operation = shellOperation(command, directory, delivery)
+    const sensitive = risk || operation?.write || SHELL_RISK.test(command)
     if (test) {
       const targeted = /(?:\.[cm]?[jt]sx?|\.(?:py|go)|::\w+|\s-k\s|--filter\b|--test-name-pattern\b)/i.test(command)
       let category = '测试范围未定'
       if (targeted) category = '定向测试'
       else if (/(?:^|\s)(?:\S+\/)?tests?\/?(?=\s|$)|\b(?:npm|pnpm|yarn) test\s*$/.test(command)) category = '整目录测试'
-      return { start, activity: `${category}:${area}`, test, pytest, risk: sensitive }
+      return { start, activity: `${category}:${area}`, test, pytest, risk: sensitive, operation }
     }
+    if (operation) return { start, activity: `${operation.write ? '变更操作' : '核对'}:${area}`, operation, risk: sensitive }
     if (sensitive) return { start, activity: `变更操作:${area}`, risk: true, milestone }
     if (milestone) return { start, activity: `执行命令:${area}`, milestone }
     if (/(?:^|[;&|\n])\s*(?:rg|grep|cat|head|tail|find|ls|sed -n|git (?:show|diff|log|status|merge-base))(?=\s|$)/.test(command))
       return { start, activity: `检索:${area}`, query: key(name, command) }
     return { start, activity: `执行命令:${area}` }
   }
-  if (['read', 'grep', 'glob', 'remote_ops_resource_sql', 'remote_ops_resource_read', 'remote_ops_resources'].includes(name)) {
+  if (['read', 'grep', 'glob', 'remote_ops_resources'].includes(name)) {
     const { description: _, ...query } = args
-    const area = name === 'remote_ops_resource_sql' ? '数据库' : actionArea(String(args.file_path ?? args.path ?? args.pattern ?? ''))
-    return { start, activity: `${name === 'grep' || name === 'glob' ? '检索' : '读取'}:${area}`, query: key(name, JSON.stringify(query)),
-      milestone: name.startsWith('remote_ops_') ? name : undefined }
+    const area = actionArea(String(args.file_path ?? args.path ?? args.pattern ?? ''))
+    const target = key(name, JSON.stringify(query))
+    return { start, activity: `${name === 'grep' || name === 'glob' ? '检索' : '读取'}:${area}`, query: target,
+      milestone: name === 'remote_ops_resources' ? target : undefined }
   }
 }
 
@@ -154,6 +165,7 @@ export class RepairTurn {
   private risk = false
   reviewRisk = false
   private lastProgress: number
+  private operationFailed = false
   private waiting?: { since: number } & Partial<Record<WaitMetric, { since: number; ids: Set<string> }>>
   private lastCheckEnd = 0
   private checked = false
@@ -176,7 +188,8 @@ export class RepairTurn {
   private edits = 0
   revision = 0
 
-  constructor(readonly start: number, readonly turn: number, private readonly prior?: RepairContext) {
+  constructor(readonly start: number, readonly turn: number, private readonly prior?: RepairContext,
+    private readonly onOperation?: (op: Operation, receipt: Receipt) => void) {
     this.lastProgress = start
   }
 
@@ -191,6 +204,7 @@ export class RepairTurn {
     this.advisedEffort = undefined
     this.notes = []
     this.queries.clear()
+    this.operationFailed = false
     this.trigger = this.inputs++ ? 'scope-change' : 'request'
     this.verification.reset()
 
@@ -276,9 +290,27 @@ export class RepairTurn {
 
   private progressAt(milestone: string, time: number) {
     // Polling an unchanged probe must not keep the stall clock alive indefinitely.
-    if (this.milestones.has(milestone)) return
+    if (this.milestones.has(milestone) || this.milestones.size >= 256) return
     this.milestones.add(milestone)
     this.lastProgress = time
+  }
+
+  private recordOperation(op: Operation, output: string, error: boolean, time: number, code?: string) {
+    const receipt = operationReceipt(op, output, error, code)
+    if (receipt.state === 'ok') this.progressAt(receipt.progressKey ?? op.target, time)
+    if (receipt.state === 'unknown' || receipt.state === 'failed') {
+      this.risk = true
+      this.advisedEffort = undefined
+      if (op.write || receipt.health === false || receipt.cause === 'partial') {
+        this.operationFailed = true
+        this.trigger = 'failure'
+        this.acceptance = receipt.state === 'unknown' ? '写入结果不明' : '业务操作失败'
+        this.checked = false
+        this.revision++
+      }
+    } else if (receipt.state === 'ok') this.operationFailed = false
+    this.onOperation?.(op, receipt)
+    return receipt.state
   }
 
   /** DSH registers foreground shells too. Their exit marker precedes the actual diagnostic by a few ms. */
@@ -287,7 +319,7 @@ export class RepairTurn {
     if (event.type === 'job/registered') {
       const callId = event.data.toolCall?.callId
       const item = callId && run?.pending.get(callId)
-      if (callId && item && (item.test || item.milestone)) jobs.set(jobId, { callId, item })
+      if (callId && item && (item.test || item.milestone || item.operation)) jobs.set(jobId, { callId, item })
       return
     }
     const entry = jobs.get(jobId)
@@ -301,6 +333,7 @@ export class RepairTurn {
       return
     }
     if (!item.promoted) return
+    if (item.operation) run?.recordOperation(item.operation, detail, failed, event.time)
     if (!failed && item.milestone) run?.progressAt(item.milestone, event.time)
     if (!item.test) return
     if (!failed) run?.progressAt(item.test, event.time)
@@ -372,16 +405,21 @@ export class RepairTurn {
       }
       // A wait can time out or be interrupted before the job itself settles.
       if (item.jobWait) this.endWait('jobOutputWaitMs', message.toolCallId, time)
-      const result = item.test || item.milestone ? text(message.content) : ''
+      const result = item.test || item.milestone || item.operation ? text(message.content) : ''
       const failedExit = !!message.isError || item.settled === 'failed'
-      const pending = !item.settled && RUNNING.test(result)
+      const pending = !item.settled && !failedExit && RUNNING.test(result) &&
+        (!item.operation || ['remote', 'push', 'health', 'backup'].includes(item.operation.kind))
       item.promoted = pending
+      const operation = item.operation && !pending
+        ? this.recordOperation(item.operation, result, failedExit, time, event.data.error?.code) : undefined
       let check: ReturnType<typeof checkOutcome> | undefined = item.test ? checkOutcome(result, failedExit) : undefined
       if (check === 'pending' && item.settled) check = failedExit ? 'failed' : 'unconfirmed'
-      const failed = failedExit || check === 'failed' || (!!item.milestone && FAILED.test(result))
+      const failed = failedExit || operation === 'failed' || operation === 'unknown' || check === 'failed' || (!!item.milestone && FAILED.test(result))
       const passed = check === 'passed'
       let outcome = '成功'
-      if (failed) outcome = '失败'
+      if (operation === 'unknown') outcome = '结果不明'
+      else if (operation === 'unconfirmed') outcome = '结果未确认'
+      else if (failed) outcome = '失败'
       else if (pending) outcome = '后台执行'
       else if (passed) outcome = '通过'
       else if (item.test) outcome = '结果未确认'
@@ -390,7 +428,7 @@ export class RepairTurn {
       if (this.recent.length === 6) this.recent.shift()
       this.recent.push(`${item.activity}:${outcome}`)
       if (item.diagnosis && !message.isError) this.diagnosis(time)
-      if (item.query && !message.isError) {
+      if (item.query && !failed && (!operation || operation === 'ok')) {
         this.reads++
         if (this.queries.has(item.query)) {
           if (++this.repeated === 1) this.trigger = 'repeat'
@@ -400,7 +438,10 @@ export class RepairTurn {
       }
       if (item.risk || message.isError) this.risk = true
       if (item.risk && !failed) this.reviewRisk = true
-      if (item.milestone && !failed && !pending && !INTERRUPTED.test(result)) this.progressAt(item.milestone, time)
+      if (item.milestone && !failed && !pending && !INTERRUPTED.test(result) && result.trim() &&
+        !/^\s*\{[\s\S]*?"ok"\s*:\s*false/.test(result) && !/^(?:ERROR:|fatal:|Traceback \(most recent call last\))/im.test(result)) {
+        this.progressAt(item.milestone, time)
+      }
       if (item.test && check) {
         this.metrics.checks++
         this.metrics.verificationMs += Math.max(0, time - Math.max(item.start, this.lastCheckEnd))
@@ -443,7 +484,7 @@ export class RepairTurn {
     }
     if (event.type !== 'step/end') return
     this.metrics.steps++
-    if (!this.waiting && time - this.lastProgress >= 180_000 && !this.sent.has('stall')) {
+    if (!this.waiting && !this.operationFailed && time - this.lastProgress >= 180_000 && !this.sent.has('stall')) {
       this.trigger ??= 'stalled'
       this.remind('stall', '近 3 分钟未检测到明确进展信号。若仍有阻碍，说明缺口并调整方法；正在执行的任务等完成通知。')
     }

@@ -795,6 +795,42 @@ it('uses real test output after job settlement, redacts wrapper details and noti
   d.end()
 })
 
+it('credits distinct successful database targets and writes, not polling, descriptions or failed receipts', async () => {
+  const { driver } = await setup()
+  const d = driver()
+  d.start(); await d.next(human('核对开发和测试数据库'))
+  const read = { resource: 'one', mode: 'read', sql: 'SELECT count(*) FROM a' }
+  const result = '{"ok":true,"mode":"read","committed":false,"rows":[["3"]]}'
+  for (const args of [read, { ...read, resource: 'two' }, { ...read, sql: 'SELECT count(*) FROM b' }]) {
+    await d.tool('remote_ops_resource_sql', args, result, false, 120_000); d.finish()
+    expect(await d.next()).not.toContain('3 分钟')
+  }
+  await d.tool('remote_ops_resource_sql', { ...read, mode: 'write' }, '{"ok":true,"mode":"write","committed":true}', false, 120_000)
+  d.finish(); expect(await d.next()).not.toContain('3 分钟')
+  await d.tool('remote_ops_resource_sql', { ...read, description: 'retry' }, result, false, 95_000)
+  await d.tool('remote_ops_resource_read', { path: '/x' }, '{"ok":false}', false, 90_000)
+  d.finish(); expect(await d.next()).toContain('3 分钟')
+  d.end()
+})
+
+it('requires backup evidence, not a progress message or a repeated digest, to reset the stall clock', async () => {
+  const { driver } = await setup()
+  const d = driver()
+  d.start(); await d.next(human('备份数据库并核对'))
+  const command = 'set -e\ndocker exec db pg_dump app > snapshot.sql\nsha256sum snapshot.sql'
+  const digest = 'ab'.repeat(32) + '  snapshot.sql'
+  await d.tool('bash', { command: 'set -e\nremote "docker exec db pg_dump -Fc app > backup.dump"\nremote "shasum backup.dump"' },
+    'backup_hash=' + 'cd'.repeat(20), false, 181_000)
+  d.finish(); expect(await d.next()).not.toContain('3 分钟')
+  await d.tool('bash', { command }, digest, false, 181_000)
+  d.finish(); expect(await d.next()).not.toContain('3 分钟')
+  await d.tool('bash', { command: command + '\necho done' }, digest, false, 100_000)
+  await d.tool('bash', { command: 'echo "docker exec db pg_dump -Fc app > backup.dump"; echo sha256sum' }, 'de'.repeat(32), false, 40_000)
+  await d.tool('bash', { command: command.replaceAll('snapshot', 'other') }, 'backup started', false, 41_000)
+  d.finish(); expect(await d.next()).toContain('3 分钟')
+  d.end()
+})
+
 it('credits a delivered background push once, but not failed commands, repeated probes or polling', async () => {
   const { driver } = await setup()
   const d = driver()
