@@ -2,8 +2,13 @@ import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 
 interface Usage { tokens: number; missing: number }
+export type Rejection = 'arguments' | 'scope' | 'permission' | 'workspace' | 'busy' | 'budget' | 'cancelled' | 'tool'
 export interface AdvisorMetrics {
   calls: number
+  /** Lightweight routing is not a technical consultation and never uses its budget. */
+  intent?: Usage & { calls: number; shared: number; plans: number; failures: number }
+  /** Absent on older turns where zero calls did not distinguish rejected requests. */
+  rejections?: Partial<Record<Rejection, number>>
   guidance: number
   reviews: number
   handoffs: number

@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process'
+import { lstatSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent, type CreateAgentOptions, type ModelSelection } from '@deepseek-ai/dsh-agent'
-import { createAssistantMessage, createUserMessage, LlmAdapter, LlmRuntime, ToolCallId, type GenerateOptions, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createUserMessage, LlmAdapter, LlmRuntime, ReasoningEffortId, ToolCallId, type GenerateOptions, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { foldSubagentDescriptor, type SubagentActivationSpec, type SubagentProvider, type SubagentResult } from '@deepseek-ai/dsh-subagent'
@@ -14,6 +15,10 @@ import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
 import { afterEach, expect, it, vi } from 'vitest'
 import * as advisor from '../src/advisor/index.ts'
 import { scopedTarget } from '../src/advisor/paths.ts'
+import { installConvergence } from '../src/supervisor/convergence.ts'
+import { Store } from '../src/app/store.ts'
+import { OptimizationLedger } from '../src/app/optimization.ts'
+import { HealthBoard } from '../src/infra/health.ts'
 
 const executor = { provider: 'test', model: 'small' }, expert = { provider: 'test', model: 'large' }
 const takeover = JSON.stringify({ action: 'takeover', advice: '修正空输入分支，再跑原用例。' })
@@ -30,6 +35,8 @@ async function setup(answer: string | string[] = guide, options = { advisor: exp
   new SystemPrompt(ctx, SystemPrompt.Config({}))
   const tools = new ToolRuntime(ctx), llm = new LlmRuntime(ctx)
   const calls: GenerateOptions[] = [], activations: SubagentActivationSpec[] = []
+  const intents: GenerateOptions[] = []
+  let intentReply: (request: GenerateOptions) => string | StreamChunk[] | Promise<string> = () => '{"needsPlan":false}'
   const agents = new Map<string, Agent>()
   const journals: Session[] = []
   ctx.reflect.provide('agents', {
@@ -65,9 +72,16 @@ async function setup(answer: string | string[] = guide, options = { advisor: exp
     },
   })
   class Adapter extends LlmAdapter {
+    override async resolveModel(provider: string, model: string) {
+      return { provider, id: model, name: model, reasoning: { efforts: [{ id: ReasoningEffortId('low'), name: 'Low' }] } }
+    }
     async *stream(request: GenerateOptions): AsyncGenerator<StreamChunk> {
-      calls.push(request)
-      const text = typeof answer === 'string' ? answer : answer[calls.length - 1]!
+      const intent = request.purpose === 'advisor-intent'
+      if (intent) intents.push(request)
+      else calls.push(request)
+      const response = typeof answer === 'string' ? answer : answer[calls.length - 1]!
+      const text = intent ? await intentReply(request) : response
+      if (typeof text !== 'string') { yield* text; return }
       yield { type: 'block-end', index: 0, block: { type: 'text', text } }
       yield { type: 'usage', usage: { inputTokens: 4, outputTokens: 3, cacheWriteTokens: 8, totalTokens: 15 } }
       yield { type: 'finish', reason: { kind: 'stop' } }
@@ -80,6 +94,10 @@ async function setup(answer: string | string[] = guide, options = { advisor: exp
     resolve: (file: string, options?: { cwd?: string }) => realpath(isAbsolute(file) ? file : `${options?.cwd ?? workspace}${sep}${file}`),
     processPath: (path: string) => path,
     contains: (root: string, file: string) => file === root || file.startsWith(root + sep),
+    lstat: async (file: string) => {
+      const stat = lstatSync(file, { throwIfNoEntry: false })
+      return stat && { type: stat.isFile() ? 'file' : 'other' }
+    },
     readBytes: (file: string) => readFile(file),
   } : {
     resolve: async (path: string) => path, contains: (_root: string, path: string) => !path.startsWith('../'),
@@ -154,13 +172,14 @@ async function setup(answer: string | string[] = guide, options = { advisor: exp
     const check = (result = '1 failed') => tool('bash', { command: 'pnpm test parse.spec.ts' }, result)
     return { start, input, next, emit, tool, edit, check, ask, agent, switchTo: (model: ModelSelection) => { route = model; emit('model/selection', model) } }
   }
-  return { ctx, tools, calls, activations, journals, plugin, driver, dispose, completed,
+  return { ctx, tools, calls, intents, activations, journals, plugin, driver, dispose, completed,
+    onIntent: (fn: typeof intentReply) => { intentReply = fn },
     moveTo: (path: string) => { cwd = path },
     onChild: (fn: typeof childRun) => { childRun = fn } }
 }
 
 it('spends no advisor calls on simple work, unconfigured advisors, router, subagents or the advisor itself', async () => {
-  const { driver, calls } = await setup()
+  const { driver, calls, intents } = await setup()
   const simple = driver()
   await simple.start('修正文案'); simple.edit(); await simple.next(); simple.check('1 passed'); await simple.next()
   simple.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
@@ -171,6 +190,8 @@ it('spends no advisor calls on simple work, unconfigured advisors, router, subag
   const disabled = await setup(guide, { advisor: { provider: '', model: '' } })
   const d = disabled.driver(); await d.start('@advisor 检查'); expect(await d.ask()).toBeUndefined()
   expect(disabled.calls).toHaveLength(0)
+  expect(disabled.intents).toHaveLength(0)
+  expect(intents).toHaveLength(1)
 })
 
 it('uses any existing session selection and skips the advisor only on an exact provider and model match', async () => {
@@ -222,8 +243,8 @@ it('recognizes a manual Worker assignment without forwarding unrelated ticket co
 const plan = JSON.stringify({ goal: '保留解析行为', files: ['src/parse.ts'], steps: ['拆出校验', '复用解析器'],
   constraints: ['不改变返回值'], checks: ['空输入仍返回空串'] })
 
-it('keeps simple deployment and access lookups local, not design or implementation requests', async () => {
-  const { driver, calls } = await setup(plan)
+it('uses a bounded tool-free Luna verdict rather than keyword matches for planning', async () => {
+  const { driver, calls, intents, onIntent } = await setup(plan)
   for (const task of ['帮我查一下服务部署在哪，给个文档链接', '为什么这个接口没有权限？', '查看生产环境的部署地址',
     '只读，排查鉴权失败的原因', '只查权限，不要修改', '查询迁移状态', 'Where is the production deployment?', 'Check the current auth configuration']) {
     const d = driver(task)
@@ -232,11 +253,189 @@ it('keeps simple deployment and access lookups local, not design or implementati
   const worker = driver('worker-lookup')
   await worker.start(JSON.stringify({ trigger: { trigger_id: 'r', text: '查询生产环境配置' } }), true)
   expect(calls).toHaveLength(0)
-  for (const task of ['修复鉴权失败的问题', '先查权限再修改校验', '如何设计权限迁移方案？', '请部署到生产环境', '重构登录模块']) {
-    expect(await driver(task).start(task)).toContain('保留解析行为')
-  }
+  expect(intents[0]).toMatchObject({ provider: 'test', model: 'gpt-6-luna', reasoningEffort: 'low', tools: [], purpose: 'advisor-intent' })
+  expect(intents.at(-1)?.messages).toMatchObject([{ content: [{ text: expect.stringContaining('查询生产环境配置') }] }])
+  const d = driver('semantic')
+  expect(await d.start('重构登录模块')).toBe('')
+  expect(calls).toHaveLength(0)
+  onIntent(() => '{"needsPlan":true}')
+  const before = intents.length
+  expect(await d.next(d.input('两边必须保持一致，旧客户端也得照常工作'))).toContain('保留解析行为')
+  await d.next()
+  expect(intents).toHaveLength(before + 1)
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).toMatchObject({ ...expert, purpose: 'advisor' })
+  expect(d.agent.model.current()).toEqual(executor)
   const explicit = await setup()
   expect(await explicit.driver().start('@advisor 为什么授权失败？')).toContain('先验证空输入')
+  expect(explicit.intents).toHaveLength(0)
+})
+
+it('separates technical examples from deployment intent without suppressing explicit plans or advisor requests', async () => {
+  const { calls, driver, intents, onIntent } = await setup(plan)
+  const samples = [
+    '请排查接口错误\n账号是 “deploy”，网络不通',
+    '帮我分析错误原因\n[deploy] 连接出现异常',
+    '检查服务是否正常\n[deploy] host unreachable',
+    '分析报错：deploy failed at step 2',
+    '查一下 https://deploy.example.invalid/auth?user=deploy 的连接状态',
+    '查看日志\n[ERROR] deploy: permission denied',
+    '调查登录失败\n```sh\ndeploy production\n```',
+    '看看配置 user=deploy 为什么不工作',
+    '看下这个错误\n> deploy production\n> fix auth',
+    '查一下 ssh deploy@host.example.invalid 的错误',
+    'Explain this command: `deploy production`',
+    '调查登录失败\n{"username":"deploy","command":"migrate"}',
+  ]
+  for (const [n, task] of samples.entries()) await driver(`lookup-${n}`).start(task)
+  expect(calls).toHaveLength(0)
+  expect(JSON.stringify(intents.map(call => call.messages))).not.toMatch(/deploy|host\.example|migrate|host unreachable/)
+  onIntent(() => '{"needsPlan":true}')
+  for (const task of ['日志里显示 “deploy”，请修复鉴权逻辑', '先查看配置，再部署到生产环境', 'Please deploy to production after checking `git status`',
+    '只读：设计一个并发事务方案', '帮我执行命令：`deploy production`']) {
+    expect(await driver(task).start(task)).toContain('保留解析行为')
+  }
+  const manual = await setup()
+  expect(await manual.driver().start('@advisor 解释日志中的 “deploy”')).toContain('先验证空输入')
+})
+
+it('sends only the addressed request to Luna and meters it separately from the two consultations', async () => {
+  const { ctx, calls, intents, driver } = await setup()
+  const observed: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', row => { observed.push(row.metrics) })
+  const d = driver('worker-99')
+  await d.start(JSON.stringify({ trigger: { trigger_id: 'a', text: '同步两地进度\nTOKEN=not-for-luna\n> earlier-message\n```js\nprivateCode()\n```\n用户 someone@example.com /home/user/secret.ts' },
+    historical_memory: 'not-a-trigger' }), true)
+  d.tool('bash', { command: 'env' }, 'hidden-shell-output')
+  d.edit(); await d.next()
+  await d.ask(); await d.ask()
+  d.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  expect(intents).toHaveLength(1)
+  const payload = JSON.stringify(intents[0]!.messages)
+  expect(payload).toContain('同步两地进度')
+  expect(payload).not.toMatch(/earlier-message|not-for-luna|not-a-trigger|privateCode|someone|secret\.ts|hidden-shell-output|x\.trim/)
+  expect(calls).toHaveLength(2)
+  expect(observed).toMatchObject([{ calls: 2, intent: { calls: 1, shared: 0, plans: 0, tokens: 15 }, advisor: { tokens: 30 } }])
+  expect(JSON.stringify(observed)).not.toContain('同步两地进度')
+})
+
+it.each(['{"needsPlan":"true"}', '{"needsPlan":true,"action":"takeover"}', 'yes', 'not JSON'])(
+  'ignores an invalid intent verdict without falling back to keyword routing: %s', async invalid => {
+    const { driver, calls, onIntent, intents, activations } = await setup(takeover)
+    onIntent(() => invalid)
+    const d = driver()
+    expect(await d.start('部署到生产环境')).toBe('')
+    await d.next()
+    expect(intents).toHaveLength(1)
+    expect(calls).toHaveLength(0)
+    expect(activations).toHaveLength(0)
+  })
+
+it('rejects a Luna stream with tool instructions even when the final JSON requests a plan', async () => {
+  const { driver, calls, onIntent } = await setup(plan)
+  onIntent(() => [
+    { type: 'tool-call-delta', id: ToolCallId('no'), index: 0, name: 'write', argumentsDelta: '{}' },
+    { type: 'block-end', index: 1, block: { type: 'text', text: '{"needsPlan":true}' } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  expect(await driver().start('重构解析器')).toBe('')
+  expect(calls).toHaveLength(0)
+})
+
+it.each(['deadline', 'steer', 'model', 'unload'])('does not wait for or honor an obsolete intent decision on %s', async cause => {
+  const { driver, calls, intents, onIntent, plugin } = await setup(plan)
+  const started = Promise.withResolvers<void>(), pending = Promise.withResolvers<string>()
+  const deadline = new AbortController()
+  if (cause === 'deadline') vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal)
+  onIntent(() => { started.resolve(); return pending.promise })
+  const d = driver()
+  const step = d.start('重构共享配置')
+  await started.promise
+  if (cause === 'deadline') deadline.abort()
+  if (cause === 'steer') d.input('停下，改成只读')
+  if (cause === 'model') d.switchTo(expert)
+  if (cause === 'unload') await plugin.dispose()
+  expect(await step).toBe('')
+  expect(intents[0]?.signal?.aborted).toBe(true)
+  pending.resolve('{"needsPlan":true}')
+  expect(calls).toHaveLength(0)
+})
+
+it('shares a matching Luna request with supervision, including guidance on a Worker assignment', async () => {
+  const { ctx, driver, intents, calls, onIntent } = await setup(plan)
+  const directory = await mkdtemp(join(tmpdir(), 'advisor-shared-'))
+  const store = new Store(join(directory, 'state.sqlite'))
+  const ledger = new OptimizationLedger(store, new HealthBoard().claim('optimization'), () => {}, () => 2000)
+  const stop = installConvergence(ctx, store, ledger, { useModel: true, provider: 'test', model: 'gpt-6-luna', reasoningEffort: 'low' })
+  const stats: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', s => { stats.push(s.metrics.intent) })
+  try {
+    onIntent(() => JSON.stringify({ needsPlan: true, supervision: { effort: 'original', action: 'focus' } }))
+    const d = driver('worker-joint')
+    const note = await d.start(JSON.stringify({ trigger: { trigger_id: 'r', text: '改造两端协议，原有读者要继续工作' },
+      historical_memory: 'hidden worker history' }), true)
+    expect(note).toContain('保留解析行为')
+    expect(note).toContain('回到当前问题')
+    expect(intents).toHaveLength(1)
+    expect(JSON.stringify(intents[0]!.messages)).not.toContain('hidden worker history')
+    expect(calls.map(c => c.purpose)).toEqual(['advisor'])
+    d.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    expect(stats).toMatchObject([{ calls: 1, shared: 1, plans: 1 }])
+    expect(ledger.records().items.find(item => item.kind === 'repair-turn')?.repair)
+      .toMatchObject({ supervisorCalls: 1, supervisorAdvice: 1, supervisorFailures: 0 })
+  } finally {
+    await stop()
+    store.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+it('keeps real provider errors separate from malformed joint decisions without retrying the same assessment', async () => {
+  const { ctx, driver, calls, intents, onIntent } = await setup(plan)
+  const directory = await mkdtemp(join(tmpdir(), 'advisor-transport-'))
+  const store = new Store(join(directory, 'state.sqlite'))
+  const ledger = new OptimizationLedger(store, new HealthBoard().claim('optimization'), () => {}, () => 2000)
+  const stop = installConvergence(ctx, store, ledger, { useModel: true, provider: 'test', model: 'gpt-6-luna', reasoningEffort: 'low' })
+  try {
+    onIntent(() => [{ type: 'finish', reason: { kind: 'error', failure: { code: 'RATE_LIMIT', message: 'private provider output' } } }])
+    const d = driver()
+    expect(await d.start('帮我重构模块')).toBe('')
+    d.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    expect(intents).toHaveLength(1)
+    expect(calls).toHaveLength(0)
+    const item = ledger.records().items.find(row => row.kind === 'repair-turn')
+    expect(item?.repair?.supervisorErrors).toMatchObject([{ trigger: 'request', reason: 'rate-limited' }])
+    expect(JSON.stringify(item)).not.toContain('private provider output')
+  } finally {
+    await stop()
+    store.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+it('does not send advisor text to a different supervisor model or escalate on a failed intent request', async () => {
+  const { ctx, driver, intents, calls, onIntent } = await setup('{"effort":"original","action":"continue"}')
+  const directory = await mkdtemp(join(tmpdir(), 'advisor-split-'))
+  const store = new Store(join(directory, 'state.sqlite'))
+  const ledger = new OptimizationLedger(store, new HealthBoard().claim('optimization'), () => {}, () => 2000)
+  const stop = installConvergence(ctx, store, ledger, { useModel: true, provider: 'test', model: 'other-judge', reasoningEffort: 'low' })
+  const stats: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', s => { stats.push(s.metrics) })
+  try {
+    onIntent(() => { throw new Error('private upstream failure') })
+    const d = driver()
+    expect(await d.start('修复私有接口兼容')).toBe('')
+    expect(intents).toHaveLength(1)
+    expect(calls.map(c => c.purpose)).toEqual(['supervision'])
+    expect(JSON.stringify(calls[0]!.messages)).not.toContain('私有接口')
+    d.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    expect(stats).toMatchObject([{ calls: 0, intent: { calls: 1, shared: 0, failures: 1 } }])
+    expect(JSON.stringify(stats)).not.toContain('private')
+  } finally {
+    await stop()
+    store.close()
+    await rm(directory, { recursive: true, force: true })
+  }
 })
 
 it('keeps the actual test summary when the shell job settles before its foreground result', async () => {
@@ -282,6 +481,81 @@ it.each([
   await d.start(); d.edit(); d.tool('bash', { command }, output)
   d.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
   expect(outcomes).toEqual([verification])
+})
+
+it('ignores runner probes including missing tools without suppressing a later real pass', async () => {
+  const { driver, ctx, calls } = await setup()
+  const outcomes: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', row => { outcomes.push(row.metrics.verification) })
+  const d = driver()
+  await d.start(); d.edit()
+  for (const command of [
+    'python -m pytest --version', 'env PYTHONPATH=src "$PY" -m pytest -V', 'pytest -h', 'pytest --help',
+    'pytest --co -q', 'pytest tests --collect-only', 'pytest --markers', 'pytest --fixtures',
+    'pytest --setup-plan', 'python -m unittest --help', 'vitest list', 'pnpm exec vitest --version',
+    'node --test --help', 'jest --listTests', 'command -v pytest', 'which pytest', 'python -c "import pytest"',
+    `python - <<'PY'\nsubprocess.run([sys.executable, '-m', 'pytest', '--version'])\nPY`,
+  ]) {
+    d.tool('bash', { command }, "No module named 'pytest'\n[exit code: 1]", true)
+    expect(await d.next()).toBe('')
+  }
+  d.tool('bash', { command: 'pytest --version && python -m pytest -v tests/test_parse.py' }, 'pytest 9.0\n3 passed')
+  await d.next()
+  d.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  expect(calls).toHaveLength(0)
+  expect(outcomes).toEqual(['passed'])
+})
+
+it('requires all failed pytest node IDs on the current revision, even across split reruns', async () => {
+  const { driver, ctx, calls } = await setup()
+  const outcomes: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', row => { outcomes.push(row.metrics.verification) })
+  const d = driver()
+  await d.start(); d.edit('src/auth/checks.py')
+  const run = (args: string, result: string, workdir = '/repo') =>
+    d.tool('bash', { workdir, command: `PYTHONPATH=src python -m pytest -q ${args}` }, result)
+  const a = 'tests/test_auth.py::TestLogin::test_result[empty]'
+  const b = 'tests/test_auth.py::TestLogin::test_result[expired]'
+  const c = 'tests/test_session.py::test_age'
+  run('tests -k session', `FAILED ${a} - bad input\nFAILED ${b}\nFAILED ${c}\n3 failed, 6 passed, 6 deselected`)
+  run(`${a} ${c}`, '2 passed')
+  run(b, '1 passed', '/different')
+  run('tests/test_other.py::TestLogin::test_result', '3 passed')
+  run('tests/test_auth.py -k result', '2 passed, 1 deselected')
+  expect(await d.next()).toBe('')
+  d.edit('src/auth/checks.py')
+  run(b, '1 passed')
+  expect(await d.next()).toBe('')
+  run(`tests/test_session.py::test_age ${a}`, '2 passed')
+  expect(await d.next()).toContain('技术建议')
+  expect(calls).toHaveLength(1)
+  d.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  expect(outcomes).toEqual(['passed'])
+})
+
+it('accepts an unfiltered pytest function rerun covering its failed parameters, not a skip or truncated summary', async () => {
+  const { ctx, driver } = await setup()
+  const outcomes: string[] = []
+  ctx.on('dsh-superagent/advisor-turn', ({ metrics }) => { outcomes.push(metrics.verification) })
+  for (const scenario of ['complete', 'skipped', 'short', 'partial-list', 'different-case', 'verbose']) {
+    const d = driver(scenario)
+    await d.start(); d.edit()
+    const nodes = ['one', 'two', 'three'].map(param => `tests/test_schema.py::test_rows[${param}]`)
+    const failures = nodes.slice(0, scenario === 'partial-list' ? 2 : 3).map(n => `FAILED ${n} - AssertionError`).join('\n')
+    d.tool('bash', { command: 'pytest -q tests/test_schema.py -k rows' }, `${failures}\n3 failed, 6 passed, 6 deselected\n[exit code: 1]`)
+    if (scenario === 'verbose') {
+      d.tool('bash', { command: 'pytest -v tests/test_schema.py -k new_filter' },
+        nodes.map(n => `${n} PASSED [100%]`).join('\n') + '\n3 passed, 5 deselected')
+    } else {
+      const selected = scenario === 'different-case' ? 'test_rows[other]' : 'test_rows'
+      let result = '6 passed'
+      if (scenario === 'skipped') result = '6 passed, 1 skipped'
+      if (scenario === 'short') result = '1 passed'
+      d.tool('bash', { command: `pytest -q tests/test_schema.py::${selected} tests/test_schema.py::test_other` }, result)
+    }
+    d.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  }
+  expect(outcomes).toEqual(['passed', 'failed', 'failed', 'failed', 'failed', 'passed'])
 })
 
 it('does not clear a failing loop by running a different set of targets or switching workdirs', async () => {
@@ -338,15 +612,18 @@ it('confines discovery handoffs when a symlink followed by a parent segment has 
   } finally { await rm(base, { recursive: true, force: true }) }
 })
 
-it('tracks evidence, manual scope and handoff only in a linked checkout, including a change of cwd', async () => {
+it.each(['feature', 'group/team/feature'])('tracks evidence and handoff inside a registered checkout at %s', async location => {
   const repo = await realpath(await mkdtemp(join(tmpdir(), 'advisor-root-')))
-  const worktree = join(repo, '.worktrees', 'feature')
-  const relative = '.worktrees/feature/parser.ts'
+  const worktree = join(repo, '.worktrees', location)
+  const relative = `.worktrees/${location}/src/parser.ts`
   try {
     const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' })
     git('init', '-q')
     git('worktree', 'add', '--orphan', '-b', 'feature', worktree)
+    await mkdir(join(worktree, 'src'))
     await writeFile(join(repo, relative), 'return x')
+    await mkdir(join(worktree, 'foreign', '.git'), { recursive: true })
+    await writeFile(join(worktree, 'foreign', 'code.ts'), 'unrelated checkout')
     await writeFile(join(repo, 'private.ts'), 'outside checkout')
     await symlink(join(repo, 'private.ts'), join(worktree, 'link.ts'))
     await mkdir(join(repo, '.worktrees', 'fake'))
@@ -355,11 +632,11 @@ it('tracks evidence, manual scope and handoff only in a linked checkout, includi
     const { driver, calls, activations, onChild, completed, moveTo, ctx } = await setup([takeover, guide], { advisor: expert }, repo)
     const d = driver()
     await d.start(); d.edit(relative)
-    for (const unsafe of ['.worktrees/fake/parser.ts', '.worktrees/feature/link.ts', '../private.ts']) {
+    for (const unsafe of ['.worktrees/fake/parser.ts', `.worktrees/${location}/link.ts`, `.worktrees/${location}/foreign/code.ts`, '../private.ts']) {
       await expect(d.ask('核实范围', [unsafe])).rejects.toThrow()
     }
     for (const name of ['.env', '.git', 'secret.yml', 'private-key.pem']) {
-      await expect(d.ask('核实范围', [`.worktrees/feature/${name}`])).rejects.toThrow()
+      await expect(d.ask('核实范围', [`.worktrees/${location}/${name}`])).rejects.toThrow()
     }
     expect(calls).toHaveLength(0)
     const accepted: string[] = []
@@ -380,7 +657,7 @@ it('tracks evidence, manual scope and handoff only in a linked checkout, includi
     expect(JSON.stringify(calls[0]!.messages)).not.toContain(repo)
     expect(JSON.stringify(activations[0]!.prompt)).toContain(relative)
     moveTo(worktree)
-    await d.ask('核对修改', ['parser.ts'])
+    await d.ask('核对修改', ['src/parser.ts'])
     expect(JSON.stringify(calls[1]!.messages)).toContain('x.trim()')
     expect(JSON.stringify(calls[1]!.messages)).not.toContain(repo)
     const automatic = await setup(takeover, { advisor: expert }, repo)
@@ -411,7 +688,8 @@ it('does not turn successful git delivery, environment checks and validation int
 })
 
 it('gives a scoped plan without treating its file suggestions as permissions', async () => {
-  const { driver, calls, activations } = await setup(plan)
+  const { driver, calls, activations, onIntent } = await setup(plan)
+  onIntent(() => '{"needsPlan":true}')
   const d = driver()
   const note = await d.start('重构解析器')
   for (const part of ['保留解析行为', 'src/parse.ts', '拆出校验', '复用解析器', '不改变返回值', '空输入仍返回空串'])
@@ -422,7 +700,8 @@ it('gives a scoped plan without treating its file suggestions as permissions', a
 })
 
 it('rejects incomplete or actionable instructions in a planning response', async () => {
-  const { driver, activations } = await setup(takeover)
+  const { driver, activations, onIntent } = await setup(takeover)
+  onIntent(() => '{"needsPlan":true}')
   const note = await driver().start('重构解析器')
   expect(note).toContain('未提供可用建议')
   expect(note).not.toContain('修正空输入分支')
@@ -769,6 +1048,50 @@ it.each(['steer', 'model', 'deadline', 'unload'])('drains the outstanding activa
   expect(JSON.stringify(await result)).not.toContain('修正空输入分支')
   expect(dispose).toHaveBeenCalledOnce(); expect(activations).toHaveLength(1)
   expect(d.agent.model.current()).toEqual(cause === 'model' ? expert : executor)
+})
+
+it('records local and policy rejections exactly once, without spending calls or storing the question or a path', async () => {
+  const { driver, ctx, calls } = await setup()
+  const outcomes: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', row => { outcomes.push(row.metrics) })
+  const d = driver()
+  await d.start()
+  await expect(d.ask('private text', ['.env'])).rejects.toThrow()
+  await expect(d.ask('private text', ['/outside/private.ts'])).rejects.toThrow()
+  await expect(d.ask('')).rejects.toThrow()
+  d.tool('ask_advisor', { question: 'hidden' }, 'private error', { name: 'ApprovalError', code: 'APPROVAL_REJECTED' })
+  expect(calls).toHaveLength(0)
+  expect(await d.ask()).toContain('先验证空输入')
+  expect(await d.ask()).toContain('先验证空输入')
+  d.tool('ask_advisor', { question: 'hidden' }, 'not available', true)
+  d.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  expect(outcomes).toMatchObject([{ calls: 2, guidance: 2, rejections: { scope: 2, arguments: 1, permission: 1, budget: 1 } }])
+  expect(JSON.stringify(outcomes)).not.toMatch(/hidden|private|\.env|outside/)
+})
+
+it('does not double-count the error result emitted after an advisor scope rejection', async () => {
+  const { ctx, driver, calls } = await setup()
+  const records: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', turn => { records.push(turn.metrics) })
+  const d = driver('worker-rejected')
+  await d.start(JSON.stringify({ trigger: { trigger_id: 'r', text: '完成任务' } }), true)
+  const args = { question: 'private question', files: ['../hidden.ts'] }
+  const callId = ToolCallId('rejected')
+  d.emit('tool/call', { turn: 1, step: 1, name: 'ask_advisor', callId, arguments: JSON.stringify(args) })
+  const pipeline = new ToolExecutionPipeline(ctx)
+  const signal = new AbortController().signal
+  const toolSet = await ctx.tools.resolve({ agent: d.agent, signal, modelSelection: executor })
+  try {
+    const prepared = await pipeline.prepare({ agent: d.agent, name: 'ask_advisor', callId, arguments: args, signal, toolSet })
+    const dispatch = prepared.kind === 'dispatch' ? await pipeline.dispatch(prepared.exec) : prepared
+    const result = await pipeline.complete(prepared.exec, dispatch)
+    expect(result.isError).toBe(true)
+    d.emit('tool/result', { turn: 1, step: 1, message: { toolCallId: callId, isError: true, content: result.content } })
+  } finally { toolSet.dispose() }
+  d.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  expect(calls).toHaveLength(0)
+  expect(records).toMatchObject([{ calls: 0, rejections: { scope: 1 } }])
+  expect(JSON.stringify(records)).not.toMatch(/private|hidden|"tool"/)
 })
 
 it('counts provider usage, including failed attempts and the one-shot child, only on addressed parent turns', async () => {

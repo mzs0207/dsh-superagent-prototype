@@ -739,6 +739,35 @@ it('carries a sensitive diagnosis into its repair follow-up without suppressing 
   expect(calls).toEqual(['agent/max', 'agent/max', 'agent/max', 'agent/max', 'agent/max', 'agent/medium'])
 })
 
+it('does not count availability probes or let help text verify an edit', async () => {
+  const { driver } = await setup()
+  const d = driver()
+  d.start(); await d.next(human(request))
+  await d.tool('edit', { file_path: 'catalog.py' })
+  await d.tool('bash', { command: 'python -m pytest --version' }, "No module named 'pytest'\n[exit code: 1]")
+  await d.tool('bash', { command: 'pytest --help' }, 'Example: 12 passed')
+  await d.tool('bash', { command: 'pytest --collect-only -q' }, '2 tests collected')
+  d.finish()
+  expect(await d.next()).not.toContain('定向验证已通过')
+  await d.tool('bash', { command: 'pytest --version; pytest -v tests/test_catalog.py' }, '12 passed')
+  d.finish()
+  expect(await d.next()).toContain('定向验证已通过')
+  d.end()
+  expect(host.runtime.optimization.records().items.find(row => row.kind === 'repair-turn')?.repair?.checks).toBe(1)
+})
+
+it('withholds supervisor pass reminders until the last named pytest failure has been rerun', async () => {
+  const { driver } = await setup()
+  const d = driver()
+  d.start(); await d.next(human(request))
+  await d.tool('edit', { file_path: 'lib.py' })
+  await d.tool('bash', { command: 'pytest -q tests' }, 'FAILED t.py::test_a\nFAILED t.py::test_b\n2 failed')
+  await d.tool('bash', { command: 'pytest t.py::test_b' }, '1 passed'); d.finish()
+  expect(await d.next()).not.toContain('定向验证已通过')
+  await d.tool('bash', { command: 'pytest t.py::test_a' }, '1 passed'); d.finish()
+  expect(await d.next()).toContain('定向验证已通过')
+  d.end()
+})
 it('uses real test output after job settlement, redacts wrapper details and notices continued progress', async () => {
   const seen: { trigger: string; checks: number; checked: boolean; recent: string[] }[] = []
   const { driver } = await setup(undefined, async options => {

@@ -6,6 +6,7 @@ interface Files<T> {
   resolve(path: string, options: { cwd?: string; signal: AbortSignal }): Promise<T>
   contains(parent: T, child: T): boolean
   processPath(target: T): string
+  lstat(path: string, options: { cwd?: string }, signal: AbortSignal): Promise<{ type: string } | undefined>
   readBytes(target: T, signal: AbortSignal, maxBytes: number): Promise<Uint8Array>
 }
 
@@ -47,12 +48,17 @@ export async function scopedTarget<T>(fs: Files<T>, root: T, cwd: string, file: 
     if (index < 0) return sensitive.test(canonical) ? undefined : target
     if (canonical !== local) return
     const repo = join(cwd, ...parts.slice(0, index))
-    const tree = join(repo, '.worktrees', parts[index + 1]!)
-    if (!verified?.has(tree)) {
-      if (!await registered(fs, root, repo, tree, signal)) return
+    // Group directories are arbitrary. Never skip a closer, invalid marker to trust an enclosing checkout.
+    let tree = join(cwd, local)
+    for (let n = parts.length - 1; n > index + 1; n--) {
+      tree = dirname(tree)
+      if (verified?.has(tree)) return target
+      const marker = await fs.lstat(join(tree, '.git'), {}, signal)
+      if (!marker) continue
+      if (marker.type !== 'file' || !await registered(fs, root, repo, tree, signal)) return
       verified?.add(tree)
+      return target
     }
-    return target
   } catch (error) {
     // A removed checkout, denied metadata read or oversized marker provides no authority.
     signal.throwIfAborted()

@@ -1,11 +1,11 @@
 /** Technical advice uses a separate, opt-in evidence boundary from process supervision. */
 import { resolve } from 'node:path'
-import { BlockAssembler, type LlmRuntime } from '@deepseek-ai/dsh-llm'
+import { BlockAssembler, type GenerateOptions, type LlmFailure, type LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { z } from 'zod'
 import { type checkOutcome, RepairTurn, type RepairJobEvent, type RepairJobs, type SupervisorEvent } from '../supervisor/repair.ts'
 import { excerpt, failureEvidence, sensitive, type Question } from './evidence.ts'
 import { candidateFile } from './paths.ts'
-import { countUsage, type AdvisorMetrics } from './usage.ts'
+import { countUsage, type AdvisorMetrics, type Rejection } from './usage.ts'
 import type { Route } from './index.ts'
 
 declare module '@deepseek-ai/dsh-llm/types' {
@@ -51,15 +51,15 @@ export class AdvisorTurn {
   handedOff = false
   cancel?: AbortController
   unregister?: () => void
-  readonly metrics: AdvisorMetrics = { calls: 0, guidance: 0, reviews: 0, handoffs: 0, verification: 'unconfirmed',
+  readonly metrics: AdvisorMetrics = { calls: 0, rejections: {}, guidance: 0, reviews: 0, handoffs: 0, verification: 'unconfirmed',
     afterGuidance: false, executor: { tokens: 0, missing: 0 }, advisor: { tokens: 0, missing: 0 } }
   private readonly access = new Map<string, { file: string; change?: Change }>()
   private version = 0
   private readonly tests = new Map<string, { target: string; version: number; guidance: number }>()
   private readonly jobs: RepairJobs = new Map()
-  private readonly unresolved = new Set<string>()
+  private readonly pendingAsks = new Set<string>()
   private signature?: string
-  private reason?: Reason
+  private reason?: Reason | 'intent'
   private blocked?: 'permission' | 'environment'
   private notice = ''
   private planned = false
@@ -75,7 +75,7 @@ export class AdvisorTurn {
     this.progress.input(input)
     this.request = excerpt(input.request, 1800)
     this.uncertain = input.uncertain || input.request.length > 1800
-    this.tests.clear(); this.jobs.clear(); this.unresolved.clear()
+    this.tests.clear(); this.jobs.clear()
     this.invalidateChecks()
     this.access.clear(); this.files.clear()
     this.failure = this.signature = this.previousAdvice = this.guidedFailure = this.blocked = undefined
@@ -86,7 +86,7 @@ export class AdvisorTurn {
     this.readOnly ||= this.progress.evidence().readOnly ||
       /先评估|只讨论|只给方案|暂不(?:动|改|写)|勿改|不要动|不写|别写|\b(?:plan only|review only|no changes|do not write)\b/i.test(input.request)
     if (/^\s*@advisor(?:\s|$)/i.test(input.request)) this.reason = 'question'
-    else if (!this.uncertain && this.progress.needsPlan) this.reason = 'plan'
+    else if (!this.uncertain) this.reason = 'intent'
   }
 
   invalidateChecks() {
@@ -96,6 +96,14 @@ export class AdvisorTurn {
     this.metrics.afterGuidance = false
     this.reason = undefined
   }
+
+  reject(reason: Rejection) {
+    const counts = this.metrics.rejections!
+    counts[reason] = (counts[reason] ?? 0) + 1
+  }
+
+  // A pre-execution guard may refuse a call before the tool body can classify it.
+  executingAsk(callId: string) { this.pendingAsks.delete(callId) }
 
   canHandoff(reason: Reason) {
     if (this.handedOff || this.uncertain || this.denied || this.readOnly || this.blocked) return false
@@ -118,7 +126,7 @@ export class AdvisorTurn {
     if (outcome !== 'pending') this.tests.delete(callId)
     const { target, version, guidance } = check
     if (version !== this.version) {
-      if (outcome === 'failed' && this.unresolved.has(target) && !this.notice)
+      if (outcome === 'failed' && this.progress.verification.has(target) && !this.notice)
         this.notice = '修改前启动的检查失败，不能据此判断当前版本。请按原范围重新验证该项。'
       return
     }
@@ -126,10 +134,8 @@ export class AdvisorTurn {
     const afterGuidance = !!this.previousAdvice && guidance === this.metrics.guidance
     this.reason = undefined
     if (outcome === 'passed') {
-      for (const other of this.tests.values()) if (other.version === version && other.target === target) return
-      this.unresolved.delete(target)
       this.signature = this.guidedFailure = undefined
-      if (this.unresolved.size) return
+      if (!this.progress.verification.complete) return
       this.failure = this.blocked = undefined
       this.notice = ''
       if (this.metrics.verification !== 'passed' && this.changes.length && this.progress.reviewRisk && !this.readOnly) this.reason = 'review'
@@ -169,15 +175,15 @@ export class AdvisorTurn {
       if (job) this.checked(job.callId, job.outcome, job.output, true)
       return
     }
-    const check = this.progress.observe(event)
+    const check = this.progress.observe(event, cwd)
     const trigger = this.progress.takeTrigger()
     if (trigger === 'stalled' && !this.blocked && !this.denied && !this.failure && !this.tests.size) this.reason ??= 'stalled'
     if (event.type === 'tool/call') {
       const { arguments: raw, callId, name } = event.data
+      if (name === 'ask_advisor') this.pendingAsks.add(callId)
       const target = this.progress.testTarget(callId)
       if (target) {
         this.tests.set(callId, { target, version: this.version, guidance: this.metrics.guidance })
-        this.unresolved.add(target)
       }
       if (!['read', 'edit', 'write'].includes(name)) return
       let args: Record<string, unknown>
@@ -193,7 +199,13 @@ export class AdvisorTurn {
     if (event.type !== 'tool/result') return
     const { toolCallId, isError } = event.data.message
     const error = event.data.error
-    if (isError && error && /^(?:APPROVAL_|FS_PERMISSION_DENIED|FS_SANDBOX_DENIED)/.test(error.code)) this.denied = true
+    const denied = isError && error && /^(?:APPROVAL_|FS_PERMISSION_DENIED|FS_SANDBOX_DENIED)/.test(error.code)
+    if (denied) this.denied = true
+    if (this.pendingAsks.delete(toolCallId) && isError) {
+      if (denied) this.reject('permission')
+      else if (this.metrics.calls >= 2) this.reject('budget')
+      else this.reject('tool')
+    }
     if (check === 'edited') this.invalidateChecks()
     else if (check) this.checked(toolCallId, check.outcome, check.output)
     const access = this.access.get(toolCallId)
@@ -233,22 +245,34 @@ export async function consult(llm: LlmRuntime, run: AdvisorTurn, reason: Reason,
   const signal = AbortSignal.any([lifetime, AbortSignal.timeout(30_000)])
   const input = JSON.stringify({ reason, request: run.request, ...question, previousAdvice: run.previousAdvice,
     evidence: run.progress.evidence(), changes: scope.changes, failure: run.failure, files: scope.files, allowHandoff })
+  return toolFreeJson(llm, { provider: run.advisor.provider, model: run.advisor.model, purpose: 'advisor',
+    system: reason === 'plan' ? PLAN : GUIDE, maxTokens: 1500, signal, messages: [{ role: 'user', content: [{ type: 'text', text: input }] }] },
+    run.metrics.advisor, value => recommendation(reason, value))
+}
+
+/** Accept only a complete, bounded, tool-free response, including from adapters that ignore cancellation. */
+export async function toolFreeJson<T>(llm: LlmRuntime, options: GenerateOptions & { signal: AbortSignal },
+  meter: AdvisorMetrics['advisor'], parse: (value: unknown) => T, onFailure?: (failure: LlmFailure) => void) {
+  const { signal } = options
+  if (signal.aborted) return
   const blocks = new BlockAssembler()
   let size = 0, complete = false
   async function read() {
-    for await (const chunk of llm.stream({ provider: run.advisor.provider, model: run.advisor.model, purpose: 'advisor',
-      system: reason === 'plan' ? PLAN : GUIDE, tools: [], maxTokens: 1500, signal, messages: [{ role: 'user', content: [{ type: 'text', text: input }] }] })) {
+    for await (const chunk of llm.stream({ ...options, tools: [] })) {
       if (signal.aborted || chunk.type === 'tool-call-delta' || (chunk.type === 'block-start' && chunk.blockType === 'tool-call') ||
         (chunk.type === 'block-end' && chunk.block.type === 'tool-call')) return
       if (chunk.type === 'text-delta') size += chunk.text.length
       if (chunk.type === 'block-end' && chunk.block.type === 'text') size += chunk.block.text.length
       if (size > 8192) return
-      if (chunk.type === 'finish') complete = chunk.reason.kind === 'stop'
+      if (chunk.type === 'finish') {
+        if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') onFailure?.(chunk.reason.failure)
+        complete = chunk.reason.kind === 'stop'
+      }
       blocks.push(chunk)
     }
     if (complete && !signal.aborted) {
       const text = blocks.blocks().filter(b => b.type === 'text').map(b => b.text).join('')
-      return recommendation(reason, JSON.parse(text))
+      return parse(JSON.parse(text))
     }
   }
   // A stalled adapter must not hold the executor or deliver a late takeover.
@@ -259,6 +283,6 @@ export async function consult(llm: LlmRuntime, run: AdvisorTurn, reason: Reason,
   catch { return undefined } // Transport failures and invalid model output are not instructions.
   finally {
     signal.removeEventListener('abort', stop)
-    countUsage(run.metrics.advisor, blocks.usage)
+    countUsage(meter, blocks.usage)
   }
 }

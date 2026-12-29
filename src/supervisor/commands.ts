@@ -1,4 +1,5 @@
 import { key } from '../core/ids.ts'
+import { pytestRun, type PytestRun } from './verification.ts'
 
 // Inspect only command positions. Do not expand variables, evaluate shell code, or expose the command to a model.
 const WORD = /(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s;&|"'\\])+|[;&|\n]/g
@@ -6,7 +7,15 @@ const PYTHON = /^(?:python[\d.]*|py|\$\{?(?:py|python[\d]*|py_?bin|python_?(?:bi
 const RUNNER = /^(?:pytest|unittest|vitest|jest)(?:\.exe)?$/i
 const GIT_CHANGE = /^(?:commit|merge|push|pull|rebase|cherry-pick)$/
 const HEREDOC = /<<-?\s*['"]?(\w+)['"]?[^\n]*\n([\s\S]*?)\n[\t ]*\1(?=\s|$)/g
-const PYTEST_CHILD = /^\s*(?:\w+\s*=\s*)?subprocess\.(?:run|Popen|call|check_call|check_output)\(\s*\[\s*(?:[^\],\n]+,\s*['"]-m['"]\s*,\s*)?['"]pytest['"]/m
+const PYTEST_CHILD = /^[ \t]*(?:\w+\s*=\s*)?subprocess\.(?:run|Popen|call|check_call|check_output)\(\s*\[\s*(?:[^\],\n]+,\s*['"]-m['"]\s*,\s*)?['"]pytest['"]([^\]\n]*)/gm
+const PROBE = /^(?:--version|-V+|--help|-h|--listTests|--showConfig|--list|-list)$/
+const PYTEST_PROBE = /^--(?:collect-only|co|fixtures(?:-per-test)?|markers|setup-plan)$/
+
+function probe(argv: string[]) {
+  const runner = argv[0]!
+  return (runner === 'vitest' && argv[1] === 'list') ||
+    argv.some(arg => PROBE.test(arg) || (/^pytest(?:\.exe)?$/i.test(runner) && PYTEST_PROBE.test(arg)))
+}
 
 function runner(words: string[]) {
   const program = words[0]!.split(/[\\/]/).at(-1)!
@@ -20,10 +29,16 @@ function runner(words: string[]) {
 export function shellSignals(command: string, workdir: string) {
   let milestone: string | undefined, risk = false, dir = workdir, loop = ''
   const checks: string[] = []
+  let pytest: PytestRun | undefined
   // Here-doc examples and script text are not shell commands. Recognize a direct Python subprocess test separately.
   if (command.includes('<<')) command = command.replace(HEREDOC, (_all, _delimiter, body: string, offset: number) => {
     const line = command.slice(command.lastIndexOf('\n', offset) + 1, offset).trim()
-    if (/(?:^|\s)(?:[\w./-]+\/)?python[\d.]*\s+-?$/.test(line) && PYTEST_CHILD.test(body)) checks.push(key(dir, body))
+    if (/(?:^|\s)(?:[\w./-]+\/)?python[\d.]*\s+-?$/.test(line)) {
+      for (const match of body.matchAll(PYTEST_CHILD)) {
+        const args = Array.from(match[1]!.matchAll(/['"]([^'"]+)['"]/g), token => token[1]!)
+        if (!probe(['pytest', ...args])) { checks.push(key(dir, body)); break }
+      }
+    }
     return ''
   })
   let words: string[] = [], comment = false
@@ -43,7 +58,10 @@ export function shellSignals(command: string, workdir: string) {
     if (program === 'for') loop = key(...argv)
     if (program === 'done') loop = ''
     const test = runner(argv)
-    if (test) checks.push(key(dir, loop, ...test))
+    if (test && !probe(test)) {
+      checks.push(key(dir, loop, ...test))
+      if (!loop && /^pytest(?:\.exe)?$/i.test(test[0]!)) pytest = pytestRun(dir, test)
+    }
     if (program === 'git') {
       let pos = 1
       while (argv[pos] === '-C' || argv[pos] === '-c') pos += 2
@@ -66,5 +84,5 @@ export function shellSignals(command: string, workdir: string) {
     } else words.push(token.replace(/^(["'])(.*)\1$/, '$2'))
   }
   if (words.length) inspect()
-  return { test: checks.length ? key(...checks) : undefined, milestone, risk }
+  return { test: checks.length ? key(...checks) : undefined, pytest: checks.length === 1 ? pytest : undefined, milestone, risk }
 }

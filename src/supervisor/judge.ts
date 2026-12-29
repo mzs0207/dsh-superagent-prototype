@@ -1,5 +1,6 @@
 /** One-shot assessments only. The supervisor never sees the transcript or supplies free-form instructions. */
 import { BlockAssembler, LLM_FAILURE_CODES, LlmError, ReasoningEffortId, type LlmRuntime } from '@deepseek-ai/dsh-llm'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
 import { optimizationFailure, type FailureDiagnostic } from '../app/optimization.ts'
 import type { SupervisorConfig } from './index.ts'
@@ -17,11 +18,19 @@ const Verdict = z.object({
 }).strict()
 export type Verdict = z.infer<typeof Verdict>
 
-const SYSTEM = `你是只读任务监督员。只依据给定的枚举、计数和布尔信号判断任务是否偏离原范围，不推测缺失事实。
-只返回 JSON {"effort":"medium|high|original","action":"continue|focus|verify|finish"}，每项只选一个值。
+const RULES = `只依据给定的枚举、计数和布尔信号判断任务是否偏离原范围，不推测缺失事实。
 对照 goal 中可识别的约束与 recent 最近的“动作:对象:结果”。目标为空、没有编辑或测试、步骤较多都不代表偏离。不要假设任务需要写入。工具返回不代表验收，不能推断已通过原场景。
 局部且根因明确用 medium，仍需定位用 high，风险高、验证失败或证据不足用 original。
 正常工作 continue，重复调查、无进展或超范围 focus，修改后缺原场景证据 verify，证据充分且没有待办风险时 finish。不得跳过要求的全量检查、授权或交付。`
+const FORMAT = '{"effort":"medium|high|original","action":"continue|focus|verify|finish"}'
+const SYSTEM = `你是只读任务监督员。${RULES}\n只返回 JSON ${FORMAT}，每项只选一个值。`
+
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /** Offer only bounded supervision signals to a matching advisor-owned call. Never carry task text on the bus. */
+    'dsh-superagent/intent-supervision'(agent: Agent, provider: string, model: string, signal: AbortSignal): ReturnType<Advisor['share']>
+  }
+}
 
 /** Preserve only recognized codes and HTTP statuses, never raw provider or validation errors. */
 function providerFailure(error: unknown): FailureDiagnostic {
@@ -84,7 +93,7 @@ export class Advisor {
     this.pending = undefined
   }
 
-  request(trigger: Trigger, signal: AbortSignal) {
+  private begin(trigger: Trigger, signal: AbortSignal) {
     const { run, config } = this
     if (!config.useModel || signal.aborted || run.metrics.supervisorCalls >= this.budget) return
     this.cancel()
@@ -101,13 +110,45 @@ export class Advisor {
         const errors = run.metrics.supervisorErrors ??= []
         errors.push({ trigger, ...result })
         run.metrics.supervisorFailures = errors.length
-      } else if (!timeout.aborted && run.revision === revision) run.advise(result)
+      } else if (!timeout.aborted && run.revision === revision) {
+        run.advise(result)
+        return true
+      }
     }
     // Account for the deadline even if the adapter ignores abort until after turn/end.
     const expired = () => settle({ reason: 'timeout' })
     timeout.addEventListener('abort', expired, { once: true })
-    void decide(this.llm, config, run, trigger, lifetime)
-      .then(settle, error => settle(providerFailure(error)))
-      .finally(() => timeout.removeEventListener('abort', expired))
+    return { lifetime, settle, dispose: () => timeout.removeEventListener('abort', expired) }
+  }
+
+  request(trigger: Trigger, signal: AbortSignal) {
+    const call = this.begin(trigger, signal)
+    if (!call) return
+    void decide(this.llm, this.config, this.run, trigger, call.lifetime)
+      .then(call.settle, error => call.settle(providerFailure(error)))
+      .finally(call.dispose)
+  }
+
+  share(provider: string, model: string, signal: AbortSignal) {
+    const { config, run } = this
+    if (!config.useModel || provider !== config.provider || model !== config.model || config.reasoningEffort !== 'low') return
+    const trigger = run.takeTrigger(true)
+    if (!trigger) return
+    const call = this.begin(trigger, signal)
+    if (!call) return
+    return {
+      signal: call.lifetime,
+      evidence: { trigger, ...run.evidence() },
+      instructions: `格式：{"needsPlan":false,"supervision":${FORMAT}}。每项只选一个值。只用 supervision 输入进行监督判断。${RULES}`,
+      finish(value: unknown, failure?: unknown) {
+        call.dispose()
+        if (failure) {
+          call.settle(providerFailure(failure))
+          return false
+        }
+        const verdict = Verdict.safeParse(value)
+        return call.settle(verdict.success ? verdict.data : { reason: 'invalid-verdict' }) === true
+      },
+    }
   }
 }

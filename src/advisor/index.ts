@@ -11,6 +11,7 @@ import { repairInput, type RepairJobEvent, type SupervisorEvent } from '../super
 import { AdvisorTurn, consult, type Reason } from './consult.ts'
 import { brief, excerpt } from './evidence.ts'
 import { candidateFile, scopedTarget } from './paths.ts'
+import { needsPlan } from './intent.ts'
 import { countEvent } from './usage.ts'
 import { CHILD_PREFIX, handoff } from './handoff.ts'
 
@@ -73,7 +74,6 @@ async function evidenceScope(ctx: Context, cwd: string | undefined, run: Advisor
     }
   }
   const complete = accepted.size === candidates.length
-  if (requested && !complete) throw new Error('Advisor scope requires distinct, non-sensitive files inside this workspace or its registered Git worktrees.')
   const changes = run.changes.flatMap(change => {
     const file = accepted.get(change.file)
     return file ? [{ ...change, file }] : []
@@ -95,23 +95,38 @@ export function apply(ctx: Context, config: AdvisorConfig) {
   function current(agent: Agent, run: AdvisorTurn) {
     return runs.get(agent) === run && matches(agent.model.current(), run.executor) && matches(config.advisor.get(), run.advisor)
   }
-  function request(agent: Agent, run: AdvisorTurn, reason: Reason, signal: AbortSignal, input?: z.infer<typeof Question>) {
-    if (!current(agent, run) || run.cancel || run.metrics.calls >= 2 || signal.aborted) return Promise.resolve('')
+  function request(agent: Agent, run: AdvisorTurn, trigger: Reason | 'intent', signal: AbortSignal, input?: z.infer<typeof Question>) {
+    if (!current(agent, run) || run.cancel || run.metrics.calls >= 2 || signal.aborted) {
+      if (trigger === 'question') {
+        if (run.metrics.calls >= 2) run.reject('budget')
+        else run.reject(run.cancel ? 'busy' : 'cancelled')
+      }
+      return Promise.resolve('')
+    }
     const cancel = run.cancel = new AbortController()
     const lifetime = AbortSignal.any([signal, cancel.signal])
     const directory = ctx.get('workingDirectory')
     const cwd = directory?.get(agent.session)
     const active = () => !lifetime.aborted && current(agent, run) && directory?.get(agent.session) === cwd
     const work = (async () => {
+      if (trigger === 'intent' && (!await needsPlan(ctx, agent, run, lifetime) || !active())) return ''
+      const reason = trigger === 'intent' ? 'plan' : trigger
       let scope
       try {
         scope = await evidenceScope(ctx, cwd, run, lifetime, input?.files)
       } catch (error) {
-        if (!active()) return ''
-        if (error instanceof Error && error.name === 'FsError') return '无法确认当前工作目录，已跳过咨询。'
+        if (!active()) { run.reject('cancelled'); return '' }
+        if (error instanceof Error && error.name === 'FsError') {
+          run.reject('workspace')
+          return '无法确认当前工作目录，已跳过咨询。'
+        }
         throw error
       }
-      if (!active()) return ''
+      if (!active()) { run.reject('cancelled'); return '' }
+      if (input?.files && !scope.complete) {
+        run.reject(cwd && ctx.get('fs') ? 'scope' : 'workspace')
+        throw new Error('Advisor scope requires distinct, non-sensitive files inside this workspace or its registered Git worktrees.')
+      }
       const eligible = scope.complete && run.canHandoff(reason) && !planning(agent)
       const question = input && brief(input)
       run.metrics.calls++
@@ -128,8 +143,10 @@ export function apply(ctx: Context, config: AdvisorConfig) {
         advice: excerpt(reply.advice, 2400), ...question, failure: run.failure, previousAdvice: run.previousAdvice,
         attempts: scope.changes.map(({ file, after }) => ({ file, after: after.slice(0, 240) })) },
         run.metrics, lifetime, () => active() && !planning(agent))
-      if (run.metrics.handoffs) run.invalidateChecks()
-      else if (active() && result.completed) run.advised(reason, reply.advice)
+      if (run.metrics.handoffs) {
+        run.progress.verification.edited()
+        run.invalidateChecks()
+      } else if (active() && result.completed) run.advised(reason, reply.advice)
       return active() && result.completed ? `${advice}\n${result.text}` : result.text
     })().finally(() => {
       run.cancel = undefined
@@ -187,7 +204,13 @@ export function apply(ctx: Context, config: AdvisorConfig) {
       parameters: z.toJSONSchema(Question),
       output: { schema: { type: 'string' }, render: (_, value) => [{ type: 'text', text: String(value) }] },
       async execute(args, exec) {
-        return await request(agent, run, 'question', exec.signal, Question.parse(args)) || '本次咨询已取消或已达上限，请按当前要求继续。'
+        run.executingAsk(exec.callId)
+        const input = Question.safeParse(args)
+        if (!input.success) {
+          run.reject(input.error.issues.some(issue => issue.path[0] === 'files' && issue.code === 'custom') ? 'scope' : 'arguments')
+          throw input.error
+        }
+        return await request(agent, run, 'question', exec.signal, input.data) || '本次咨询已取消或已达上限，请按当前要求继续。'
       },
     }, { when: () => !!run.request && current(agent, run) && run.metrics.calls < 2 })
   })

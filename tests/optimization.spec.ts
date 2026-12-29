@@ -39,7 +39,7 @@ it('summarizes eligible advisor turns without confusing reviews, handoffs and su
     verification: 'passed' | 'failed' | 'unconfirmed', afterGuidance = false) => {
     h.ctx.emit('dsh-superagent/advisor-turn', { sessionId: turn === 1 ? sessionId : 'private-conversation', turn,
       start, end: start + 100, status: turn === 6 ? 'aborted' : 'completed',
-      metrics: { calls, guidance, reviews, handoffs, verification, afterGuidance,
+      metrics: { calls, guidance, reviews, handoffs, verification, afterGuidance, rejections: {},
         executor: { tokens: 12, missing: 0 }, advisor: { tokens: calls * 10, missing: turn === 3 ? 1 : 0 } } })
   }
   record(1, 0, 0, 0, 0, 'passed')
@@ -56,12 +56,33 @@ it('summarizes eligible advisor turns without confusing reviews, handoffs and su
   const summary = (await h.api('GET', 'optimization')).body.advisor
   expect(summary).toMatchObject({ turns: 6, completed: 5, independentCompleted: 1, independentCompletionRate: 0.2,
     calls: 5, guidance: 3, reviews: 1, handoffs: 1, guidedChecks: 2, guidedPassRate: 0.5,
+    guidedCompleted: 2, reviewOnlyCompleted: 1, handoffCompleted: 1, rejectedCompleted: 0, trackedCompleted: 5,
     passed: 4, failed: 1, unconfirmed: 1, executorTokens: 72, advisorTokens: 50, advisorMissing: 1, durationMs: 600 })
   expect(JSON.stringify(summary)).not.toContain('private')
   expect(h.runtime.optimization.summary({ until: new Date(start - 1).toISOString() }).advisor)
     .toMatchObject({ turns: 0, independentCompletionRate: null, guidedPassRate: null })
 })
 
+it('separates refused-only, retry-to-guidance, unavailable and legacy rows from independent work', async () => {
+  const start = Date.now() - 1000
+  const base = { reviews: 0, handoffs: 0, verification: 'unconfirmed' as const, afterGuidance: false,
+    executor: { tokens: 10, missing: 0 }, advisor: { tokens: 0, missing: 0 } }
+  const record = (turn: number, calls: number, guidance: number, rejections?: { scope?: number; permission?: number }) =>
+    h.ctx.emit('dsh-superagent/advisor-turn', { sessionId: 'test', turn, start, end: start + 100, status: 'completed',
+      metrics: { ...base, calls, guidance, rejections, ...(turn === 2 ? { intent: {
+        calls: 1, shared: 1, plans: 0, failures: 0, tokens: 54, missing: 0,
+      } } : {}) } })
+  record(1, 0, 0)
+  expect(h.runtime.optimization.summary().advisor).toMatchObject({ trackedCompleted: 0, independentCompletionRate: null })
+  record(2, 0, 0, {})
+  record(3, 0, 0, { scope: 2 })
+  record(4, 1, 1, { permission: 1 })
+  record(5, 1, 0, {})
+  const report = (await h.api('GET', 'optimization')).body.advisor
+  expect(report).toMatchObject({ completed: 5, trackedCompleted: 4, independentCompleted: 1, independentCompletionRate: 0.25,
+    rejectedCompleted: 1, guidedCompleted: 1, unavailableCompleted: 1, rejectedTurns: 2, rejectionReasons: { scope: 2, permission: 1 },
+    intentCalls: 1, intentShared: 1, intentTokens: 54, intentPlans: 0, intentFailures: 0, advisorTokens: 0, unconfirmed: 5 })
+})
 it('deduplicates assignment starts and discards evidence from rolled-back commands', async () => {
   const { ticket } = await h.acceptedTicket(feishu('optimization2', 'Fix a regression'))
   const assignment = ticket.assignments[0]!

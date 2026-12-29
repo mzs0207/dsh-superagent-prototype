@@ -136,7 +136,7 @@ export function installConvergence(ctx: Context, store: Store, ledger: Optimizat
           ledger.repairTurn(agent.id, state.worker, run.turn, run.start, event.time, event.data.reason.kind, run.metrics)
         }
       } else {
-        run.observe(event)
+        run.observe(event, event.type === 'tool/call' ? ctx.get('workingDirectory')?.get(session) : undefined)
         if (event.type === 'step/start' && effort.reduced) run.metrics.reducedSteps++
         if (event.type !== 'tool/result') return
       }
@@ -151,6 +151,8 @@ export function installConvergence(ctx: Context, store: Store, ledger: Optimizat
   }
 
   const dispose = [
+    ctx.on('dsh-superagent/intent-supervision', (agent, provider, model, signal) =>
+      states.get(agent)?.advisor?.share(provider, model, signal)),
     ctx.on('agent/created', ({ agent }) => {
       effortFor(agent).recover()
       return undefined

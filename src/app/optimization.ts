@@ -58,8 +58,11 @@ export interface OptimizationGroup {
   kind: string; component: string; status: string; reason: string | null; count: number; averageDurationMs: number | null; maxDurationMs: number | null
 }
 interface AdvisorSummary {
-  turns: number; completed: number; independentCompleted: number; independentCompletionRate: number | null
+  turns: number; completed: number; trackedCompleted: number; independentCompleted: number; independentCompletionRate: number | null
+  rejectedCompleted: number; guidedCompleted: number; reviewOnlyCompleted: number; handoffCompleted: number; unavailableCompleted: number
+  rejectedTurns: number; rejectionReasons: NonNullable<AdvisorMetrics['rejections']>
   calls: number; guidance: number; reviews: number; handoffs: number
+  intentCalls: number; intentShared: number; intentPlans: number; intentFailures: number; intentTokens: number; intentMissing: number
   guidedChecks: number; guidedPassRate: number | null
   passed: number; failed: number; unconfirmed: number; durationMs: number
   executorTokens: number; advisorTokens: number; executorMissing: number; advisorMissing: number
@@ -274,25 +277,47 @@ export class OptimizationLedger {
     const advisor = this.store.db.prepare(`WITH turns AS (
         SELECT value ->> '$.status' = 'completed' AS done, value ->> '$.durationMs' AS elapsed,
           value ->> '$.advisor.calls' AS calls, value ->> '$.advisor.verification' AS result,
-          value ->> '$.advisor.afterGuidance' AND NOT (value ->> '$.advisor.handoffs') AS guided,
+          value ->> '$.advisor.guidance' AS advice, value ->> '$.advisor.reviews' AS reviews,
+          value ->> '$.advisor.handoffs' AS handoffs, value ->> '$.advisor.rejections' <> '{}' AS rejected,
           value -> '$.advisor' AS m
-        FROM optimization_record WHERE at >= ? AND at <= ? AND value ->> '$.kind' = 'advisor-turn')
-      SELECT COUNT(*) AS turns, TOTAL(done) AS completed, TOTAL(done AND calls = 0) AS independentCompleted,
-        AVG(calls = 0) FILTER (WHERE done) AS independentCompletionRate, TOTAL(elapsed) AS durationMs,
-        TOTAL(calls) AS calls, TOTAL(m ->> '$.guidance') AS guidance, TOTAL(m ->> '$.reviews') AS reviews,
-        TOTAL(m ->> '$.handoffs') AS handoffs, TOTAL(result = 'passed') AS passed, TOTAL(result = 'failed') AS failed,
+        FROM optimization_record WHERE at >= ? AND at <= ? AND value ->> '$.kind' = 'advisor-turn'),
+      outcomes AS (
+        SELECT *, done AND rejected IS NOT NULL AS tracked,
+          (m ->> '$.afterGuidance') AND NOT handoffs AS guided FROM turns)
+      SELECT COUNT(*) AS turns, TOTAL(done) AS completed, TOTAL(tracked) AS trackedCompleted,
+        TOTAL(tracked AND NOT rejected AND calls = 0) AS independentCompleted,
+        AVG(NOT rejected AND calls = 0) FILTER (WHERE tracked) AS independentCompletionRate,
+        TOTAL(rejected) AS rejectedTurns, TOTAL(tracked AND rejected AND calls = 0) AS rejectedCompleted,
+        TOTAL(tracked AND handoffs > 0) AS handoffCompleted,
+        TOTAL(tracked AND NOT handoffs AND advice > 0) AS guidedCompleted,
+        TOTAL(tracked AND NOT handoffs AND NOT advice AND reviews > 0) AS reviewOnlyCompleted,
+        TOTAL(tracked AND calls > 0 AND NOT (advice OR reviews OR handoffs)) AS unavailableCompleted,
+        TOTAL(elapsed) AS durationMs, TOTAL(calls) AS calls, TOTAL(advice) AS guidance, TOTAL(reviews) AS reviews,
+        TOTAL(m ->> '$.intent.calls') AS intentCalls, TOTAL(m ->> '$.intent.shared') AS intentShared,
+        TOTAL(m ->> '$.intent.plans') AS intentPlans, TOTAL(m ->> '$.intent.failures') AS intentFailures,
+        TOTAL(m ->> '$.intent.tokens') AS intentTokens, TOTAL(m ->> '$.intent.missing') AS intentMissing,
+        TOTAL(handoffs) AS handoffs, TOTAL(result = 'passed') AS passed, TOTAL(result = 'failed') AS failed,
         TOTAL(result = 'unconfirmed') AS unconfirmed, COUNT(*) FILTER (WHERE guided AND result <> 'unconfirmed') AS guidedChecks,
         AVG(result = 'passed') FILTER (WHERE guided AND result <> 'unconfirmed') AS guidedPassRate,
         TOTAL(m ->> '$.executor.tokens') AS executorTokens, TOTAL(m ->> '$.advisor.tokens') AS advisorTokens,
         TOTAL(m ->> '$.executor.missing') AS executorMissing, TOTAL(m ->> '$.advisor.missing') AS advisorMissing
-      FROM turns`).get(since, until) as unknown as AdvisorSummary
+      FROM outcomes`).get(since, until) as unknown as AdvisorSummary
+    advisor.rejectionReasons = {}
+    if (advisor.rejectedTurns) {
+      const counts = this.store.db.prepare(`SELECT reason.key AS reason, TOTAL(reason.value) AS attempts
+        FROM optimization_record r, json_each(r.value, '$.advisor.rejections') AS reason
+        WHERE r.at >= ? AND r.at <= ? AND r.value ->> '$.kind' = 'advisor-turn' GROUP BY reason.key`).all(since, until)
+      advisor.rejectionReasons = Object.fromEntries(counts.map(row => [row.reason, row.attempts]))
+    }
     return { since, until, recordingSince: this.store.get(KV.optimization.startedAt), retentionDays: 90,
       lessonRetention: 'indefinite', groups, advisor,
       caveats: ['Only events observed since recording began; no historical backfill.', 'Durations include waiting; not model time or token cost.',
         'Ready/completed is not proof of deployment or verification.', 'Explicit retries may originate in the panel, a human follow-up or the main agent; they do not prove human intervention.',
         'Human inputs and resumed tickets are separate observations, not a count of distinct people.',
         'Model fingerprints describe observed settings, not confirmed provider usage.',
-        'Advisor rates are zero-call share of completed turns and observed post-guidance check pass rate without handoff. Null means no samples.',
+        'Independence excludes advisor consultations and rejected attempts, not lightweight intent checks. Only trackedCompleted covers refusals.',
+        'Intent tokens include shared assessments; never add intentShared to intentCalls or supervisorCalls.',
+        'Guided pass rate covers observed post-guidance checks without handoff. Null means no samples.',
         'Token totals include reported cache usage; missing counts identify calls without usage. They are not costs or estimated savings.',
         'Retention differs: observations expire after ninety days, recorded lessons persist until removed.'] }
   }

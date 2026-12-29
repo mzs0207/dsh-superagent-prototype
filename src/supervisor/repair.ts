@@ -5,6 +5,7 @@ import { key } from '../core/ids.ts'
 import type { SupervisorFailure, Trigger, Verdict } from './judge.ts'
 import { actionArea, summarizeGoal } from './summary.ts'
 import { shellSignals } from './commands.ts'
+import { Verification, type PytestRun } from './verification.ts'
 
 const FULL_SUITE = /(?:全量|全部|完整|整套|全服务)(?:回归|单元)?测试|(?:全部|全量)回归|\b(?:full (?:test )?suite|all tests)\b/i
 // Route literals such as /api/auth/login are not themselves a request to change authentication.
@@ -18,9 +19,6 @@ const FOLLOW_UP = /这个|该问题|此问题|上面|上述|\b(?:it|this|that)\b
 const LOCAL = /(?:[一1]行|只改|仅改|局部|单个函数|就改|\bone.line\b|\btypo\b|\b\w+\(\))/i
 const DIAGNOSIS = /根因(?:是|在|已|：|:)|已(?:经)?定位|原因是|建议修复|(?:缺少|漏了|少了|未过滤|没有过滤|没把).{0,16}(?:`|条件|字段|校验)|root cause (?:is|was|confirmed)|root cause:/i
 const SHELL_RISK = /(?:^|[\n;&|])\s*(?:(?:sudo|uv run|python[\d.]* -m)\s+)?(?:[\w./-]+\/)?(?:alembic|deploy(?:\.\w+)?|kubectl|terraform|psql|git (?:push|merge|rebase|reset))(?=\s|$|[;&|])/i
-const LOOKUP = /查找|查一下|查下|查一查|查询|查看|核实|核对|排查|调研|了解|看看|看一下|解释|说明|哪里|在哪|为什么|为何|怎么|如何|是否|能否|有没有|什么|哪些|[吗？?]|\b(?:check|show|inspect|where|why|what|which|how|explain|look up|read.only)\b/i
-const DESIGN = /方案|设计|规划|\b(?:design|plan)\b/i
-const CHANGE = /重构|改造|修复|解决|实现|添加|新增|更新|修改|调整|优化|部署到|上线|发布到|重新部署|开通|授予|撤销|(?:^|帮我|请|再|并)(?:部署|重启|发布|迁移)(?!地址|位置|情况|文档|环境|在)|\b(?:refactor\w*|migrate|implement|fix|change|modify|upgrade|deploy|grant|revoke)\b/i
 const RUNNING = /still running|moved to background/i
 const INTERRUPTED = /\[(?:timed out after|stopped:|killed by signal:)/i
 // Recognize both count-first summaries and line-leading test statuses. A zero count proves neither failure nor success.
@@ -84,6 +82,7 @@ interface Action {
   edit?: string
   query?: string
   test?: string
+  pytest?: PytestRun
   milestone?: string
   settled?: 'failed' | 'completed'
   promoted?: boolean
@@ -92,7 +91,7 @@ interface Action {
   risk?: boolean
 }
 
-function action(name: string, raw: string, start: number): Action | undefined {
+function action(name: string, raw: string, start: number, cwd?: string): Action | undefined {
   const args = object(raw)
   if (!args) return
   if (name === 'orchestrator_report') return { start, activity: '汇报:工单', diagnosis: DIAGNOSIS.test(String(args.summary ?? '')) }
@@ -109,14 +108,14 @@ function action(name: string, raw: string, start: number): Action | undefined {
   if (name === 'bash' || name === 'pwsh') {
     const command = String(args.command ?? '').trim()
     const area = actionArea(command)
-    const { test, milestone, risk } = shellSignals(command, String(args.workdir ?? ''))
+    const { test, pytest, milestone, risk } = shellSignals(command, String(args.workdir ?? cwd ?? ''))
     const sensitive = risk || SHELL_RISK.test(command)
     if (test) {
       const targeted = /(?:\.[cm]?[jt]sx?|\.(?:py|go)|::\w+|\s-k\s|--filter\b|--test-name-pattern\b)/i.test(command)
       let category = '测试范围未定'
       if (targeted) category = '定向测试'
       else if (/(?:^|\s)(?:\S+\/)?tests?\/?(?=\s|$)|\b(?:npm|pnpm|yarn) test\s*$/.test(command)) category = '整目录测试'
-      return { start, activity: `${category}:${area}`, test, risk: sensitive }
+      return { start, activity: `${category}:${area}`, test, pytest, risk: sensitive }
     }
     if (sensitive) return { start, activity: `变更操作:${area}`, risk: true, milestone }
     if (milestone) return { start, activity: `执行命令:${area}`, milestone }
@@ -144,6 +143,7 @@ export type RepairJobEvent = { time: number } & (
 export type RepairJobs = Map<string, { callId: string; item: Action }>
 
 export class RepairTurn {
+  readonly verification = new Verification()
   readonly metrics: RepairMetrics = { steps: 0, investigationSteps: 0, checks: 0, verificationMs: 0, reminders: 0,
     reducedSteps: 0, compactionFailures: 0, skippedCompactions: 0, supervisorCalls: 0, supervisorFailures: 0,
     supervisorAdvice: 0, stalledStreams: 0, streamRetries: 0, queuedHandoffs: 0 }
@@ -153,7 +153,6 @@ export class RepairTurn {
   private localSteps = 0
   private risk = false
   reviewRisk = false
-  needsPlan = false
   private lastProgress: number
   private waiting?: { since: number } & Partial<Record<WaitMetric, { since: number; ids: Set<string> }>>
   private lastCheckEnd = 0
@@ -193,6 +192,7 @@ export class RepairTurn {
     this.notes = []
     this.queries.clear()
     this.trigger = this.inputs++ ? 'scope-change' : 'request'
+    this.verification.reset()
 
     // Constraints affect what we can recommend, never admission to supervision.
     const prose = request.replace(HTTP_PATH, ' ')
@@ -200,8 +200,6 @@ export class RepairTurn {
     this.fullSuite ||= FULL_SUITE.test(prose)
     this.reviewRisk = REVIEW_RISK.test(prose)
     const complex = this.reviewRisk || COMPLEX.test(prose)
-    // Suppress only speculative planning. Risk, effort and post-edit review remain conservative.
-    this.needsPlan = complex && (DESIGN.test(prose) || (!this.readOnly && (!LOOKUP.test(prose) || CHANGE.test(prose))))
     this.risk ||= uncertain || complex || prior === 'risk' || prior === 'failed-test'
     this.local = LOCAL.test(prose) || DIAGNOSIS.test(prose) || prior === 'diagnosed'
     const goal = summarizeGoal(prose)
@@ -225,8 +223,9 @@ export class RepairTurn {
       steps: this.metrics.steps, checks: this.metrics.checks, reads: this.reads, distinctReadsSinceEdit: this.queries.size }
   }
 
-  takeTrigger() {
+  takeTrigger(inputOnly = false) {
     const trigger = this.trigger
+    if (inputOnly && trigger !== 'request' && trigger !== 'scope-change') return
     this.trigger = undefined
     return trigger
   }
@@ -305,7 +304,9 @@ export class RepairTurn {
     if (!failed && item.milestone) run?.progressAt(item.milestone, event.time)
     if (!item.test) return
     if (!failed) run?.progressAt(item.test, event.time)
-    return { callId, outcome: checkOutcome(detail, failed), output: detail } as const
+    const outcome = checkOutcome(detail, failed)
+    run?.verification.settle(callId, outcome, detail)
+    return { callId, outcome, output: detail } as const
   }
 
   failedCheck() {
@@ -336,7 +337,7 @@ export class RepairTurn {
     this.waiting = undefined
   }
 
-  observe(event: SupervisorEvent) {
+  observe(event: SupervisorEvent, cwd?: string) {
     const { time } = event
     if (event.type === 'approval/asked') return this.startWait('approvalWaitMs', event.data.id, time)
     if (event.type === 'approval/decided') return this.endWait('approvalWaitMs', event.data.id, time)
@@ -353,7 +354,8 @@ export class RepairTurn {
     }
     if (event.type === 'tool/call') {
       if (event.data.name === 'ask_user_question') return this.startWait('questionWaitMs', event.data.callId, time)
-      const item = action(event.data.name, event.data.arguments, time)
+      const item = action(event.data.name, event.data.arguments, time, cwd)
+      if (item?.test) this.verification.start(event.data.callId, item.test, item.pytest)
       if (item?.jobWait) this.startWait('jobOutputWaitMs', event.data.callId, time)
       if (item) this.pending.set(event.data.callId, item)
     }
@@ -399,10 +401,11 @@ export class RepairTurn {
         this.metrics.checks++
         this.metrics.verificationMs += Math.max(0, time - Math.max(item.start, this.lastCheckEnd))
         this.lastCheckEnd = time
+        this.verification.settle(message.toolCallId, check, result)
         if (passed) this.progressAt(item.test, time)
         if (check === 'failed') {
           this.failedCheck()
-        } else if (pending || !passed) {
+        } else if (pending || !passed || !this.verification.complete) {
           this.checked = false
           this.acceptance = pending ? '验证进行中' : '验证结果未确认'
           this.revision++
@@ -418,6 +421,7 @@ export class RepairTurn {
       }
       if (message.isError) return
       if (item.edit) {
+        this.verification.edited()
         this.metrics.firstEditMs ??= Math.max(0, time - this.start)
         this.edits++
         this.acceptance = '修改后尚未验证'
