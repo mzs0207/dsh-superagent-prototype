@@ -918,6 +918,9 @@ it('interprets zero failure counts, TAP failures and exit markers before recomme
   const examples = [
     ['4 passed, 0 failed', true, false],
     ['# pass 4\n# fail 0', true, false],
+    ['Ran 12 tests in 0.206s\n\nOK', true, false],
+    ['Ran 0 tests in 0.001s\n\nOK', false, false],
+    ['Ran 43 tests in 0.6s\nFAILED (failures=1)\nRan 5 tests in 0.1s\nOK', false, true],
     ['0 failed', false, false],
     ['# pass 4\n# fail 1', false, true],
     ['1 failed, 4 passed', false, true],

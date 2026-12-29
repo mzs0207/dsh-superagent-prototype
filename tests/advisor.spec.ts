@@ -103,8 +103,10 @@ async function setup(answer: string | string[] = guide, options = { advisor: exp
     resolve: async (path: string) => path, contains: (_root: string, path: string) => !path.startsWith('../'),
     processPath: (path: string) => `/workspace/${path}`, stat: async () => undefined,
   })
-  for (const name of ['subagent', 'read', 'edit', 'write', 'glob', 'bash']) tools.register({ name, description: name,
-    parameters: { type: 'object' }, output: { schema: { type: 'string' }, render: () => [] }, execute: async () => 'ok' })
+  const executed: string[] = []
+  for (const name of ['subagent', 'read', 'edit', 'write', 'glob', 'bash', 'pwsh', 'remote_ops_resource_write', 'remote_ops_resource_sql']) tools.register({ name, description: name,
+    parameters: { type: 'object' }, output: { schema: { type: 'string' }, render: () => [] },
+    execute: async () => { executed.push(name); return 'ok' } })
   const completed: SubagentResult = { stopReason: 'completed', output: [{ type: 'text', text: '已处理边界。' }] }
   let childRun: (child: Agent) => Promise<SubagentResult> = async () => completed
   const dispose = vi.fn(async () => {})
@@ -128,39 +130,55 @@ async function setup(answer: string | string[] = guide, options = { advisor: exp
   function driver(id = 'ordinary', route: ModelSelection = executor, parent?: string) {
     const session = Session.create(SessionId(id), [], parent ? { ...Session.create(SessionId(id)).header,
       parentSession: SessionId(parent), origin: 'subagent' } : undefined)
-    const agent = { id: session.id, session, model: { current: () => route }, options: {} } as Agent
+    const steering: UserMessage[] = []
+    const agent = { id: session.id, session, model: { current: () => route }, options: {},
+      steer: (message: UserMessage) => { steering.push(message) } } as Agent
     Object.assign(agent, { ctx: createScope(ctx, agent).ctx })
     agents.set(id, agent)
     const events = agentEvents(ctx, agent)
     const signal = new AbortController().signal
-    let step = 0, seq = 0, time = 1000
+    let turn = 0, step = 0, seq = 0, time = 1000
     const emit = (type: string, data: object) => ctx.emit('session/event', session, { type, time, data, seq: ++seq } as never)
     function input(text: string, relay = false) {
       const message = createUserMessage({ content: [{ type: 'text', text }], source: relay
         ? { kind: 'dsh-superagent', form: 'relay' } : { kind: 'user' } })
       events.emit('agent/inbox/inserted', { message })
-      events.emit('agent/inbox/claimed', { message, turn: 1 })
+      events.emit('agent/inbox/claimed', { message, turn })
       return message
     }
     function start(text = '修正空输入', relay = false) {
-      emit('turn/start', { turn: 1 })
+      step = 0
+      emit('turn/start', { turn: ++turn })
       return next(input(text, relay))
     }
     async function next(message?: UserMessage) {
       const messages = message ? [message] : []
-      const decision = await events.waterfall('agent/pre-step', { turn: 1, step: ++step, signal, messages, modelSelection: route },
+      const decision = await events.waterfall('agent/pre-step', { turn, step: ++step, signal, messages, modelSelection: route },
         async () => ({ kind: 'enter' as const, messages }))
       if (decision.kind !== 'enter') throw new Error('unexpected step rejection')
-      emit('step/start', { turn: 1, step })
+      emit('step/start', { turn, step })
+      // A real executor makes an asynchronous model request before it dispatches any tools.
+      await new Promise<void>(done => setImmediate(done))
       return decision.messages.filter(item => item !== message).flatMap(item => item.content.map(block => block.type === 'text' ? block.text : '')).join('')
     }
+    async function invoke(name: string, args: object) {
+      const callId = ToolCallId(`call-${seq}`)
+      emit('tool/call', { turn, step, callId, name, arguments: JSON.stringify(args) })
+      const pipeline = new ToolExecutionPipeline(ctx)
+      const prepared = await pipeline.prepare({ agent, name, arguments: args, callId, signal })
+      const { result } = prepared.kind === 'dispatch' ? await pipeline.dispatch(prepared.exec) : prepared
+      emit('tool/result', { turn, step, error: result.error?.info, message: { toolCallId: callId, content: result.content, isError: result.isError } })
+      return result
+    }
+    const stop = () => events.serial('agent/turn-stopping', { turn, signal })
+    const end = () => emit('turn/end', { turn, reason: { kind: 'completed' } })
     function tool(name: string, args: object, text = '', failure: boolean | { name: string; code: string } = false, ms = 0) {
       const callId = `call-${seq}`
-      emit('tool/call', { turn: 1, step, callId, name, arguments: JSON.stringify(args) })
+      emit('tool/call', { turn, step, callId, name, arguments: JSON.stringify(args) })
       time += ms
-      emit('tool/result', { turn: 1, step, message: { toolCallId: callId, content: [{ type: 'text', text }], isError: !!failure },
+      emit('tool/result', { turn, step, message: { toolCallId: callId, content: [{ type: 'text', text }], isError: !!failure },
         ...(typeof failure === 'object' ? { error: failure } : {}) })
-      emit('step/end', { turn: 1, step })
+      emit('step/end', { turn, step })
     }
     async function ask(question = '该如何处理空输入？', files?: string[], brief?: { tried: string; ruledOut: string }) {
       const set = await tools.resolve({ agent, signal, modelSelection: route })
@@ -169,10 +187,11 @@ async function setup(answer: string | string[] = guide, options = { advisor: exp
       } finally { set.dispose() }
     }
     const edit = (file_path = 'src/parse.ts') => tool('edit', { file_path, old_string: 'return x', new_string: 'return x.trim()' })
-    const check = (result = '1 failed') => tool('bash', { command: 'pnpm test parse.spec.ts' }, result)
-    return { start, input, next, emit, tool, edit, check, ask, agent, switchTo: (model: ModelSelection) => { route = model; emit('model/selection', model) } }
+    const check = (result = 'FAIL parse > empty input\n1 failed') => tool('bash', { command: 'pnpm test parse.spec.ts' }, result)
+    return { start, input, next, emit, tool, edit, check, ask, agent, invoke, stop, end, steering,
+      switchTo: (model: ModelSelection) => { route = model; emit('model/selection', model) } }
   }
-  return { ctx, tools, calls, intents, activations, journals, plugin, driver, dispose, completed,
+  return { ctx, tools, calls, intents, activations, journals, plugin, driver, dispose, completed, executed,
     onIntent: (fn: typeof intentReply) => { intentReply = fn },
     moveTo: (path: string) => { cwd = path },
     onChild: (fn: typeof childRun) => { childRun = fn } }
@@ -260,8 +279,8 @@ it('uses a bounded tool-free Luna verdict rather than keyword matches for planni
   expect(calls).toHaveLength(0)
   onIntent(() => '{"needsPlan":true}')
   const before = intents.length
-  expect(await d.next(d.input('两边必须保持一致，旧客户端也得照常工作'))).toContain('保留解析行为')
-  await d.next()
+  expect(await d.next(d.input('两边必须保持一致，旧客户端也得照常工作'))).toBe('')
+  expect(await d.next()).toContain('保留解析行为')
   expect(intents).toHaveLength(before + 1)
   expect(calls).toHaveLength(1)
   expect(calls[0]).toMatchObject({ ...expert, purpose: 'advisor' })
@@ -293,10 +312,156 @@ it('separates technical examples from deployment intent without suppressing expl
   onIntent(() => '{"needsPlan":true}')
   for (const task of ['日志里显示 “deploy”，请修复鉴权逻辑', '先查看配置，再部署到生产环境', 'Please deploy to production after checking `git status`',
     '只读：设计一个并发事务方案', '帮我执行命令：`deploy production`']) {
-    expect(await driver(task).start(task)).toContain('保留解析行为')
+    const d = driver(task)
+    await d.start(task)
+    expect(await d.next()).toContain('保留解析行为')
   }
   const manual = await setup()
   expect(await manual.driver().start('@advisor 解释日志中的 “deploy”')).toContain('先验证空输入')
+})
+
+function payload(call: GenerateOptions) {
+  const block = call.messages[0]!.content[0]!
+  if (block.type !== 'text') throw new Error('Missing classifier payload')
+  return JSON.parse(block.text)
+}
+
+it.each(['ordinary', 'worker-77'])('carries only a one-turn task summary into a short follow-up in %s', async id => {
+  const { driver, onIntent, calls, intents } = await setup(plan)
+  const d = driver(id)
+  const relay = id.startsWith('worker-')
+  const start = (text: string) => d.start(relay ? JSON.stringify({ trigger: { trigger_id: 'x', text },
+    historical_memory: 'unrelated-private-memory' }) : text, relay)
+  await start('只读检查测试服务器的配置是否一致，私有项目 moonlight\nTOKEN=secret-value')
+  d.tool('bash', { command: 'ssh hidden-server cat /private/secret' }, 'private-output')
+  d.end()
+  onIntent(() => '{"needsPlan":true}')
+  await start(relay ? '那帮我处理一下' : '那请帮我去掉一下')
+  const prior = payload(intents.at(-1)!).previous
+  expect(prior).toMatchObject({ goal: expect.stringContaining('核查'), scope: expect.arrayContaining(['配置', '远程']),
+    risks: expect.arrayContaining(['只读']) })
+  expect(payload(calls.at(-1)!)).toMatchObject({ previous: prior, allowHandoff: false })
+  expect(JSON.stringify([intents.at(-1)!.messages, calls.at(-1)!.messages]))
+    .not.toMatch(/moonlight|secret-value|private-memory|hidden-server|private-output|只读检查测试服务器/)
+  expect(await d.next()).toContain('保留解析行为')
+  d.end()
+  onIntent(() => '{"needsPlan":false}')
+  await start('查看另外一个页面')
+  expect(payload(intents.at(-1)!)).not.toHaveProperty('previous')
+  await driver('different').start('按刚才的建议做')
+  expect(payload(intents.at(-1)!)).not.toHaveProperty('previous')
+})
+
+it('does not reuse a previous turn across a workspace switch or a failed turn', async () => {
+  const { driver, moveTo, intents } = await setup()
+  const d = driver()
+  await d.start('检查生产数据库配置'); d.end()
+  moveTo('/other')
+  await d.start('按你的建议执行')
+  expect(payload(intents.at(-1)!)).not.toHaveProperty('previous')
+  d.emit('turn/end', { turn: 2, reason: { kind: 'error' } })
+  await d.start('继续')
+  expect(payload(intents.at(-1)!)).not.toHaveProperty('previous')
+})
+
+it.each([['read', { file_path: 'src/entry.ts' }], ['bash', { command: 'git status --short' }],
+  ['remote_ops_resource_sql', { mode: 'read' }]] as const)('overlaps Luna with %s exploration, then waits before any edit', async (name, args) => {
+  const { driver, executed, onIntent, calls } = await setup(plan)
+  const delayed = Promise.withResolvers<string>()
+  onIntent(() => delayed.promise)
+  const d = driver()
+  expect(await d.start('检查兼容性并修正问题')).toBe('')
+  expect((await d.invoke(name, args)).isError).toBeFalsy()
+  expect(await d.next()).toBe('')
+  const edit = d.invoke('edit', { file_path: 'src/entry.ts' })
+  await new Promise<void>(done => setImmediate(done))
+  expect(executed).toEqual([name])
+  delayed.resolve('{"needsPlan":true}')
+  expect((await edit).error?.info?.code).toBe('ADVISOR_PAUSED')
+  expect(executed).toEqual([name])
+  expect(await d.next()).toContain('保留解析行为')
+  expect((await d.invoke('edit', { file_path: 'src/entry.ts' })).isError).toBeFalsy()
+  expect(executed).toEqual([name, 'edit'])
+  expect(calls).toHaveLength(1)
+  expect(await d.next()).toBe('')
+})
+
+it('keeps a mixed shell operation behind Luna and preserves native denial on a negative verdict', async () => {
+  const { driver, executed, onIntent, calls } = await setup(plan)
+  const delayed = Promise.withResolvers<string>()
+  onIntent(() => delayed.promise)
+  const d = driver()
+  const policy = vi.fn(() => 'not allowed by owner')
+  d.agent.ctx.tools.guard(policy)
+  await d.start()
+  const operation = d.invoke('bash', { command: 'git status; git push origin main' })
+  await new Promise<void>(done => setImmediate(done))
+  expect(policy).not.toHaveBeenCalled()
+  delayed.resolve('{"needsPlan":false}')
+  expect((await operation).error?.message).toContain('not allowed by owner')
+  expect(policy).toHaveBeenCalledOnce()
+  expect(executed).toEqual([])
+  expect(calls).toHaveLength(0)
+})
+
+it('drops an obsolete plan when the working directory changes while the write is waiting', async () => {
+  const { driver, executed, onIntent, moveTo, calls } = await setup(plan)
+  const delayed = Promise.withResolvers<string>()
+  onIntent(() => delayed.promise)
+  const d = driver()
+  await d.start()
+  const operation = d.invoke('write', { file_path: 'a.ts' })
+  moveTo('/another')
+  delayed.resolve('{"needsPlan":true}')
+  expect((await operation).isError).toBe(true)
+  expect(executed).toEqual([])
+  expect(calls).toHaveLength(0)
+  expect(await d.next()).toBe('')
+})
+
+it('starts a new assessment immediately when a steer replaces an unfinished one', async () => {
+  const { driver, calls, onIntent, intents } = await setup(plan)
+  const delayed = Promise.withResolvers<string>()
+  onIntent(() => delayed.promise)
+  const d = driver()
+  await d.start('检查旧版')
+  onIntent(() => '{"needsPlan":true}')
+  await d.next(d.input('改为设计合并方案'))
+  delayed.resolve('{"needsPlan":false}')
+  expect(intents[0]!.signal?.aborted).toBe(true)
+  expect(await d.next()).toContain('保留解析行为')
+  expect(calls).toHaveLength(1)
+  expect(payload(calls[0]!).request).toBe('改为设计合并方案')
+})
+
+it('delivers a late plan exactly once to an otherwise terminal turn', async () => {
+  const { driver, onIntent } = await setup(plan)
+  const delayed = Promise.withResolvers<string>()
+  onIntent(() => delayed.promise)
+  const d = driver()
+  await d.start('设计跨服务兼容方案')
+  const stop = d.stop()
+  delayed.resolve('{"needsPlan":true}')
+  await stop
+  expect(JSON.stringify(d.steering)).toContain('保留解析行为')
+  await d.stop()
+  expect(d.steering).toHaveLength(1)
+})
+
+it.each(['steer', 'model', 'unload'])('does not release a waiting write after %s', async cause => {
+  const { driver, executed, onIntent, plugin, calls } = await setup(plan)
+  const delayed = Promise.withResolvers<string>()
+  onIntent(() => delayed.promise)
+  const d = driver()
+  await d.start()
+  const pending = d.invoke('write', { file_path: 'a.ts' })
+  if (cause === 'steer') d.input('改为只读')
+  if (cause === 'model') d.switchTo(expert)
+  if (cause === 'unload') await plugin.dispose()
+  delayed.resolve('{"needsPlan":true}')
+  expect((await pending).isError).toBe(true)
+  expect(executed).toHaveLength(0)
+  expect(calls).toHaveLength(0)
 })
 
 it('sends only the addressed request to Luna and meters it separately from the two consultations', async () => {
@@ -372,8 +537,9 @@ it('shares a matching Luna request with supervision, including guidance on a Wor
   try {
     onIntent(() => JSON.stringify({ needsPlan: true, supervision: { effort: 'original', action: 'focus' } }))
     const d = driver('worker-joint')
-    const note = await d.start(JSON.stringify({ trigger: { trigger_id: 'r', text: '改造两端协议，原有读者要继续工作' },
+    await d.start(JSON.stringify({ trigger: { trigger_id: 'r', text: '改造两端协议，原有读者要继续工作' },
       historical_memory: 'hidden worker history' }), true)
+    const note = await d.next()
     expect(note).toContain('保留解析行为')
     expect(note).toContain('回到当前问题')
     expect(intents).toHaveLength(1)
@@ -691,7 +857,8 @@ it('gives a scoped plan without treating its file suggestions as permissions', a
   const { driver, calls, activations, onIntent } = await setup(plan)
   onIntent(() => '{"needsPlan":true}')
   const d = driver()
-  const note = await d.start('重构解析器')
+  await d.start('重构解析器')
+  const note = await d.next()
   for (const part of ['保留解析行为', 'src/parse.ts', '拆出校验', '复用解析器', '不改变返回值', '空输入仍返回空串'])
     expect(note).toContain(part)
   d.edit(); d.edit('tests/parse.spec.ts'); d.check('1 passed'); await d.next()
@@ -702,7 +869,9 @@ it('gives a scoped plan without treating its file suggestions as permissions', a
 it('rejects incomplete or actionable instructions in a planning response', async () => {
   const { driver, activations, onIntent } = await setup(takeover)
   onIntent(() => '{"needsPlan":true}')
-  const note = await driver().start('重构解析器')
+  const d = driver()
+  await d.start('重构解析器')
+  const note = await d.next()
   expect(note).toContain('未提供可用建议')
   expect(note).not.toContain('修正空输入分支')
   expect(activations).toHaveLength(0)
@@ -719,6 +888,140 @@ it('does not review a routine edit and its tests after local recovery, but revie
   const input = calls[0]!.messages[0]!.content[0]!
   if (input.type !== 'text') throw new Error('Expected advisor evidence')
   expect(JSON.parse(input.text)).toMatchObject({ reason: 'review', allowHandoff: false })
+})
+
+it('matches an assertion across tail and filtered output from the same suite, not counts alone', async () => {
+  const { driver, calls } = await setup()
+  const d = driver()
+  await d.start()
+  const suite = 'python -m unittest discover -s tests -q'
+  d.tool('bash', { command: `${suite} 2>&1 | tail -12` },
+    'File "checks.py", line 44, in test_entry\nAssertionError: 7 != 9\nRan 43 tests in 0.9s\nFAILED (failures=1)')
+  await d.next()
+  d.tool('bash', { command: `${suite} 2>&1 | grep -E "FAIL:|AssertionError"` },
+    'FAIL: test_entry (checks.Parse.test_entry)\nAssertionError: 7 != 9')
+  expect(await d.next()).toContain('先验证空输入')
+  expect(payload(calls[0]!)).toMatchObject({ reason: 'failure', failure: expect.stringContaining('test_entry') })
+  for (const label of ['one', 'two']) {
+    d.tool('bash', { command: suite, workdir: '/baseline' }, `Ran 15 tests in 0.9s\nFAILED (failures=1)\n${label}`)
+    await d.next()
+  }
+  expect(calls).toHaveLength(1)
+})
+
+it.each(['test_other (checks.Parse.test_other)\nAssertionError: 7 != 9', 'test_entry (checks.Parse.test_entry)\nAssertionError: 7 != 8',
+  'test_entry (checks.Parse.test_entry)\nValueError: 7 != 9'])('does not combine different failure identities: %s', async details => {
+  const { driver, calls } = await setup()
+  const d = driver()
+  await d.start()
+  d.check('FAIL: test_entry (checks.Parse.test_entry)\nAssertionError: 7 != 9')
+  await d.next()
+  d.check(`FAIL: ${details}`)
+  await d.next()
+  expect(calls).toHaveLength(0)
+})
+
+it.each([
+  ['bash', { command: 'git -C repo push origin main && git diff --check' }, 'push'],
+  ['pwsh', { command: 'git push origin main' }, 'push'],
+  ['bash', { command: 'ssh user@hidden-host "cat > /srv/private/config" < file' }, 'remote-write'],
+  ['bash', { command: "ssh host 'dd if=/dev/zero of=/tmp/file'" }, 'remote-write'],
+  ['bash', { command: 'ssh -p 22 host "custom-tool --apply"' }, 'remote-write'],
+  ['bash', { command: 'ssh host "cat /tmp/status | unknown-filter"' }, 'remote-write'],
+  ['bash', { command: "ssh host cat '>' /tmp/output" }, 'remote-write'],
+  ['bash', { command: "ssh host 'cat /tmp/status && unknown-tool' > /tmp/local" }, 'remote-write'],
+  ['bash', { command: 'ssh host < local-script' }, 'remote-write'],
+  ['pwsh', { command: 'ssh.exe host "opaque-operation"' }, 'remote-write'],
+  ['bash', { command: 'scp file user@hidden-host:/srv/private' }, 'remote-write'],
+  ['bash', { command: 'curl -X PATCH -d hidden-body https://example.invalid' }, 'remote-write'],
+  ['remote_ops_resource_write', { method: 'POST', body: 'hidden-body' }, 'remote-write'],
+  ['remote_ops_resource_sql', { mode: 'write', sql: 'UPDATE private SET x=1' }, 'remote-write'],
+] as const)('pauses %s %j for an advisory review only once before dispatch', async (name, args, operation) => {
+  const { driver, calls, activations, executed } = await setup(takeover)
+  const d = driver()
+  await d.start()
+  d.check('FAIL parse > empty\nAssertionError: 10 != 11')
+  d.edit()
+  d.tool('bash', { command: 'pnpm test unrelated.spec.ts' }, '1 passed')
+  const first = await d.invoke(name, args)
+  expect(first.error?.info?.code).toBe('ADVISOR_PAUSED')
+  expect(executed).toHaveLength(0)
+  expect(payload(calls[0]!)).toMatchObject({ reason: 'review', operation, allowHandoff: false, failure: expect.stringContaining('10 != 11') })
+  expect(JSON.stringify(calls[0]!.messages)).not.toMatch(/hidden-host|hidden-body|UPDATE private|\/srv\/private/)
+  expect((await d.invoke(name, args)).isError).toBe(true)
+  expect(await d.next()).toContain('修正空输入分支')
+  expect(activations).toHaveLength(0)
+  expect((await d.invoke(name, args)).isError).toBeFalsy()
+  expect(executed).toEqual([name])
+  expect(calls).toHaveLength(1)
+})
+
+it('does not review read-only operations, dry runs, quoted examples or a genuinely green rerun', async () => {
+  const { driver, calls, executed } = await setup()
+  const d = driver()
+  await d.start()
+  d.check()
+  for (const command of ['git push --dry-run origin main', 'echo "git push"', 'git log --grep="git push"',
+    'ssh host "cat /tmp/status | head -2"', 'ssh -p 22 host "cat /etc/config" > /tmp/local-copy',
+    'ssh host "cat /tmp/status" >/tmp/copy', 'ssh host "git status --short" 2>/dev/null',
+    'scp host:/readme ./local', 'curl -sS https://example.invalid']) {
+    expect((await d.invoke('bash', { command })).isError).toBeFalsy()
+  }
+  await d.invoke('remote_ops_resource_sql', { mode: 'read' })
+  d.check('1 passed')
+  await d.invoke('bash', { command: 'git push' })
+  expect(calls).toHaveLength(0)
+  expect(executed).toHaveLength(11)
+})
+
+it('keeps baseline counts from clearing a real assertion and reuses the worker budget for preflight', async () => {
+  const { driver, calls, onIntent, executed, activations } = await setup([plan, takeover])
+  onIntent(() => '{"needsPlan":true}')
+  const d = driver('worker-preflight')
+  await d.start(JSON.stringify({ trigger: { trigger_id: 'ticket', text: '同步分支' } }), true)
+  await d.next()
+  const command = 'python -m unittest discover -s tests'
+  d.tool('bash', { command }, 'FAIL: test_count (suite.Spec.test_count)\nAssertionError: 7 != 9\nFAILED (failures=1)')
+  d.tool('bash', { command, workdir: '/previous' }, 'Ran 15 tests in 0.4s\nFAILED (failures=1)')
+  d.tool('bash', { command, workdir: '/previous' }, 'Ran 15 tests in 0.5s\nOK')
+  expect(await d.next()).toBe('')
+  const push = await d.invoke('bash', { command: 'git push' })
+  expect(push.error?.info?.code).toBe('ADVISOR_PAUSED')
+  expect(calls).toHaveLength(2)
+  expect(payload(calls[1]!)).toMatchObject({ operation: 'push', allowHandoff: false, failure: expect.stringContaining('test_count') })
+  expect(await d.next()).toContain('变更前版本')
+  expect(activations).toHaveLength(0)
+  expect(executed).toHaveLength(0)
+})
+
+it('uses a local warning instead of overrunning the two-call budget or silently carrying out a push', async () => {
+  const { driver, calls, executed } = await setup()
+  const d = driver()
+  await d.start('@advisor 检查兼容性')
+  await d.ask()
+  d.check('FAIL parse > empty\nAssertionError: 4 != 5')
+  expect((await d.invoke('bash', { command: 'git push' })).isError).toBe(true)
+  expect(await d.next()).toContain('验证失败')
+  expect(calls).toHaveLength(2)
+  expect(executed).toHaveLength(0)
+})
+
+it('does not turn a paused tool into a failed test, file edit or policy rejection', async () => {
+  const { ctx, driver, calls, onIntent, executed } = await setup([plan, guide])
+  const rows: unknown[] = []
+  ctx.on('dsh-superagent/advisor-turn', ({ metrics }) => { rows.push(metrics) })
+  onIntent(() => '{"needsPlan":true}')
+  const d = driver()
+  await d.start('先规划再修改')
+  await d.invoke('bash', { command: 'pytest tests; git push' })
+  await d.invoke('edit', { file_path: 'a.ts' })
+  expect(executed).toEqual([])
+  expect(await d.next()).toContain('保留解析行为')
+  d.check('1 passed')
+  expect(JSON.stringify(await d.ask())).toContain('先验证空输入')
+  d.end()
+  expect(calls).toHaveLength(2)
+  expect(rows).toMatchObject([{ verification: 'passed', rejections: {} }])
 })
 
 it('keeps distinct failures or test targets local, resets a streak on success, and condenses long output', async () => {

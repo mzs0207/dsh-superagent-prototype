@@ -25,9 +25,51 @@ function runner(words: string[]) {
   if (['npm', 'pnpm', 'yarn', 'bun'].includes(program) && words[words[1] === 'run' ? 2 : 1] === 'test') return words
 }
 
+export type Delivery = 'push' | 'remote-write'
+
+/** Only simple inspections can race an unfinished plan. Compound or opaque commands wait. */
+export function simpleRead(command: string) {
+  return /^(?:cat|head|tail|pwd|ls|wc|grep|rg|stat|uptime|whoami|git\s+(?:status|diff|log|show|rev-parse))(?=\s|$)[\w\s./:@=,+-]*$/.test(command.trim()) &&
+    !/[\r\n]|--(?:pre|ext-diff|textconv|output|exec|open-files-in-pager)|\s-O/.test(command)
+}
+
+function remoteMutation(argv: string[]) {
+  const program = argv[0]!.slice(argv[0]!.lastIndexOf('/') + 1)
+  if (program === 'scp' || program === 'rsync' || program === 'sftp') {
+    return !argv.includes('--dry-run') && !argv.includes('-n') && (program === 'sftp' || /^[^/]+:/.test(argv.at(-1)!))
+  }
+  if (program === 'ssh' || program === 'ssh.exe' || program === 'sshpass') {
+    let pos = program === 'sshpass' ? argv.indexOf('ssh', 1) + 1 : 1
+    if (!pos) return true
+    while (argv[pos]?.startsWith('-')) {
+      const flag = argv[pos++]!
+      if (flag === '--') break
+      if (/^-[iploFJ]$/.test(flag)) pos++
+      else if (!/^-[46qTtvnx]+$/.test(flag) && !/^-[iploFJ].+/.test(flag)) return true
+    }
+    // Drop only local output redirections at the end, never a remote redirect or a piped script.
+    let end = argv.length
+    while (end > pos + 1) {
+      if (/^\d*>>?[^>\s]+$/.test(argv[end - 1]!)) end--
+      else if (/^\d*>>?$/.test(argv[end - 2]!)) end -= 2
+      else break
+    }
+    const remote = argv.slice(pos + 1, end).join(' ')
+    return !remote.split('|').every(simpleRead)
+  }
+  if (program === 'curl' || program === 'curl.exe') {
+    return argv.some((arg, i) => /^(-[dFT]|--(?:data|json|form|upload-file)\b)/.test(arg) ||
+      /^(?:-X|--request=)(?:PUT|POST|PATCH|DELETE)$/i.test(arg) ||
+      (['-X', '--request'].includes(argv[i - 1]!) && /^(?:PUT|POST|PATCH|DELETE)$/i.test(arg)))
+  }
+  return (program === 'kubectl' && argv.some(arg => /^(apply|replace|delete|patch|scale|create|set|restart)$/.test(arg)) &&
+    !argv.some(arg => arg.startsWith('--dry-run'))) || (program === 'docker' && argv[1] === 'push')
+}
+
 /** Stable identities retain test arguments, cwd and loop targets, not incidental setup or trailing Git checks. */
 export function shellSignals(command: string, workdir: string) {
   let milestone: string | undefined, risk = false, dir = workdir, loop = ''
+  let delivery: Delivery | undefined
   const checks: string[] = []
   let pytest: PytestRun | undefined
   // Here-doc examples and script text are not shell commands. Recognize a direct Python subprocess test separately.
@@ -62,15 +104,17 @@ export function shellSignals(command: string, workdir: string) {
       checks.push(key(dir, loop, ...test))
       if (!loop && /^pytest(?:\.exe)?$/i.test(test[0]!)) pytest = pytestRun(dir, test)
     }
-    if (program === 'git') {
+    if (program === 'git' || program.endsWith('/git') || program === 'git.exe') {
       let pos = 1
       while (argv[pos] === '-C' || argv[pos] === '-c') pos += 2
       const op = argv[pos] ?? ''
-      if (GIT_CHANGE.test(op) && !argv.includes('--dry-run')) {
+      if (GIT_CHANGE.test(op) && !argv.includes('--dry-run') && !(op === 'push' && argv.includes('-n'))) {
+        if (op === 'push') delivery = 'push'
         milestone = `git:${op}`
         if (op === 'merge' || op === 'push' || op === 'rebase') risk = true
       } else if (op === 'diff' && argv.includes('--check')) milestone = 'git:diff-check'
     }
+    if (!delivery && remoteMutation(argv)) delivery = 'remote-write'
     if (/^(?:psql|mysql|sqlite3|pg_isready|alembic)$/.test(program)) milestone = 'database'
     if (/^(?:docker|kubectl)$/.test(program) && /^(?:get|inspect|describe|ps|rollout)$/.test(argv[1] ?? '')) milestone = 'environment'
   }
@@ -81,8 +125,11 @@ export function shellSignals(command: string, workdir: string) {
     if (token.startsWith('#')) { comment = true; continue }
     if (/^[;&|\n]$/.test(token)) {
       if (words.length) { inspect(); words = [] }
-    } else words.push(token.replace(/^(["'])(.*)\1$/, '$2'))
+    } else {
+      // A quoted '>' is an argument to SSH, not a redirect performed by the local shell.
+      words.push(token.replace(/^(["'])(?!\d*[<>])(.*)\1$/, '$2'))
+    }
   }
   if (words.length) inspect()
-  return { test: checks.length ? key(...checks) : undefined, pytest: checks.length === 1 ? pytest : undefined, milestone, risk }
+  return { test: checks.length ? key(...checks) : undefined, pytest: checks.length === 1 ? pytest : undefined, milestone, risk, delivery }
 }

@@ -545,7 +545,7 @@ const TEXT = {
   advisorEnable: ['请先在插件管理中启用模型顾问，再选择指导模型。', 'Enable the advisor in Plugins before selecting the advisor model.'],
   advisorModel: ['指导模型', 'Advisor'],
   advisorHint: ['普通会话和工单沿用各自的执行模型。与指导模型相同时不重复咨询。用 @advisor 加问题可直接咨询。', 'Conversations and Workers keep their own model. A matching advisor is skipped. Start with @advisor to consult directly.'],
-  advisorScope: ['启用后，同一服务商的 gpt-6-luna 会根据过滤后的当前请求判断是否需要预先规划。咨询还会发送任务、代码和失败片段。指导模型可在授权范围内临时接管，再交还原模型验证。仅选择可信服务商。', 'When enabled, gpt-6-luna at the same provider uses the filtered current request to decide whether to ask for a plan. Consultations can include task, code and failure excerpts. The advisor can briefly take over within existing permissions, then return control for verification. Choose a trusted provider.'],
+  advisorScope: ['同一服务商的 gpt-6-luna 根据过滤后的当前请求判断是否需要规划，短追问可附上轮目标、范围和风险标签。只读探索可先行。验证失败后，推送或远程写入前可暂停复核。咨询会发送任务、代码和失败片段；临时接管仍受原权限限制。仅选择可信服务商。', 'The same provider’s gpt-6-luna assesses the filtered request, with prior goal, scope and risk labels for short follow-ups. Reads can start immediately. Failed checks can pause a push or remote write for review. Consultations share task, code and failure excerpts. Handoffs retain existing permissions. Choose a trusted provider.'],
   advisorMissing: ['当前目录中不可用，请重新选择。', 'Unavailable in this catalog. Choose another model.'],
   advisorOff: ['未选择（不启用）', 'Not selected (inactive)'],
   executorModelHint: ['保存后用于新建的执行器 Session，已有 Session 保持原选择。留空继承 DSH 默认值。', 'Applies to new Executor Sessions; existing Sessions keep their choice. Leave empty to inherit the DSH default.'],

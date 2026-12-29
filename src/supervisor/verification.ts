@@ -3,7 +3,7 @@ import { key } from '../core/ids.ts'
 // Keep scoped fingerprints, not test names, parameters, raw commands or output in the turn state.
 export interface PytestRun { directory: string; selectors: string[] }
 interface FailedCase { id: string; family: string; file: string }
-interface Obligation { since: number; cases?: FailedCase[]; covered?: Set<string> }
+interface Obligation { since: number; cases?: FailedCase[]; covered?: Set<string>; failed?: boolean }
 const FILE = /^(?:\.\/)?[\w./-]+\.py$/
 const NODE = /^([\w./-]+\.py)((?:::[\w.-]+)+)(\[.*\])?$/
 const clean = (output: string) => output.replace(/\x1b\[[\d;]*m/g, '')
@@ -52,6 +52,10 @@ export class Verification {
   private sequence = 0
 
   get complete() { return !this.open.size }
+  get failed() {
+    for (const obligation of this.open.values()) if (obligation.failed) return true
+    return false
+  }
   has(target: string) { return this.open.has(target) }
   reset() { this.open.clear(); this.active.clear() }
   edited() {
@@ -61,6 +65,12 @@ export class Verification {
   start(callId: string, target: string, run?: PytestRun) {
     this.active.set(callId, { target, run, start: ++this.sequence })
     if (!this.open.has(target)) this.open.set(target, { since: 0 })
+  }
+  cancel(callId: string) {
+    const call = this.active.get(callId)
+    if (!call) return
+    this.active.delete(callId)
+    if (this.open.get(call.target)?.since === 0 && !this.pending(call.target)) this.open.delete(call.target)
   }
   private pending(target: string) {
     for (const active of this.active.values()) if (active.target === target) return true
@@ -73,7 +83,7 @@ export class Verification {
     const { target, run, start } = current
     if (outcome !== 'passed') {
       const cases = outcome === 'failed' && run ? failures(run, text) : undefined
-      this.open.set(target, { since: this.sequence, cases })
+      this.open.set(target, { since: this.sequence, cases, failed: outcome === 'failed' || this.open.get(target)?.failed })
       return
     }
     const output = run && (this.open.size > 1 || this.open.get(target)?.cases) ? clean(text) : undefined

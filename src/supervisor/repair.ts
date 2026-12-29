@@ -29,7 +29,7 @@ export function checkOutcome(output: string, error: boolean) {
   if (RUNNING.test(output)) return 'pending'
   if (INTERRUPTED.test(output)) return 'unconfirmed'
   if (error || FAILED.test(output)) return 'failed'
-  return PASSED.test(output) ? 'passed' : 'unconfirmed'
+  return PASSED.test(output) || /^Ran [1-9]\d* tests? in [\d.]+s\s+OK[ \t]*\r?$/m.test(output) ? 'passed' : 'unconfirmed'
 }
 
 export interface RepairMetrics {
@@ -366,6 +366,10 @@ export class RepairTurn {
       const item = this.pending.get(message.toolCallId)
       if (!item) return
       this.pending.delete(message.toolCallId) // Compaction can replay a shorter result with the same id.
+      if (event.data.error?.code === 'ADVISOR_PAUSED') {
+        this.verification.cancel(message.toolCallId)
+        return
+      }
       // A wait can time out or be interrupted before the job itself settles.
       if (item.jobWait) this.endWait('jobOutputWaitMs', message.toolCallId, time)
       const result = item.test || item.milestone ? text(message.content) : ''
