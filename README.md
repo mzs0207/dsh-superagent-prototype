@@ -12,7 +12,7 @@ Optional [ZenTao intake](docs/006-deployment.md#zentao-assigned-bugs-optional) h
 
 Optional [multi-environment operations](docs/010-remote-ops.md): **Environment Resources** manages encrypted credentials, SSH host trust and bounded diagnostics. Production SQL reads, website sign-in and API reads need no confirmation. Production SSH changes, SQL previews/commits and website API changes require an owner-confirmed plan and a fresh six-digit Authenticator code per action. Each call checks the current production flag, not the environment name or ID. SSH query and command options are independent. Legacy OpenSSH inventories remain diagnostic-only.
 
-Mobile access is separate: install and configure [dsh-mobile-plugin](https://github.com/WNLUO/dsh-mobile-plugin) in DeepSeek Harness. This repository does not ship a mobile gateway or Android app.
+Mobile access is separate: install and configure [dsh-mobile-plugin](https://github.com/WNLUO/dsh-mobile-plugin) in DeepSeek Harness. This repository does not ship a mobile gateway or Android app. When a single production action is presented, the owner can reply with just the six digits in the originating DSH desktop or mobile conversation, or the bound private Feishu thread. A SQL preview and a commit require separate confirmations.
 
 It is also a way of working with an agent: **take as little human attention as possible, and give as much value as possible.** An agent that can act for a whole team can also waste a whole team's attention, so it acts only when asked or when a rule the team wrote allows it, and speaks only when someone must act or can use a result. [docs/000-philosophy.md](docs/000-philosophy.md) explains the principle and what it asks of the operator.
 

@@ -79,7 +79,7 @@ export const DatabaseSqlSchema = z.discriminatedUnion('mode', [
 export type DatabaseSqlRequest = z.infer<typeof DatabaseSqlSchema>
 export type DatabaseSqlMutation = Exclude<DatabaseSqlRequest, { mode: 'read' }>
 export const DatabaseSqlToolSchema = z.union([
-  DatabaseSqlSchema, z.object({ ...databaseMutationFields, mode: z.literal('plan') }).strict(),
+  DatabaseSqlSchema, z.object({ ...databaseMutationFields, mode: z.literal('plan'), confirmAction: z.enum(['preview', 'write']).optional() }).strict(),
 ])
 export type DatabaseSqlPlan = Extract<z.output<typeof DatabaseSqlToolSchema>, { mode: 'plan' }>
 const WebsiteSessionSchema = z.object({ environment: clean(100), resource: z.uuid(), mode: z.enum(['api', 'web']) }).strict()

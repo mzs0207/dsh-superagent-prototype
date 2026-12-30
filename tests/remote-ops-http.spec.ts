@@ -387,12 +387,17 @@ it('keeps an OMS login for its owner only and revokes it at expiry', async () =>
 })
 
 type WriteEvent = { type: 'turn/start' | 'turn/end' }
+  | { type: 'assistant/message'; data: { message: { content: { type: 'text'; text: string }[] } } }
   | { type: 'user/message'; time: number; data: { id: string; source: { kind: string; form?: string; rpcId?: string }; content: { type: 'text'; text: string }[] } }
 
 function websiteAgent(id: string) {
   const events: WriteEvent[] = [{ type: 'turn/start' }]
   return { id, events, session: { header: {}, get seq() { return events.length },
     isOwnSeq: (seq: number) => seq >= 0 && seq < events.length, eventAt: (seq: number) => events[seq] } }
+}
+
+function showConfirmation(text: string): WriteEvent {
+  return { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } }
 }
 
 function requestEvent(text: string): WriteEvent {
@@ -558,12 +563,12 @@ it('binds production SSH approval to the original owner, exact command, session,
     vi.useFakeTimers({ toFake: ['Date'] })
     await expect(tools.run('ssh_write', request, agent, {})).rejects.toMatchObject(denied)
     await expect(tools.run('ssh_write', request, websiteAgent('worker-no-binding'))).rejects.toMatchObject(denied)
-    prompt({ rpcId: 'mobile:paired' }, '重启应用')
+    prompt({ rpcId: 'mobile:paired', principal: { kind: 'guest' } }, '重启应用')
     await expect(call(request)).rejects.toMatchObject(denied)
     prompt(owner, '重启应用')
     const plan = await call(request) as { planId: string; confirmation: string }
     const confirmation = `执行 ${plan.planId} ${app.generate()}`
-    expect(plan).toMatchObject({ planId: expect.stringMatching(/^S[0-9a-f]{12}$/), confirmation: `执行 ${plan.planId} 六位动态码`,
+    expect(plan).toMatchObject({ planId: expect.stringMatching(/^S[0-9a-f]{12}$/), confirmation: expect.stringContaining(`执行 ${plan.planId}`),
       environment: 'blue', hostId: id, command: request.command, connected: false })
     expect(JSON.stringify(plan)).not.toContain(secret)
     const run = { ...request, mode: 'execute', planId: plan.planId }
@@ -592,6 +597,141 @@ it('binds production SSH approval to the original owner, exact command, session,
     prompt(owner, `执行 ${next.planId} ${app.generate()}`)
     await expect(call({ ...run, planId: next.planId })).rejects.toMatchObject(denied)
   } finally { vi.useRealTimers(); await tools.dispose() }
+})
+
+it.each(['native', 'mobile'])('pins a %s numeric approval to the displayed SQL action, not the executor’s choice', async client => {
+  const h = await host(), { environment, id: hostId } = await h.create()
+  const prod = await h.remote.store.updateEnvironment(environment, { revision: 2, name: 'blue', production: true })
+  const trusted = await h.remote.store.trustHost(environment, hostId, prod.revision, fingerprint)
+  const db = await h.remote.store.saveResource(environment, undefined, { revision: trusted.revision, name: 'PG',
+    type: 'postgresql', host: 'db.example.invalid', database: 'app', username: 'ops', password: secret })
+  const { app } = await bindAuthenticator(h.remote.store)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const agent = websiteAgent('owner'), tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router', allowsWorkerWrite: () => false },
+    { productionSql: true, productionSshWrites: true })
+  const prompt = (text: string, source: object = {}) => {
+    const id = `message-${agent.events.length}`
+    agent.events.push({ type: 'turn/end' }, { type: 'turn/start' }, { type: 'user/message', time: Date.now(), data: {
+      id, source: { kind: 'user', rpcId: `${client}:${id}`, ...source }, content: [{ type: 'text', text }] } })
+  }
+  const request = { environment, host: hostId, resource: db.environments[0]!.resources![0]!.id, sql: 'UPDATE items SET v=2', expectedRows: 1 }
+  const call = (args: object) => tools.run('sql', { ...request, ...args }, agent)
+  const plan = (confirmAction?: 'preview' | 'write') => call({ mode: 'plan', confirmAction }) as Promise<{ planId: string; confirmation: string }>
+  const forward = vi.spyOn(managedSsh, 'withManagedSshForward').mockRejectedValue(new RemoteManagementError(400, 'ssh_connect_failed', 'test'))
+  const denied = { code: 'database_write_not_authorized' }
+  try {
+    for (const source of [{ principal: { kind: 'guest' } }, { rpcId: 'superagent-mobile:old' }, { rpcId: 'mobile:' },
+      { rpcId: 'mobile:auto-continue-1-1' }, { rpcId: 'mobile-prompt-fallback' }, { kind: 'retry' }]) {
+      prompt('准备提交', source)
+      await expect(plan()).rejects.toMatchObject(denied)
+    }
+    prompt('先预演')
+    const preview = await plan()
+    expect(preview.confirmation).toContain(`预演 ${preview.planId}`)
+    agent.events.push(showConfirmation(preview.confirmation))
+    prompt(app.generate())
+    await expect(plan('write')).rejects.toMatchObject(denied)
+    await expect(call({ mode: 'write', planId: preview.planId })).rejects.toMatchObject(denied)
+    expect(forward).not.toHaveBeenCalled()
+    await expect(call({ mode: 'preview', planId: preview.planId })).rejects.toMatchObject({ code: 'ssh_connect_failed' })
+    vi.setSystemTime(Date.now() + 30_000)
+    prompt(app.generate())
+    await expect(call({ mode: 'write', planId: preview.planId })).rejects.toMatchObject(denied)
+    prompt('直接提交')
+    const submit = await plan('write')
+    expect(submit.confirmation).toContain(`提交 ${submit.planId}`)
+    agent.events.push(showConfirmation(submit.confirmation))
+    prompt(app.generate())
+    const write = { mode: 'write', planId: submit.planId }
+    await expect(call({ ...write, mode: 'preview' })).rejects.toMatchObject(denied)
+    await expect(call({ ...write, expectedRows: 2 })).rejects.toMatchObject(denied)
+    await expect(call(write)).rejects.toMatchObject({ code: 'ssh_connect_failed' })
+    await expect(call(write)).rejects.toMatchObject(denied)
+    expect(forward).toHaveBeenCalledTimes(2)
+  } finally { forward.mockRestore(); await tools.dispose() }
+})
+
+it('offers a separate commit only after a successful preview, requiring a new code even on mobile', async () => {
+  const h = await host(), { environment, id } = await h.create()
+  const prod = await h.remote.store.updateEnvironment(environment, { revision: 2, name: 'blue', production: true })
+  const trusted = await h.remote.store.trustHost(environment, id, prod.revision, fingerprint)
+  const db = await h.remote.store.saveResource(environment, undefined, { revision: trusted.revision, name: 'PG',
+    type: 'postgresql', host: 'db.example.invalid', database: 'app', username: 'ops', password: secret })
+  const { app } = await bindAuthenticator(h.remote.store)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const agent = websiteAgent('owner')
+  const prompt = (text: string) => agent.events.push({ type: 'turn/end' }, { type: 'turn/start' },
+    { type: 'user/message', time: Date.now(), data: { id: `m-${agent.events.length}`, source: { kind: 'user', rpcId: `mobile:${agent.events.length}` },
+      content: [{ type: 'text', text }] } })
+  const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router', allowsWorkerWrite: () => false }, { productionSql: true })
+  const forward = vi.spyOn(managedSsh, 'withManagedSshForward')
+    .mockResolvedValueOnce({ ok: true, mode: 'preview', database: 'app', rowCount: 1, committed: false })
+    .mockResolvedValueOnce({ ok: true, mode: 'write', database: 'app', rowCount: 1, committed: true })
+  const call = (mode: string, planId?: string) => tools.run('sql', { environment, host: id, resource: db.environments[0]!.resources![0]!.id,
+    mode, sql: 'UPDATE items SET v=2', expectedRows: 1, ...(planId && { planId }) }, agent)
+  try {
+    prompt('先预演再提交')
+    const plan = await call('plan') as { planId: string; confirmation: string }
+    agent.events.push(showConfirmation(plan.confirmation))
+    prompt(app.generate())
+    const preview = await call('preview', plan.planId) as { confirmation: string }
+    expect(preview).toMatchObject({ committed: false, confirmAction: 'write', confirmation: expect.stringContaining(`提交 ${plan.planId}`) })
+    await expect(call('write', plan.planId)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    agent.events.push(showConfirmation(preview.confirmation))
+    prompt(app.generate())
+    await expect(call('write', plan.planId)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    expect(forward).toHaveBeenCalledOnce()
+    vi.setSystemTime(Date.now() + 30_000)
+    prompt(app.generate())
+    await expect(call('write', plan.planId)).resolves.toMatchObject({ committed: true })
+    expect(forward).toHaveBeenCalledTimes(2)
+  } finally { forward.mockRestore(); await tools.dispose() }
+})
+
+it('refuses unshown, superseded, mixed-channel and ambiguous short replies but accepts an explicit plan', async () => {
+  const h = await host(), { environment, id: hostId } = await h.create()
+  const prod = await h.remote.store.updateEnvironment(environment, { revision: 2, name: 'blue', production: true })
+  const trusted = await h.remote.store.trustHost(environment, hostId, prod.revision, fingerprint)
+  const db = await h.remote.store.saveResource(environment, undefined, { revision: trusted.revision, name: 'PG',
+    type: 'postgresql', host: 'db.example.invalid', database: 'app', username: 'ops', password: secret })
+  const { app } = await bindAuthenticator(h.remote.store)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const agent = websiteAgent('owner'), tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router', allowsWorkerWrite: () => false },
+    { productionSql: true, productionSshWrites: true })
+  const prompt = (text: string, rpcId = `mobile:m-${agent.events.length}`) => {
+    agent.events.push({ type: 'turn/end' }, { type: 'turn/start' }, { type: 'user/message', time: Date.now(), data: {
+      id: `msg-${agent.events.length}`, source: { kind: 'user', rpcId }, content: [{ type: 'text', text }] } })
+  }
+  const sql = { environment, host: hostId, resource: db.environments[0]!.resources![0]!.id, sql: 'DELETE FROM items', expectedRows: 1 }
+  const stage = () => tools.run('sql', { ...sql, mode: 'plan', confirmAction: 'write' }, agent) as Promise<{ planId: string; confirmation: string }>
+  const submit = (planId: string) => tools.run('sql', { ...sql, mode: 'write', planId }, agent)
+  const forward = vi.spyOn(managedSsh, 'withManagedSshForward').mockRejectedValue(new RemoteManagementError(400, 'ssh_connect_failed', 'test'))
+  const denied = { code: 'database_write_not_authorized' }
+  try {
+    for (const variant of ['missing', 'different', 'new topic', 'other channel', 'replaced', 'same request']) {
+      prompt('准备提交')
+      const p = await stage()
+      const shown = variant === 'different' ? `确认预演 ${p.planId}` : p.confirmation
+      if (variant !== 'missing') agent.events.push(showConfirmation(shown))
+      if (variant === 'new topic') prompt('先取消，换个话题')
+      const replacement = variant === 'replaced' || variant === 'same request' ? await stage() : undefined
+      if (replacement) agent.events.push(showConfirmation(replacement.confirmation))
+      prompt(app.generate(), variant === 'other channel' ? 'desktop' : undefined)
+      await expect(submit(variant === 'same request' ? replacement!.planId : p.planId)).rejects.toMatchObject(denied)
+    }
+    prompt('提交并重启')
+    const p = await stage()
+    const ssh = { environment, host: hostId, command: 'docker restart api' }
+    const s = await tools.run('ssh_write', { ...ssh, mode: 'plan' }, agent) as { planId: string; confirmation: string }
+    agent.events.push(showConfirmation(`${p.confirmation}\n${s.confirmation}`))
+    prompt(app.generate())
+    await expect(submit(p.planId)).rejects.toMatchObject(denied)
+    await expect(tools.run('ssh_write', { ...ssh, mode: 'execute', planId: s.planId }, agent)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    expect(forward).not.toHaveBeenCalled()
+    prompt(`提交 ${p.planId} ${app.generate()}`)
+    await expect(submit(p.planId)).rejects.toMatchObject({ code: 'ssh_connect_failed' })
+    expect(forward).toHaveBeenCalledOnce()
+  } finally { forward.mockRestore(); await tools.dispose() }
 })
 
 it('keeps shell access opt-in and scoped to the resolved environment, trusted host and live agent', async () => {
@@ -1135,7 +1275,7 @@ it('checks production website credentials and keeps the login bound to the allow
   } finally { await tools.dispose(); vi.unstubAllGlobals() }
 })
 
-it('binds a production API write to the exact request, owner and API login; a code is consumed only once', async () => {
+it.each(['native', 'mobile'])('binds a production API write to the exact request, owner and API login (%s)', async client => {
   const h = await host(), { environment } = await h.create()
   const origin = 'https://community.example.invalid'
   const prod = await h.remote.store.updateEnvironment(environment, { revision: 2, name: 'blue', production: true })
@@ -1145,7 +1285,7 @@ it('binds a production API write to the exact request, owner and API login; a co
   const { app } = await bindAuthenticator(h.remote.store)
   vi.useFakeTimers({ toFake: ['Date'] })
   const user = websiteAgent('owner'), other = websiteAgent('other')
-  const prompt = (text: string, rpcId = 'native') => user.events.push({ type: 'turn/end' }, { type: 'turn/start' },
+  const prompt = (text: string, rpcId = `${client}:${user.events.length}`) => user.events.push({ type: 'turn/end' }, { type: 'turn/start' },
     { type: 'user/message', time: Date.now(), data: { id: `request-${user.events.length}`, source: { kind: 'user', rpcId },
       content: [{ type: 'text', text }] } })
   const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router', allowsWorkerWrite: () => false })
@@ -1171,18 +1311,23 @@ it('binds a production API write to the exact request, owner and API login; a co
     await expect(tools.run('write', { ...request, mode: 'plan' }, user, {})).rejects.toMatchObject(denied)
     const plan = await stage()
     expect(plan).toMatchObject({ ...request, environment: 'blue', origin, planId: expect.stringMatching(/^W[a-f0-9]{12}$/),
-      confirmation: `执行 ${plan.planId} 六位动态码`, connected: false })
+      confirmation: expect.stringContaining(`执行 ${plan.planId}`), connected: false })
     expect(JSON.stringify(plan)).not.toMatch(/private-session|fixture password/)
     expect(Date.parse(plan.expiresAt)).toBeLessThanOrEqual(Date.now() + 300_000)
     const run = { ...request, mode: 'execute', planId: plan.planId }
     const execute = () => tools.run('write', run, user)
     const code = app.generate(), confirmation = `执行 ${plan.planId} ${code}`
     await expect(execute()).rejects.toMatchObject(denied)
-    prompt(confirmation, 'mobile:device')
-    await expect(execute()).rejects.toMatchObject(denied)
-    prompt(`执行 ${plan.planId} ${code === '000000' ? '111111' : '000000'}`)
-    await expect(execute()).rejects.toMatchObject({ code: 'resource_not_allowed' })
-    prompt(confirmation)
+    if (client === 'native') {
+      prompt(confirmation, 'mobile:device')
+      await expect(execute()).rejects.toMatchObject(denied)
+      prompt(`执行 ${plan.planId} ${code === '000000' ? '111111' : '000000'}`)
+      await expect(execute()).rejects.toMatchObject({ code: 'resource_not_allowed' })
+      prompt(confirmation)
+    } else {
+      user.events.push(showConfirmation(plan.confirmation))
+      prompt(code)
+    }
     await expect(stage()).rejects.toMatchObject(denied)
     await expect(tools.run('write', run, other)).rejects.toMatchObject(denied)
     for (const change of [{ environment: 'blue' }, { resource: SHARED_ENVIRONMENT }, { method: 'DELETE' },

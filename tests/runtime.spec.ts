@@ -1698,17 +1698,18 @@ it.each([
       const { app } = await bindAuthenticator(store)
       const forward = vi.spyOn(managedSsh, 'withManagedSshForward').mockRejectedValue(
         new RemoteManagementError(400, 'ssh_connect_failed', 'Fixture SSH connection failed'))
-      const plan = await call(args) as { planId: string; commands: { write: string } }
+      const plan = await call({ ...args, confirmAction: 'write' }) as { planId: string; confirmation: string }
       await runtime.sendReplies()
       expect(vi.mocked(Commands.prototype.lark).mock.calls.map(([a]) => a)).toContainEqual(expect.arrayContaining([
         '--reply-in-thread', '--message-id', 'om_61', expect.stringContaining(sql),
       ]))
       const request = { ...args, mode: 'write', planId: plan.planId }
       await expect(call(request)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
-      expect(plan.commands.write).toBe(`提交 ${plan.planId} 六位动态码`)
+      expect(plan.confirmation).toContain(`提交 ${plan.planId}`)
+      expect(vi.mocked(Commands.prototype.lark).mock.calls.flatMap(([a]) => a)).toContainEqual(expect.stringContaining(plan.confirmation))
       const sent = Math.ceil(Date.now() / 30_000) * 30_000 + 29_000
       vi.useFakeTimers({ toFake: ['Date'], now: sent })
-      const confirmation = feishu('62', `提交 ${plan.planId} ${app.generate()}`, {
+      const confirmation = feishu('62', app.generate(), {
         chat_type: 'p2p', type: 'im.message.receive_v1', message_type: 'text', mentions: [], root_id: 'om_61', create_time: String(sent),
       })
       await receive(confirmation)
@@ -1729,7 +1730,7 @@ it.each([
   expect(runtime.workerWriteSource(worker, id, MEMBER)).toBeUndefined()
 })
 
-it('delivers the production website plan to the bound Feishu thread and only sends the approved request once', async () => {
+it.each(['code', 'full', 'undelivered', 'before-send', 'at-send', 'after-send'])('delivers a website plan only to the bound Feishu thread and checks its receipt (%s)', async format => {
   const meta = { chat_type: 'p2p', type: 'im.message.receive_v1', message_type: 'text', mentions: [] }
   const { ticket, sessionId } = await acceptedTicket(feishu('91', '修改生产记录', meta))
   await runtime.idle()
@@ -1769,6 +1770,14 @@ it('delivers the production website plan to the bound Feishu thread and only sen
       { agent: worker, signal: AbortSignal.timeout(5000) })
     expect(await call('login', { mode: 'api' })).toMatchObject({ ok: true })
     const request = { method: 'DELETE', path: '/api/items/42?note=private-query', body: '{"note":"private-body"}' }
+    // A reply can be created while the notice is in flight, then reach the Worker after delivery.
+    const created = Math.ceil(Date.now() / 30_000) * 30_000 + 29_000
+    vi.useFakeTimers({ toFake: ['Date'], now: created - 1_000 })
+    vi.mocked(Commands.prototype.lark).mockImplementationOnce(async () => {
+      if (format === 'undelivered') throw new CliError('message was withdrawn', 230011)
+      vi.setSystemTime(created + (format === 'before-send' ? 500 : format === 'at-send' ? 0 : -1))
+      return {}
+    })
     const plan = await call('write', { ...request, mode: 'plan' }) as { planId: string; confirmation: string }
     await runtime.sendReplies()
     const sent = vi.mocked(Commands.prototype.lark).mock.calls.map(([args]) => args)
@@ -1778,14 +1787,19 @@ it('delivers the production website plan to the bound Feishu thread and only sen
     const execute = () => call('write', { ...request, mode: 'execute', planId: plan.planId })
     await expect(execute()).rejects.toMatchObject({ code: 'website_write_not_authorized' })
     expect(writes).toEqual([])
-    const now = Math.ceil(Date.now() / 30_000) * 30_000 + 29_000
-    vi.useFakeTimers({ toFake: ['Date'], now })
-    const reply = feishu('92', `执行 ${plan.planId} ${app.generate()}`, { ...meta, root_id: 'om_91', create_time: String(now) })
+    vi.setSystemTime(created + 2_000)
+    const code = app.generate({ timestamp: created })
+    const text = format === 'full' ? `执行 ${plan.planId} ${code}` : code
+    const reply = feishu('92', text, { ...meta, root_id: 'om_91', create_time: String(created) })
     await receive(reply)
     const input = runtime.store.tickets.get(ticket.id)!.inputs.find(item => item.kind === 'trigger' && item.triggerId === reply.id)!
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-    vi.setSystemTime(now + 2000)
     relay(runtime.sessions.promptedId(input.id), 2)
+    if (format === 'undelivered' || format === 'before-send' || format === 'at-send') {
+      await expect(execute()).rejects.toMatchObject({ code: 'website_write_not_authorized' })
+      expect(writes).toEqual([])
+      return
+    }
     await expect(execute()).resolves.toMatchObject({ ok: true, status: 200 })
     await expect(execute()).rejects.toMatchObject({ code: 'website_write_not_authorized' })
     expect(writes).toEqual([`DELETE ${origin}${request.path}`])
@@ -1833,10 +1847,10 @@ it.each([2_000, 30_000])('uses the original Feishu time for SSH approval with %i
     const args = { mode: 'execute', planId: plan.planId }
     await expect(call(args)).rejects.toMatchObject({ code: 'resource_not_allowed' })
     expect(ssh).not.toHaveBeenCalled()
-    expect(plan.confirmation).toBe(`执行 ${plan.planId} 六位动态码`)
+    expect(plan.confirmation).toContain(`执行 ${plan.planId}`)
     const sent = Math.ceil(Date.now() / 30_000) * 30_000 + 29_000
     vi.useFakeTimers({ toFake: ['Date'], now: sent })
-    const reply = feishu('82', `执行 ${plan.planId} ${app.generate()}`, { ...meta, root_id: 'om_81', create_time: String(sent) })
+    const reply = feishu('82', app.generate(), { ...meta, root_id: 'om_81', create_time: String(sent) })
     await receive(reply)
     const input = runtime.store.tickets.get(ticket.id)!.inputs.find(item => item.kind === 'trigger' && item.triggerId === reply.id)!
     journal.append('turn/end', { turn: 1, reason: { kind: 'completed' } })

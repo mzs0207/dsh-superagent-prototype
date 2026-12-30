@@ -27,7 +27,8 @@
     # productionSshQueries: true
     # productionSshWrites: true
     # productionSql: true  # SQL mutation plans, previews and commits only
-    # productionSqlFeishuOwner: <owner open_id for private SQL, SSH and website plan confirmations>
+    # Production confirmations: desktop or paired DSH mobile app. For private Feishu replies also set:
+    # productionSqlFeishuOwner: <owner open_id for SQL, SSH and website plan confirmations>
     # Optional legacy OpenSSH inventory for tools (overrides the managed vault for diagnostics):
     # inventoryFile: /home/me/.config/dsh/remote-ops.json
     # timeoutSeconds: 30

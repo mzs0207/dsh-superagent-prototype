@@ -263,14 +263,19 @@ export class Runtime extends Service implements SourceHost {
     return { text: typeof prefix === 'string' && text.startsWith(prefix) ? text.slice(prefix.length).trimStart() : text, receivedAt }
   }
   /** Deliver the plugin-generated plan only to the bound owner's verified private thread. */
-  workerProductionNotice(agent: Agent, requestId: string, owner: string, planId: string, text: string): boolean {
-    if (!owner) return false
+  workerProductionNotice(agent: Agent, requestId: string, owner: string, planId: string, text: string): ((replyTime: number) => boolean) | undefined {
+    if (!owner) return
     const result = this.workerWriteTrigger(agent, requestId, owner)
     const channel = result?.trigger.channel
-    if (!result || channel?.source !== 'feishu' || channel.address.direct !== 'true') return false
+    if (!result || channel?.source !== 'feishu' || channel.address.direct !== 'true') return
     const kind = planId.startsWith('S') ? 'production-ssh-plan' : planId.startsWith('W') ? 'production-website-plan' : 'production-sql-plan'
-    this.outbox.send({ id: key(kind, result.ticket.id, planId), channel, ticketId: result.ticket.id, kind: 'notice', text })
-    return true
+    const id = key(kind, result.ticket.id, planId)
+    this.outbox.send({ id, channel, ticketId: result.ticket.id, kind: 'notice', text })
+    // Compare the original Feishu creation time with the send acknowledgement, not Worker delivery time.
+    return replyTime => {
+      const receipt = this.store.receipts.get(id)
+      return receipt?.status === 'sent' && !!receipt.sentAt && replyTime > Date.parse(receipt.sentAt)
+    }
   }
   private workerWriteTrigger(agent: Agent, requestId: string, productionOwner?: string, sameActorAs?: string) {
     const ticket = this.websiteWorkerTicket(agent)

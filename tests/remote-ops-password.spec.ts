@@ -182,7 +182,7 @@ it('runs one exact SSH command on the selected development or test host, with th
   } finally { await dispose() }
 })
 
-it('consumes a production SSH confirmation once even when calls race or the remote exits unsuccessfully', async () => {
+it.each(['native', 'mobile'])('consumes a production SSH confirmation once even when calls race or the remote exits unsuccessfully (%s)', async client => {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-ssh-write-'))
   const local = await sshServer({ code: 7 }), store = new ManagedStore(directory)
   disposals.push(async () => { await store.close(); await rm(directory, { recursive: true, force: true }) })
@@ -197,7 +197,8 @@ it('consumes a production SSH confirmation once even when calls race or the remo
   const agent = { id: 'owner', session: { header: {}, get seq() { return events.length },
     isOwnSeq: () => true, eventAt: (i: number) => events[i] } }
   const prompt = (text: string) => events.push({ type: 'turn/start' }, { type: 'user/message', time: Date.now(), data: {
-    id: `message-${events.length}`, source: { kind: 'user', rpcId: 'native' }, content: [{ type: 'text', text }] } })
+    id: `message-${events.length}`, source: { kind: 'user', rpcId: client === 'mobile'
+      ? `mobile-prompt-randomUUID-${crypto.randomUUID()}` : 'native' }, content: [{ type: 'text', text }] } })
   let dispose!: () => Promise<void>, tool!: ToolDefinition
   apply({ get: () => undefined, on: () => () => {}, effect: (start: () => typeof dispose) => { dispose = start() },
     tools: { register: (definition: ToolDefinition) => {
@@ -211,7 +212,7 @@ it('consumes a production SSH confirmation once even when calls race or the remo
     const call = (args: object) => tool.execute({ environment, host, command, ...args }, { agent, signal: signal() } as never)
     prompt('重启应用')
     const first = await call({ mode: 'plan' }) as { planId: string; confirmation: string }
-    const plan = await call({ mode: 'plan' }) as typeof first
+    let plan = await call({ mode: 'plan' }) as typeof first
     expect(local.passwords).toEqual([])
     vi.useFakeTimers({ toFake: ['Date'] })
     const code = app.generate()
@@ -226,7 +227,12 @@ it('consumes a production SSH confirmation once even when calls race or the remo
     vi.setSystemTime(Date.now() + 31_000)
     await expect(execute()).rejects.toMatchObject({ code: 'resource_not_allowed' })
     expect(local.passwords).toEqual([])
-    prompt(`执行 ${plan.planId} ${app.generate()}`)
+    if (client === 'mobile') {
+      prompt('重新准备')
+      plan = await call({ mode: 'plan' }) as typeof plan
+      events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: plan.confirmation }] } } }, { type: 'turn/end' })
+      prompt(app.generate())
+    } else prompt(`执行 ${plan.planId} ${app.generate()}`)
     const results = await Promise.allSettled([execute(), execute()])
     expect(results).toEqual(expect.arrayContaining([
       expect.objectContaining({ status: 'fulfilled', value: expect.objectContaining({ exitCode: 7, readOnly: false, ok: false }) }),
