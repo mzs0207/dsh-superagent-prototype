@@ -250,16 +250,17 @@ export class Runtime extends Service implements SourceHost {
   allowsWorkerWrite(agent: Agent): boolean {
     return this.websiteWorkerTicket(agent) !== undefined
   }
-  /** Resolve only a current Worker relay back to the original text of a person authorized on its Source. */
-  workerWriteSource(agent: Agent, requestId: string, productionOwner?: string, sameActorAs?: string): string | undefined {
+  /** Resolve text and time from the same verified trigger, never from the later Worker relay. */
+  workerWriteSource(agent: Agent, requestId: string, productionOwner?: string, sameActorAs?: string): { text: string; receivedAt: number } | undefined {
     const result = this.workerWriteTrigger(agent, requestId, productionOwner, sameActorAs)
     if (!result) return undefined
     const { trigger } = result
-    if (productionOwner) return trigger.text
+    const receivedAt = Date.parse(trigger.at)
+    if (productionOwner) return { text: trigger.text, receivedAt }
     // The Feishu adapter records this prefix only for a real leading mention of our bot.
     const prefix = trigger.source === 'feishu' ? trigger.meta.leadingBotMention : undefined
     const text = trigger.text.trimStart()
-    return typeof prefix === 'string' && text.startsWith(prefix) ? text.slice(prefix.length).trimStart() : text
+    return { text: typeof prefix === 'string' && text.startsWith(prefix) ? text.slice(prefix.length).trimStart() : text, receivedAt }
   }
   /** Deliver the plugin-generated plan only to the bound owner's verified private thread. */
   workerProductionNotice(agent: Agent, requestId: string, owner: string, planId: string, text: string): boolean {

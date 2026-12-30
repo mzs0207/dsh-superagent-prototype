@@ -95,9 +95,9 @@ function productionRequest(agent: Agent, ctx: Context, worker: boolean, config: 
       if (!source.rpcId || (sameActorAs && content.length !== 1)) return
       request = { text: content[0]?.type === 'text' ? content[0].text : '', seq, id, receivedAt: event.time }
     } else if (worker && source.kind === 'dsh-superagent' && source.form === 'relay') {
-      const text = ctx.get('orchestrator')?.workerWriteSource(agent, id, feishuOwner, sameActorAs)
-      if (text === undefined) return
-      request = { text, seq, id, receivedAt: event.time }
+      const original = ctx.get('orchestrator')?.workerWriteSource(agent, id, feishuOwner, sameActorAs)
+      if (!original) return
+      request = { ...original, seq, id }
     }
   }
 }

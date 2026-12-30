@@ -1639,7 +1639,7 @@ it('grants installed environment resource tools to active workers but not the ro
   expect(runtime.allowsWorkerWrite(worker)).toBe(true)
   expect(runtime.allowsWorkerWrite({ ...worker })).toBe(false)
   const requestId = runtime.sessions.promptedId(`assignment:${ticket.id}`)
-  expect(runtime.workerWriteSource(worker, requestId)).toBe(request)
+  expect(runtime.workerWriteSource(worker, requestId)).toMatchObject({ text: request })
   expect(runtime.workerWriteSource(worker, `dsh-superagent:assignment:${ticket.id}`)).toBeUndefined()
   expect(runtime.workerWriteSource({ ...worker }, requestId)).toBeUndefined()
   runtime.engine.stopTicket(ticket.id)
@@ -1662,7 +1662,7 @@ it.each([
   await runtime.idle()
   const worker = agents.get(sessionId)! as unknown as Agent
   const id = runtime.sessions.promptedId(`assignment:${ticket.id}`)
-  expect(runtime.workerWriteSource(worker, id, MEMBER)).toBe(result ? raw : undefined)
+  expect(runtime.workerWriteSource(worker, id, MEMBER)).toEqual(result ? { text: raw, receivedAt: Date.parse(trigger.at) } : undefined)
   expect(runtime.workerWriteSource(worker, id, 'ou_someone_else')).toBeUndefined()
   const journal = Session.create(SessionId(sessionId))
   const relayed = worker.inbox.nextTurn.find(message => message.id === id)
@@ -1706,8 +1706,10 @@ it.each([
       const request = { ...args, mode: 'write', planId: plan.planId }
       await expect(call(request)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
       expect(plan.commands.write).toBe(`提交 ${plan.planId} 六位动态码`)
+      const sent = Math.ceil(Date.now() / 30_000) * 30_000 + 29_000
+      vi.useFakeTimers({ toFake: ['Date'], now: sent })
       const confirmation = feishu('62', `提交 ${plan.planId} ${app.generate()}`, {
-        chat_type: 'p2p', type: 'im.message.receive_v1', message_type: 'text', mentions: [], root_id: 'om_61',
+        chat_type: 'p2p', type: 'im.message.receive_v1', message_type: 'text', mentions: [], root_id: 'om_61', create_time: String(sent),
       })
       await receive(confirmation)
       const input = runtime.store.tickets.get(ticket.id)!.inputs.find(item => item.kind === 'trigger' && item.triggerId === confirmation.id)!
@@ -1715,18 +1717,19 @@ it.each([
       const reply = [...worker.inbox.nextTurn, ...worker.inbox.nextStep].find(m => m.id === runtime.sessions.promptedId(input.id))
       expect(reply).toBeDefined()
       journal.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+      vi.setSystemTime(sent + 2_000)
       journal.append('turn/start', { turn: 2 })
       journal.append('user/message', JSON.parse(JSON.stringify(reply)), { surfaceOp: 'append' })
       await expect(call(request)).rejects.toMatchObject({ code: 'ssh_connect_failed' })
       await expect(call(request)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
       expect(forward).toHaveBeenCalledTimes(1)
     }
-  } finally { await dispose() }
+  } finally { vi.useRealTimers(); await dispose() }
   runtime.engine.stopTicket(ticket.id)
   expect(runtime.workerWriteSource(worker, id, MEMBER)).toBeUndefined()
 })
 
-it('delivers a production SSH plan only to the bound Feishu owner and requires an actual reply on the same thread', async () => {
+it.each([2_000, 30_000])('uses the original Feishu time for SSH approval with %i ms Worker delay', async delay => {
   const meta = { chat_type: 'p2p', type: 'im.message.receive_v1', message_type: 'text', mentions: [] }
   const { ticket, sessionId } = await acceptedTicket(feishu('81', '重启生产应用', meta))
   await runtime.idle()
@@ -1768,15 +1771,23 @@ it('delivers a production SSH plan only to the bound Feishu owner and requires a
     await expect(call(args)).rejects.toMatchObject({ code: 'resource_not_allowed' })
     expect(ssh).not.toHaveBeenCalled()
     expect(plan.confirmation).toBe(`执行 ${plan.planId} 六位动态码`)
-    const reply = feishu('82', `执行 ${plan.planId} ${app.generate()}`, { ...meta, root_id: 'om_81' })
+    const sent = Math.ceil(Date.now() / 30_000) * 30_000 + 29_000
+    vi.useFakeTimers({ toFake: ['Date'], now: sent })
+    const reply = feishu('82', `执行 ${plan.planId} ${app.generate()}`, { ...meta, root_id: 'om_81', create_time: String(sent) })
     await receive(reply)
     const input = runtime.store.tickets.get(ticket.id)!.inputs.find(item => item.kind === 'trigger' && item.triggerId === reply.id)!
     journal.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    vi.setSystemTime(sent + delay)
     relay(runtime.sessions.promptedId(input.id), 2)
-    await expect(call(args)).rejects.toMatchObject({ code: 'ssh_connect_failed' })
-    await expect(call(args)).rejects.toMatchObject({ code: 'resource_not_allowed' })
-    expect(ssh).toHaveBeenCalledTimes(1)
-  } finally { ssh.mockRestore(); await dispose(); await store.close() }
+    if (delay === 30_000) {
+      await expect(call(args)).rejects.toThrow('expired')
+      expect(ssh).not.toHaveBeenCalled()
+    } else {
+      await expect(call(args)).rejects.toMatchObject({ code: 'ssh_connect_failed' })
+      await expect(call(args)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+      expect(ssh).toHaveBeenCalledTimes(1)
+    }
+  } finally { vi.useRealTimers(); ssh.mockRestore(); await dispose(); await store.close() }
 })
 
 it('gives an explicit ticket\'s worker a prompt without the limits of an inferred Mandate', async () => {
