@@ -58,7 +58,7 @@ const environment = { type: 'string', description: 'Exact environment ID, name o
 const resource = { type: 'string', description: 'Exact saved resource UUID from remote_ops_resources.' } as const
 const websiteResource = { type: 'string', description: 'The resource UUID returned by website login in this conversation.' } as const
 const websiteMode = { type: 'string', enum: ResourceSessionReadSchema.shape.mode.options } as const
-const confirmationInstructions = 'For production, copy the returned confirmation line VERBATIM into your final reply after the plan. End the turn. A Worker sends it to the bound private Feishu thread; keep the ticket open. A standalone six-digit Authenticator reply confirms only that displayed action. Keep planId internally; never ask the owner to copy it unless ambiguous. Full action + ID + code remains valid. Never generate, repeat or pass the code to a tool.'
+const confirmationInstructions = 'For production, show the plan and its confirmation line VERBATIM, then end the turn. For Workers the plugin sends the confirmation to the bound private Feishu thread. Keep the ticket open; do not report blocked or request a manual change just to wait for confirmation. A standalone six-digit Authenticator reply confirms only that displayed action. Keep planId internally unless ambiguous. Full action + ID + code remains valid. Never generate, repeat or pass the code to a tool.'
 
 function directAgent(execution: ToolExecution, ctx: Context) {
   const agent = execution.agent
@@ -103,14 +103,19 @@ function productionRequest(agent: Agent, ctx: Context, worker: boolean, config: 
     if (event.type === 'turn/start') return request
     if (request || event.type !== 'user/message') continue
     const { id, source, content } = event.data
+    if (source.kind === 'retry') return
     if (source.kind === 'user') {
       if (worker || !('rpcId' in source) || source.principal !== undefined || (sameActorAs && content.length !== 1)) return
       const channel = promptChannel(source.rpcId)
       if (!channel) return
       request = { text: content[0]?.type === 'text' ? content[0].text : '', seq, id, receivedAt: event.time, channel }
     } else if (worker && source.kind === 'dsh-superagent' && source.form === 'relay') {
-      const original = ctx.get('orchestrator')?.workerWriteSource(agent, id, feishuOwner, sameActorAs)
-      if (!original) return
+      const orchestrator = ctx.get('orchestrator')
+      const original = orchestrator?.workerWriteSource(agent, id, feishuOwner, sameActorAs)
+      if (!original) {
+        if (sameActorAs && orchestrator?.isWorkerContextNote(agent, id)) continue
+        return
+      }
       request = { ...original, seq, id, channel: 'feishu' }
     }
   }
@@ -176,7 +181,7 @@ function offerConfirmation(agent: Agent, ctx: Context, config: RemoteOpsConfig, 
 }
 
 /** A code by itself answers the preceding displayed challenge, never a model-selected action. */
-function confirmationCode(agent: Agent, plans: ProductionPlans, plan: PendingPlan, message: ProductionRequest, action: Action) {
+function confirmationCode(agent: Agent, ctx: Context, plans: ProductionPlans, plan: PendingPlan, message: ProductionRequest, action: Action) {
   if (message.channel !== plan.channel) return
   const text = message.text.trim(), label = `${action} ${plan.id}`
   if (text.startsWith(`${label} `)) {
@@ -191,8 +196,13 @@ function confirmationCode(agent: Agent, plans: ProductionPlans, plan: PendingPla
     const seq = SessionSeq(i)
     if (!agent.session.isOwnSeq(seq)) return
     const event = agent.session.eventAt(seq)
-    if (!event || (event.type === 'user/message' && (event.data.source.kind === 'user' || event.data.source.kind === 'retry'
-      || (event.data.source.kind === 'dsh-superagent' && event.data.source.form === 'relay')))) return
+    if (!event) return
+    if (event.type === 'user/message') {
+      const { source, id } = event.data
+      if (source.kind === 'user' || source.kind === 'retry') return
+      if (source.kind === 'dsh-superagent' && source.form === 'relay'
+        && (message.channel !== 'feishu' || !ctx.get('orchestrator')?.isWorkerContextNote(agent, id))) return
+    }
     if (shown === undefined && event.type === 'assistant/message') {
       shown = !event.data.interrupted && event.data.message.content.some(block =>
         block.type === 'text' && block.text.includes(shortPrompt(label)))
@@ -214,11 +224,11 @@ async function consumeCode(inventory: ManagedRemoteOps, plans: ProductionPlans, 
   }
 }
 
-async function reserveExecution(agent: Agent, plans: ProductionPlans, plan: PendingExecution, inventory: ManagedRemoteOps,
+async function reserveExecution(agent: Agent, ctx: Context, plans: ProductionPlans, plan: PendingExecution, inventory: ManagedRemoteOps,
   owner: (sourceId: string) => ProductionRequest | undefined, active: () => boolean, denied: () => HarnessError) {
   const current = owner(plan.sourceId)
   if (!current || plan.used || current.seq <= plan.sourceSeq || current.id === plan.sourceId || Date.now() >= plan.expires) throw denied()
-  const code = confirmationCode(agent, plans, plan, current, '执行')
+  const code = confirmationCode(agent, ctx, plans, plan, current, '执行')
   if (!code) throw denied()
   // Reserve before the asynchronous vault check. Only a failed preflight permits a fresh code for this plan.
   plan.used = true
@@ -252,7 +262,7 @@ async function productionSsh(agent: Agent, ctx: Context, config: RemoteOpsConfig
 
   const plan = plans.ssh
   if (!plan || planId !== plan.id || !isDeepStrictEqual(request, plan.request)) throw denied()
-  const confirm = await reserveExecution(agent, plans, plan, inventory, owner, () => plans.ssh === plan, denied)
+  const confirm = await reserveExecution(agent, ctx, plans, plan, inventory, owner, () => plans.ssh === plan, denied)
   return inventory.exec(plan.request, signal, { environmentId: plan.environmentId, revision: plan.revision, confirm }, liveWorker)
 }
 
@@ -280,7 +290,7 @@ async function websiteWrite(agent: Agent, ctx: Context, config: RemoteOpsConfig,
   }
   const plan = plans.website
   if (!plan || plan.lease.aborted || planId !== plan.id || !isDeepStrictEqual(request, plan.request)) throw denied()
-  const confirm = await reserveExecution(agent, plans, plan, inventory, owner, () => plans.website === plan, denied)
+  const confirm = await reserveExecution(agent, ctx, plans, plan, inventory, owner, () => plans.website === plan, denied)
   return inventory.writeSession(plan.request, agent, signal, liveWorker, { lease: plan.lease, confirm })
 }
 
@@ -321,7 +331,7 @@ function authorizeDatabase(agent: Agent, ctx: Context, worker: boolean, config: 
       const current = plan && productionRequest(agent, ctx, worker, config, plan.sourceId)
       if (!current || !plan || plan.id !== request.planId || Date.now() >= plan.expires || current.seq <= plan.sourceSeq
         || current.id === plan.sourceId || (admittedSeq !== undefined && current.seq !== admittedSeq)) return false
-      const code = confirmationCode(agent, plans, plan, current, request.mode === 'write' ? '提交' : '预演')
+      const code = confirmationCode(agent, ctx, plans, plan, current, request.mode === 'write' ? '提交' : '预演')
       if (!code) return false
       const staged = plan.request
       if (plan.environmentId !== target.environment.id || staged.host !== request.host || staged.resource !== request.resource

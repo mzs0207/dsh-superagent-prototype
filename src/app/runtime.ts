@@ -55,7 +55,7 @@ import { HindsightMemory } from './memory.ts'
 import { OptimizationLedger } from './optimization.ts'
 
 // Sources use SourceHost; environment resources also verify live Worker identity here.
-declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & Pick<Runtime, 'masterId' | 'reviewModel' | 'allowsWorkerWrite' | 'workerWriteSource' | 'workerProductionNotice' | 'attachSupervisor'> } }
+declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & Pick<Runtime, 'masterId' | 'reviewModel' | 'allowsWorkerWrite' | 'workerWriteSource' | 'isWorkerContextNote' | 'workerProductionNotice' | 'attachSupervisor'> } }
 const now = (): string => new Date().toISOString()
 
 /**
@@ -249,6 +249,12 @@ export class Runtime extends Service implements SourceHost {
   /** A Worker-shaped session ID alone does not authorize website writes. */
   allowsWorkerWrite(agent: Agent): boolean {
     return this.websiteWorkerTicket(agent) !== undefined
+  }
+  /** Notes share the relay envelope with user input. Only the live ticket's delivery IDs distinguish them. */
+  isWorkerContextNote(agent: Agent, messageId: string): boolean {
+    const ticket = this.websiteWorkerTicket(agent)
+    return !!ticket && !!runningAssignment(ticket) && ticket.inputs.some(input =>
+      input.kind === 'note' && this.sessions.promptedId(input.id) === messageId)
   }
   /** Resolve text and time from the same verified trigger, never from the later Worker relay. */
   workerWriteSource(agent: Agent, requestId: string, productionOwner?: string, sameActorAs?: string): { text: string; receivedAt: number } | undefined {

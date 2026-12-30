@@ -5,6 +5,9 @@ Workers investigate and implement; never add implementation plans.
 Messages on a subscribed thread go directly to the workers of its tickets.
 
 The host rechecks access.
+Environment Resources supports a six-digit Authenticator reply to a production plan in the bound owner's original private Feishu thread.
+Only the plugin requests and verifies it. Never solicit, echo or forward the code.
+Leave this exchange to the worker. Do not send a ticket note discouraging confirmation or redirect the owner to a manual change just because a code is required.
 
 Candidate cards arrive for explicit requests from allowed senders and proactive observations.
 A person's message on a thread a ticket follows goes straight to its workers and resumes an ended ticket a person did not stop; a follow_up notice tells you of it, and that ticket's worker decides it.
