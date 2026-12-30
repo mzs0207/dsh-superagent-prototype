@@ -7,7 +7,7 @@ import { json, match, readBody, RouteError, sameOrigin } from '../infra/manageme
 import { REMOTE_API, REMOTE_PAGE, type RemoteApi, type RemoteParams } from './api.ts'
 import type { ManagedRemoteOps } from './managed.ts'
 import { DeleteSchema, EnvironmentUpdateSchema, EnvironmentWriteSchema, HostWriteSchema, RemoteManagementError, ResourceActionSchema,
-  ResourceWriteSchema, RecordTransferSchema, RevisionSchema } from './managed-types.ts'
+  ResourceWriteSchema, RecordTransferSchema, RevisionSchema, TotpBindingSchema } from './managed-types.ts'
 import { CatalogWriteSchema } from './catalog-types.ts'
 import { MAX_IMPORT_BYTES } from './portable.ts'
 
@@ -25,6 +25,8 @@ export function registerRemoteHttp(web: Context['webServer'], remote: ManagedRem
   const { store } = remote
   const routes: Routes = {
     'GET remote': () => store.view(),
+    'POST remote/authenticator/start': async ({ body }) => store.beginProductionTotp(z.object({ revision: RevisionSchema }).strict().parse(await body()).revision),
+    'POST remote/authenticator/confirm': async ({ body }) => store.bindProductionTotp(TotpBindingSchema.parse(await body())),
     'GET remote/models': async () => {
       const llm = getLlm()
       if (!llm) return []

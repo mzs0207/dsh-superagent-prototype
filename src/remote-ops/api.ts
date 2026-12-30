@@ -47,6 +47,8 @@ type ModelOption = { id: string; name: string }
 
 export interface RemoteApi {
   'GET remote': { response: ManagedView }
+  'POST remote/authenticator/start': { body: { revision: number }; response: { token: string; uri: string; expires: number } }
+  'POST remote/authenticator/confirm': { body: { revision: number; token: string; code: string }; response: ManagedView }
   'GET remote/models': { response: (ModelOption & { models: ModelOption[] })[] }
   'POST remote/environments': { body: EnvironmentWrite; response: ManagedView }
   'PUT remote/environments/:environment': { body: EnvironmentWrite; response: ManagedView }

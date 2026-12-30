@@ -1,7 +1,8 @@
 /** These SSH servers bind only an ephemeral loopback port; no user host or credential is read. */
 import { Server, utils, type Connection } from 'ssh2'
 import { createServer } from 'node:net'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
+import { bindAuthenticator } from './fixtures/production-totp.ts'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -191,10 +192,11 @@ it('consumes a production SSH confirmation once even when calls race or the remo
     username: local.username, password: secret })
   const host = saved.environments[0]!.hosts[0]!.id
   await store.trustHost(environment, host, saved.revision, local.fingerprint)
+  const { app } = await bindAuthenticator(store)
   const events: object[] = []
   const agent = { id: 'owner', session: { header: {}, get seq() { return events.length },
     isOwnSeq: () => true, eventAt: (i: number) => events[i] } }
-  const prompt = (text: string) => events.push({ type: 'turn/start' }, { type: 'user/message', data: {
+  const prompt = (text: string) => events.push({ type: 'turn/start' }, { type: 'user/message', time: Date.now(), data: {
     id: `message-${events.length}`, source: { kind: 'user', rpcId: 'native' }, content: [{ type: 'text', text }] } })
   let dispose!: () => Promise<void>, tool!: ToolDefinition
   apply({ get: () => undefined, on: () => () => {}, effect: (start: () => typeof dispose) => { dispose = start() },
@@ -211,10 +213,20 @@ it('consumes a production SSH confirmation once even when calls race or the remo
     const first = await call({ mode: 'plan' }) as { planId: string; confirmation: string }
     const plan = await call({ mode: 'plan' }) as typeof first
     expect(local.passwords).toEqual([])
-    prompt(first.confirmation)
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const code = app.generate()
+    prompt(`执行 ${first.planId} ${code}`)
     await expect(call({ mode: 'execute', planId: first.planId })).rejects.toMatchObject({ code: 'resource_not_allowed' })
-    prompt(plan.confirmation)
     const execute = () => call({ mode: 'execute', planId: plan.planId })
+    for (const token of ['', '12345', '1234567', code === '000000' ? '111111' : '000000']) {
+      prompt(`执行 ${plan.planId} ${token}`)
+      await expect(execute()).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    }
+    prompt(`执行 ${plan.planId} ${code}`)
+    vi.setSystemTime(Date.now() + 31_000)
+    await expect(execute()).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    expect(local.passwords).toEqual([])
+    prompt(`执行 ${plan.planId} ${app.generate()}`)
     const results = await Promise.allSettled([execute(), execute()])
     expect(results).toEqual(expect.arrayContaining([
       expect.objectContaining({ status: 'fulfilled', value: expect.objectContaining({ exitCode: 7, readOnly: false, ok: false }) }),
@@ -223,7 +235,7 @@ it('consumes a production SSH confirmation once even when calls race or the remo
     await expect(execute()).rejects.toMatchObject({ code: 'resource_not_allowed' })
     expect(local.commands).toEqual([command])
     expect(local.passwords).toHaveLength(1)
-  } finally { await dispose() }
+  } finally { vi.useRealTimers(); await dispose() }
 })
 
 it('does not dispatch if production approval is withdrawn while authenticating', async () => {

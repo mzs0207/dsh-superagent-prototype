@@ -320,19 +320,19 @@ export class ManagedRemoteOps {
       resource: database.id, host: host.name, revision }
   }
 
-  async databaseSql(input: unknown, signal: AbortSignal, authorizeWrite: (target: DatabaseWriteTarget) => boolean,
+  async databaseSql(input: unknown, signal: AbortSignal, authorizeWrite: (target: DatabaseWriteTarget) => boolean | Promise<boolean>,
     productionSql: boolean, liveWorker?: () => boolean) {
     const request = DatabaseSqlSchema.parse(input)
     const { environment, database, databaseName, host, revision, requireWorker } = await this.databaseRoute(request, productionSql, liveWorker)
-    const requireAccess = () => {
+    const requireAccess = async () => {
       requireWorker()
-      if (request.mode !== 'read' && !authorizeWrite({ environment, database, request, revision })) {
+      if (request.mode !== 'read' && !await authorizeWrite({ environment, database, request, revision })) {
         throw new RemoteManagementError(400, 'database_write_not_authorized', environment.production
-          ? 'Prepare a production SQL plan and have the owner confirm the same plan ID and action in this conversation.'
+          ? 'Confirm the production SQL plan and action with a fresh six-digit Authenticator code in this conversation.'
           : 'A production SQL plan ID cannot be used with a non-production database.')
       }
     }
-    requireAccess()
+    await requireAccess()
     const fingerprint = requireTrustedFingerprint(host)
     const linked = AbortSignal.any([this.signal(signal), AbortSignal.timeout(LIMITS.timeoutMs)])
     return this.runner.withSlot(linked, async active => {
@@ -341,7 +341,7 @@ export class ManagedRemoteOps {
         environment.production ? 'production-sql' : undefined)
       const beforeOperation = async () => {
         if ((await this.store.view()).revision !== revision) throw new RemoteManagementError(409, 'remote/conflict', 'Configuration changed; SQL was not committed.')
-        requireAccess()
+        await requireAccess()
       }
       const connection = database.database === databaseName ? database : { ...database, database: databaseName }
       return withManagedSshForward({ host: verified.host, port: verified.port, username: verified.username,

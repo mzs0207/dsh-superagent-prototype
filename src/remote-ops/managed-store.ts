@@ -2,13 +2,14 @@ import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:
 import { constants } from 'node:fs'
 import { link, lstat, mkdir, open, rename, unlink } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import { Secret as TotpSecret, TOTP } from 'otpauth'
 import ssh2 from 'ssh2'
 import { z } from 'zod'
 import { normalizeName } from './inventory.ts'
 import {
   EnvironmentUpdateSchema, EnvironmentWriteSchema, FingerprintSchema, HostAuthSchema, HostWriteSchema, PostgresResourceSchema,
   PrivateKeySecretSchema, RemoteManagementError, ResourceWriteSchema, RevisionSchema, WebsiteResourceSchema, type EnvironmentWrite,
-  RecordTransferSchema, type RecordTransfer,
+  RecordTransferSchema, type RecordTransfer, type TotpBindingSchema,
   type HostCredentials, type HostWrite, type ManagedHost, type ManagedResource, type ManagedView, type PrivateKeySecret, type ResourceWrite,
 } from './managed-types.ts'
 import { MAX_PRIVATE_KEY_LENGTH, resourceLoginChanged } from './api.ts'
@@ -47,8 +48,13 @@ const StoredEnvironmentSchema = EnvironmentWriteSchema.omit({ revision: true }).
   resources: z.array(StoredResourceSchema).max(MAX_RECORDS_PER_TYPE).default([]),
   catalog: z.array(StoredCatalogSchema).max(MAX_RECORDS_PER_TYPE).default([]),
 }).strict()
+const TOTP_ID = 'production-totp'
+const TOTP_OPTIONS = { issuer: 'DSH', label: 'Production', algorithm: 'SHA1', digits: 6, period: 30 }
+const TotpSeed = z.string().regex(/^[A-Z2-7]{32}$/u)
 const StateSchema = z.object({
   version: z.union([z.literal(1), z.literal(2), z.literal(3)]), revision: RevisionSchema, environments: z.array(StoredEnvironmentSchema).max(1001),
+  productionTotp: z.object({ secret: SecretSchema, lastCounter: RevisionSchema,
+    failures: z.object({ counter: RevisionSchema, count: z.int().positive() }).strict().optional() }).strict().optional(),
 }).strict()
 type State = z.infer<typeof StateSchema>
 type StoredHost = z.infer<typeof StoredHostSchema>
@@ -159,7 +165,7 @@ function findProject(state: State, environment: string, id: string): StoredProje
   return project
 }
 function viewOf(state: State): ManagedView {
-  return { revision: state.revision, environments: state.environments.map(environment => ({
+  return { revision: state.revision, ...(state.productionTotp && { productionTotpBound: true as const }), environments: state.environments.map(environment => ({
     id: environment.id, name: environment.name, aliases: [...environment.aliases], production: environment.production,
     hosts: environment.hosts.map(hostView),
     ...(environment.id === SHARED_ENVIRONMENT ? { shared: true as const } : {}),
@@ -223,10 +229,63 @@ export class ManagedStore {
   readonly #directory: string
   #queue: Promise<void> = Promise.resolve()
   #closed = false
+  #enrollment?: { app: TOTP; token: string; revision: number; expires: number; attempts: number }
 
   constructor(directory: string) { this.#directory = resolve(directory) }
 
   view(): Promise<ManagedView> { return this.#execute(async state => viewOf(state)) }
+
+  /** Only the local setup form receives a new provisioning URI. Never expose an enrolled seed. */
+  beginProductionTotp(revision: number) {
+    return this.#execute(async state => {
+      assertRevision(state, revision)
+      if (state.productionTotp) throw new RemoteManagementError(409, 'already_bound', 'An authenticator is already bound.')
+      const app = new TOTP({ ...TOTP_OPTIONS, secret: new TotpSecret({ size: 20 }) })
+      const token = randomUUID(), expires = Date.now() + 5 * 60_000
+      this.#enrollment = { app, token, revision, expires, attempts: 0 }
+      return { token, expires, uri: app.toString() }
+    })
+  }
+
+  bindProductionTotp({ revision, token, code }: z.infer<typeof TotpBindingSchema>) {
+    return this.#execute(async (state, key) => {
+      assertRevision(state, revision)
+      const pending = this.#enrollment, timestamp = Date.now()
+      if (state.productionTotp || !pending || pending.token !== token || pending.revision !== revision
+        || timestamp >= pending.expires || ++pending.attempts > 5 || pending.app.validate({ token: code, timestamp, window: 0 }) !== 0) {
+        throw new RemoteManagementError(400, 'invalid_enrollment', 'Invalid or expired Authenticator enrollment.')
+      }
+      this.#enrollment = undefined
+      state.productionTotp = { secret: encrypt(key, TOTP_ID, pending.app.secret.base32), lastCounter: pending.app.counter({ timestamp }) }
+      return this.#commit(state)
+    })
+  }
+
+  /** Serialize approvals across SSH, SQL and sessions. Persist before dispatch, without invalidating the reviewed plan. */
+  consumeProductionTotp(code: string, receivedAt: number, revision: number): Promise<void> {
+    return this.#execute(async (state, key) => {
+      if (state.revision !== revision) throw new RemoteManagementError(409, 'remote/conflict', 'Resources changed. Prepare a new plan.')
+      const binding = state.productionTotp
+      if (!binding) throw new RemoteManagementError(400, 'resource_not_allowed', 'Bind Microsoft Authenticator in Settings → Environment Resources before production writes.')
+      const now = Date.now(), age = now - receivedAt
+      const invalidCode = () => new RemoteManagementError(400, 'resource_not_allowed',
+        'Invalid, expired or already used production code. Wait for a new Authenticator code and send a new confirmation.')
+      // Validate the step when DSH received the message. Model dispatch may take up to one more period.
+      if (!Number.isSafeInteger(receivedAt) || age < 0 || age >= TOTP_OPTIONS.period * 1000) throw invalidCode()
+      const counter = TOTP.counter({ timestamp: receivedAt, period: TOTP_OPTIONS.period })
+      if (counter <= binding.lastCounter || (binding.failures && (counter < binding.failures.counter
+        || (binding.failures.counter === counter && binding.failures.count >= 5)))) throw invalidCode()
+      const secret = decrypt(key, { id: TOTP_ID, secret: binding.secret }, TotpSeed)
+      if (TOTP.validate({ ...TOTP_OPTIONS, secret, token: code, timestamp: receivedAt, window: 0 }) !== 0) {
+        binding.failures = { counter, count: binding.failures?.counter === counter ? binding.failures.count + 1 : 1 }
+        await this.#writeState(state)
+        throw invalidCode()
+      }
+      binding.lastCounter = counter
+      delete binding.failures
+      await this.#writeState(state)
+    })
+  }
 
   createEnvironment(input: EnvironmentWrite): Promise<ManagedView> {
     return this.#execute(async state => {

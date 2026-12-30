@@ -138,6 +138,8 @@
     "@types/react-dom": "18.3.7",
     "@types/ssh2": "1.15.5",
     "jsdom": "29.1.1",
+    "otpauth": "9.6.0",
+    "qrcode.react": "4.2.0",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "tsdown": "0.22.14",

@@ -14,6 +14,9 @@ import * as managedSsh from '../src/remote-ops/managed-ssh.ts'
 import { RemoteManagementError } from '../src/remote-ops/managed-types.ts'
 import type { ManagedView, HostKeyProbe } from '../src/remote-ops/managed-types.ts'
 import { SHARED_ENVIRONMENT } from '../src/remote-ops/catalog-types.ts'
+import { TOTP, URI } from 'otpauth'
+import { ManagedStore } from '../src/remote-ops/managed-store.ts'
+import { bindAuthenticator } from './fixtures/production-totp.ts'
 
 const dirs: string[] = [], services: ManagedRemoteOps[] = []
 afterEach(async () => { vi.useRealTimers(); await Promise.all(services.splice(0).map(service => service.stop())); await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true }))) })
@@ -40,7 +43,7 @@ async function host() {
       host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers }, async *[Symbol.asyncIterator]() { yield* chunks } },
     { writeHead: (value: number, responseHeaders: Record<string, string>) => { status = value; expect(responseHeaders['cache-control']).toBe('no-store') },
       end: (value: string) => { text = value } })
-    return { status, body: JSON.parse(text) as ManagedView & HostKeyProbe & { ok?: boolean; error?: string; message?: string } }
+    return { status, body: JSON.parse(text) as ManagedView & HostKeyProbe & { uri: string; ok?: boolean; error?: string; message?: string } }
   }
   const create = async () => {
     let view = (await call('POST', 'environments', { revision: 0, name: '开发环境V2', aliases: ['dev2'], production: false })).body
@@ -384,7 +387,7 @@ it('keeps an OMS login for its owner only and revokes it at expiry', async () =>
 })
 
 type WriteEvent = { type: 'turn/start' | 'turn/end' }
-  | { type: 'user/message'; time: number; data: { id: string; source: { kind: string; form?: string }; content: { type: 'text'; text: string }[] } }
+  | { type: 'user/message'; time: number; data: { id: string; source: { kind: string; form?: string; rpcId?: string }; content: { type: 'text'; text: string }[] } }
 
 function websiteAgent(id: string) {
   const events: WriteEvent[] = [{ type: 'turn/start' }]
@@ -457,6 +460,83 @@ it('isolates production queries from unrestricted SSH, shared hosts, other sessi
   } finally { await tools.dispose() }
 })
 
+it('pairs Microsoft Authenticator once, encrypts the seed and rejects stale or foreign enrollment', async () => {
+  vi.useFakeTimers({ toFake: ['Date'], now: 1_800_000_005_000 })
+  const h = await host()
+  const start = () => h.call('POST', 'authenticator/start', { revision: 0 })
+  expect((await h.call('POST', 'authenticator/start', { revision: 0 }, { origin: 'https://foreign.invalid' })).status).toBe(403)
+  const first = (await start()).body
+  const app = URI.parse(first.uri) as TOTP
+  expect(app).toMatchObject({ algorithm: 'SHA1', digits: 6, period: 30, issuer: 'DSH' })
+  expect(app.secret.bytes.byteLength).toBeGreaterThanOrEqual(20)
+  const confirm = (token: string, code: string) => h.call('POST', 'authenticator/confirm', { revision: 0, token, code })
+  vi.setSystemTime(Date.now() + 300_000)
+  expect((await confirm(first.token, app.generate())).status).toBe(400)
+  const second = (await start()).body, current = URI.parse(second.uri) as TOTP
+  expect((await confirm(first.token, app.generate())).status).toBe(400)
+  const code = current.generate()
+  const wrong = code === '000000' ? '111111' : '000000'
+  expect((await confirm(second.token, wrong)).status).toBe(400)
+  expect((await h.call('GET')).body.productionTotpBound).not.toBe(true)
+  const verified = await confirm(second.token, code)
+  expect(verified).toMatchObject({ status: 200, body: { productionTotpBound: true, revision: 1 } })
+  expect((await h.call('POST', 'authenticator/start', { revision: 1 })).status).toBe(409)
+  expect((await confirm(second.token, code)).status).toBe(409)
+  const visible = JSON.stringify([verified, (await h.call('GET')).body, (await h.call('GET', 'export')).body, await h.remote.inventory()])
+  expect(visible).not.toContain(current.secret.base32)
+  expect(visible).not.toMatch(/otpauth:|ciphertext|lastCounter/)
+  expect(await readFile(join(h.dir, 'remote-ops', 'state.json'), 'utf8')).not.toContain(current.secret.base32)
+  await expect(h.remote.store.consumeProductionTotp(code, Date.now(), 1)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+})
+
+it('serializes TOTP use across sessions, persists replay protection and rejects stale, future and excessive attempts', async () => {
+  const h = await host(), { store } = h.remote
+  await expect(store.consumeProductionTotp('123456', Date.now(), 0)).rejects.toThrow('Authenticator')
+  const { app, revision } = await bindAuthenticator(store)
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 60_000 })
+  const now = Date.now(), code = app.generate()
+  const consume = (token: string, received = now) => store.consumeProductionTotp(token, received, revision)
+  const denied = { code: 'resource_not_allowed' }
+  await expect(consume(code, now + 1)).rejects.toMatchObject(denied)
+  await expect(consume(app.generate({ timestamp: now - 60_000 }), now - 60_000)).rejects.toMatchObject(denied)
+  for (let i = 0; i < 5; i++) await expect(consume(code === '000000' ? '111111' : '000000')).rejects.toMatchObject(denied)
+  await expect(consume(code)).rejects.toMatchObject(denied)
+  const next = now + 30_000
+  vi.setSystemTime(next + 25_000)
+  const token = app.generate({ timestamp: next })
+  const attempts = await Promise.allSettled([consume(token, next), consume(token, next)])
+  expect(attempts.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected'])
+  expect((await store.view()).revision).toBe(revision)
+  const reopened = new ManagedStore(join(h.dir, 'remote-ops'))
+  try {
+    await expect(reopened.consumeProductionTotp(token, next, revision)).rejects.toMatchObject(denied)
+    expect((await reopened.view()).productionTotpBound).toBe(true)
+  } finally { await reopened.close() }
+})
+
+it('blocks unbound production SSH writes and SQL previews and commits before any network access', async () => {
+  const h = await host(), { environment, id } = await h.create()
+  const marked = await h.remote.store.updateEnvironment(environment, { revision: 2, name: 'blue', production: true })
+  const trusted = await h.remote.store.trustHost(environment, id, marked.revision, fingerprint)
+  const db = await h.remote.store.saveResource(environment, undefined, { revision: trusted.revision, name: 'PG',
+    type: 'postgresql', host: 'db.example.invalid', database: 'app', username: 'ops', password: secret })
+  const agent = websiteAgent('owner')
+  const send = (text: string) => agent.events.push({ type: 'turn/end' }, { type: 'turn/start' }, { type: 'user/message', time: Date.now(),
+    data: { id: `prompt-${agent.events.length}`, source: { kind: 'user', rpcId: 'native' }, content: [{ type: 'text', text }] } })
+  const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router', allowsWorkerWrite: () => false },
+    { productionSql: true, productionSshWrites: true })
+  const ssh = { environment, host: id, command: 'printf example' }
+  const sql = { environment, host: id, resource: db.environments[0]!.resources![0]!.id, sql: 'UPDATE item SET a=2', expectedRows: 1 }
+  try {
+    for (const [tool, args, action, mode] of [['ssh_write', ssh, '执行', 'execute'], ['sql', sql, '预演', 'preview'], ['sql', sql, '提交', 'write']] as const) {
+      send('准备变更')
+      const { planId } = await tools.run(tool, { ...args, mode: 'plan' }, agent) as { planId: string }
+      send(`${action} ${planId} 123456`)
+      await expect(tools.run(tool, { ...args, mode, planId }, agent)).rejects.toThrow('Bind Microsoft Authenticator')
+    }
+  } finally { await tools.dispose() }
+})
+
 it('binds production SSH approval to the original owner, exact command, session, current revision and deadline', async () => {
   const h = await host(), { environment, id } = await h.create()
   const agent = websiteAgent('native-ssh')
@@ -473,39 +553,43 @@ it('binds production SSH approval to the original owner, exact command, session,
     await expect(call({ ...request, environment })).rejects.toMatchObject(denied)
     const marked = await h.remote.store.updateEnvironment(environment, { revision: 2, name: 'blue', production: true })
     await expect(call(request)).rejects.toMatchObject({ code: 'remote/untrusted' })
-    const trusted = await h.remote.store.trustHost(environment, id, marked.revision, fingerprint)
+    await h.remote.store.trustHost(environment, id, marked.revision, fingerprint)
+    const { app, revision } = await bindAuthenticator(h.remote.store)
+    vi.useFakeTimers({ toFake: ['Date'] })
     await expect(tools.run('ssh_write', request, agent, {})).rejects.toMatchObject(denied)
     await expect(tools.run('ssh_write', request, websiteAgent('worker-no-binding'))).rejects.toMatchObject(denied)
     prompt({ rpcId: 'mobile:paired' }, '重启应用')
     await expect(call(request)).rejects.toMatchObject(denied)
     prompt(owner, '重启应用')
     const plan = await call(request) as { planId: string; confirmation: string }
-    expect(plan).toMatchObject({ planId: expect.stringMatching(/^S[0-9a-f]{12}$/), confirmation: `执行 ${plan.planId}`,
+    const confirmation = `执行 ${plan.planId} ${app.generate()}`
+    expect(plan).toMatchObject({ planId: expect.stringMatching(/^S[0-9a-f]{12}$/), confirmation: `执行 ${plan.planId} 六位动态码`,
       environment: 'blue', hostId: id, command: request.command, connected: false })
     expect(JSON.stringify(plan)).not.toContain(secret)
     const run = { ...request, mode: 'execute', planId: plan.planId }
     await expect(call(run)).rejects.toMatchObject(denied)
     for (const source of [{ rpcId: 'mobile' }, { rpcId: 'mobile-prompt-old' }, { rpcId: 'superagent-mobile:test' },
       { ...owner, principal: { kind: 'guest' } }, { kind: 'retry', rpcId: 'internal' }]) {
-      prompt(source, plan.confirmation)
+      prompt(source, confirmation)
       await expect(call(run)).rejects.toMatchObject(denied)
     }
-    for (const blocks of [['同意'], [`引用：${plan.confirmation}`], [plan.confirmation, '取消'], [`提交 ${plan.planId}`]]) {
+    for (const blocks of [['同意'], [`执行 ${plan.planId}`], [`引用：${confirmation}`], [confirmation, '取消'], [`提交 ${plan.planId}`]]) {
       prompt(owner, ...blocks)
       await expect(call(run)).rejects.toMatchObject(denied)
     }
-    prompt(owner, plan.confirmation)
+    prompt(owner, confirmation)
     await expect(call(request)).rejects.toMatchObject(denied)
+    await expect(call({ ...run, code: app.generate() })).rejects.toMatchObject({ name: 'ZodError' })
     await expect(tools.run('ssh_write', run, websiteAgent('other'))).rejects.toMatchObject(denied)
     for (const changed of [{ host: SHARED_ENVIRONMENT }, { environment }, { command: 'docker restart other' },
       { planId: 'S000000000000' }]) await expect(call({ ...run, ...changed })).rejects.toMatchObject(denied)
-    await h.remote.store.updateEnvironment(environment, { revision: trusted.revision, name: 'blue', production: true, aliases: ['prod'] })
+    await h.remote.store.updateEnvironment(environment, { revision, name: 'blue', production: true, aliases: ['prod'] })
     await expect(call(run)).rejects.toMatchObject({ code: 'remote/conflict' })
-    await h.remote.store.updateEnvironment(environment, { revision: trusted.revision + 1, name: 'blue', production: true })
+    await h.remote.store.updateEnvironment(environment, { revision: revision + 1, name: 'blue', production: true })
     prompt(owner, '重新安排')
     const next = await call(request) as typeof plan
-    prompt(owner, next.confirmation)
-    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(Date.now() + 15 * 60_000)
+    vi.setSystemTime(Date.now() + 15 * 60_000)
+    prompt(owner, `执行 ${next.planId} ${app.generate()}`)
     await expect(call({ ...run, planId: next.planId })).rejects.toMatchObject(denied)
   } finally { vi.useRealTimers(); await tools.dispose() }
 })
@@ -716,12 +800,16 @@ it('binds native-owner production confirmations to one immutable, single-use pla
       resource: added.body.environments[0]!.resources![0]!.id }, agent)).rejects.toMatchObject({ code: 'resource_not_allowed' })
     await expect(tools.run('sql', stage, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
     expect(forward).not.toHaveBeenCalled()
-    const trusted = await h.remote.store.trustHost(environment, request.host, registered.body.revision, fingerprint)
+    await h.remote.store.trustHost(environment, request.host, registered.body.revision, fingerprint)
+    const { app, revision } = await bindAuthenticator(h.remote.store)
+    vi.useFakeTimers({ toFake: ['Date'] })
     const plan = await tools.run('sql', stage, agent) as { planId: string; database: string }
     const { planId } = plan
     expect(plan).toMatchObject({ planId: expect.stringMatching(/^P[0-9a-f]{12}$/), database: 'resource_db' })
     const write = { ...stage, mode: 'write', planId }, preview = { ...write, mode: 'preview' }
-    const confirmation = `提交 ${planId}`
+    const confirmation = `提交 ${planId} ${app.generate()}`
+    author(owner, `提交 ${planId}`)
+    await expect(tools.run('sql', write, agent)).rejects.toMatchObject(denied)
     for (const rpcId of ['mobile:paired-device', 'superagent-mobile:legacy', 'mobile-prompt-fallback']) {
       author({ rpcId }, confirmation)
       await expect(tools.run('sql', write, agent)).rejects.toMatchObject(denied)
@@ -733,10 +821,19 @@ it('binds native-owner production confirmations to one immutable, single-use pla
     author(owner, confirmation, '取消这次提交')
     await expect(tools.run('sql', write, agent)).rejects.toMatchObject(denied)
     author(owner, `预演 ${planId}`)
+    await expect(tools.run('sql', preview, agent)).rejects.toMatchObject(denied)
+    author(owner, `预演 ${planId} ${app.generate() === '000000' ? '111111' : '000000'}`)
+    await expect(tools.run('sql', preview, agent)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    expect(forward).not.toHaveBeenCalled()
+    author(owner, `预演 ${planId} ${app.generate()}`)
     await expect(tools.run('sql', write, agent)).rejects.toMatchObject(denied)
     await expect(tools.run('sql', preview, agent)).rejects.toMatchObject({ code: 'ssh_connect_failed' })
     await expect(tools.run('sql', preview, agent)).rejects.toMatchObject(denied)
     author(owner, confirmation)
+    await expect(tools.run('sql', write, agent)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    expect(forward).toHaveBeenCalledTimes(1)
+    vi.setSystemTime(Date.now() + 30_000)
+    author(owner, `提交 ${planId} ${app.generate()}`)
     await expect(tools.run('sql', write, websiteAgent('other-session'))).rejects.toMatchObject(denied)
     await expect(tools.run('sql', { ...write, expectedRows: 2 }, agent)).rejects.toMatchObject(denied)
     await expect(tools.run('sql', { ...write, database: 'user_db' }, agent)).rejects.toMatchObject(denied)
@@ -748,14 +845,13 @@ it('binds native-owner production confirmations to one immutable, single-use pla
     expect(forward.mock.calls[0]?.[1]).toMatchObject({ database: 'resource_db' })
     author(owner, '准备另一笔生产修复')
     const next = await tools.run('sql', stage, agent) as { planId: string }
-    expect((await h.call('PUT', `environments/${environment}`, { revision: trusted.revision, name: '2.0生产环境', production: true })).status).toBe(200)
-    author(owner, `提交 ${next.planId}`)
+    expect((await h.call('PUT', `environments/${environment}`, { revision, name: '2.0生产环境', production: true })).status).toBe(200)
+    author(owner, `提交 ${next.planId} ${app.generate()}`)
     await expect(tools.run('sql', { ...write, planId: next.planId }, agent)).rejects.toMatchObject({ code: 'remote/conflict' })
     author(owner, '重新准备确认计划')
     const expired = await tools.run('sql', stage, agent) as { planId: string; expiresAt: string }
-    vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date(expired.expiresAt))
-    author(owner, `提交 ${expired.planId}`)
+    author(owner, `提交 ${expired.planId} ${app.generate()}`)
     await expect(tools.run('sql', { ...write, planId: expired.planId }, agent)).rejects.toMatchObject(denied)
   } finally { forward.mockRestore(); await tools.dispose() }
 })

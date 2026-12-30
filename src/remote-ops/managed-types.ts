@@ -135,7 +135,8 @@ export interface ManagedEnvironment {
   id: string; name: string; aliases: string[]; production: boolean; shared?: true
   hosts: ManagedHost[]; resources?: ManagedResource[]; catalog?: CatalogResource[]
 }
-export interface ManagedView { revision: number; environments: ManagedEnvironment[] }
+export interface ManagedView { revision: number; environments: ManagedEnvironment[]; productionTotpBound?: true }
+export const TotpBindingSchema = TrustSchema.extend({ code: z.string().regex(/^[0-9]{6}$/u) })
 export interface HostKeyProbe { fingerprint: string; token: string; expiresAt: string }
 export interface ConnectionTest { ok: boolean; message: string; durationMs: number }
 /** Internal-only connection material; no HTTP response or tool output may serialize this type. */

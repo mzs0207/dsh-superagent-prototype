@@ -15,6 +15,7 @@ import * as managedSsh from '../src/remote-ops/managed-ssh.ts'
 import { RemoteManagementError } from '../src/remote-ops/managed-types.ts'
 import { Runtime } from '../src/app/runtime.ts'
 import { jobRegistry } from './fixtures/host.ts'
+import { bindAuthenticator } from './fixtures/production-totp.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions } from '../src/executor/dsh.ts'
 import { masterPrompt } from '../src/app/context.ts'
@@ -1694,6 +1695,7 @@ it.each([
       await runtime.sendReplies()
       expect(vi.mocked(Commands.prototype.lark).mock.calls.flatMap(([a]) => a)).not.toContainEqual(expect.stringContaining(sql))
       await store.trustHost(environment, host, view.revision, `SHA256:${'A'.repeat(43)}`)
+      const { app } = await bindAuthenticator(store)
       const forward = vi.spyOn(managedSsh, 'withManagedSshForward').mockRejectedValue(
         new RemoteManagementError(400, 'ssh_connect_failed', 'Fixture SSH connection failed'))
       const plan = await call(args) as { planId: string; commands: { write: string } }
@@ -1703,7 +1705,8 @@ it.each([
       ]))
       const request = { ...args, mode: 'write', planId: plan.planId }
       await expect(call(request)).rejects.toMatchObject({ code: 'database_write_not_authorized' })
-      const confirmation = feishu('62', plan.commands.write, {
+      expect(plan.commands.write).toBe(`提交 ${plan.planId} 六位动态码`)
+      const confirmation = feishu('62', `提交 ${plan.planId} ${app.generate()}`, {
         chat_type: 'p2p', type: 'im.message.receive_v1', message_type: 'text', mentions: [], root_id: 'om_61',
       })
       await receive(confirmation)
@@ -1744,6 +1747,7 @@ it('delivers a production SSH plan only to the bound Feishu owner and requires a
   const added = await store.createHost(environment, { revision: 1, host: 'fixture.invalid', name: 'api', username: 'ops', password: 'fixture' })
   const host = added.environments[0]!.hosts[0]!.id
   await store.trustHost(environment, host, added.revision, `SHA256:${'A'.repeat(43)}`)
+  const { app } = await bindAuthenticator(store)
   const ssh = vi.spyOn(managedSsh, 'runManagedSsh').mockRejectedValue(new RemoteManagementError(400, 'ssh_connect_failed', 'fixture'))
   let execute!: (args: unknown, execution: unknown) => Promise<unknown>, dispose!: () => Promise<void>
   remoteApply({ get: (name: string) => name === 'orchestrator' ? runtime : undefined,
@@ -1763,7 +1767,8 @@ it('delivers a production SSH plan only to the bound Feishu owner and requires a
     const args = { mode: 'execute', planId: plan.planId }
     await expect(call(args)).rejects.toMatchObject({ code: 'resource_not_allowed' })
     expect(ssh).not.toHaveBeenCalled()
-    const reply = feishu('82', plan.confirmation, { ...meta, root_id: 'om_81' })
+    expect(plan.confirmation).toBe(`执行 ${plan.planId} 六位动态码`)
+    const reply = feishu('82', `执行 ${plan.planId} ${app.generate()}`, { ...meta, root_id: 'om_81' })
     await receive(reply)
     const input = runtime.store.tickets.get(ticket.id)!.inputs.find(item => item.kind === 'trigger' && item.triggerId === reply.id)!
     journal.append('turn/end', { turn: 1, reason: { kind: 'completed' } })

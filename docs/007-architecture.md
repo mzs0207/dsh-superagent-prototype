@@ -453,7 +453,7 @@ The independent remote-ops tool plugin preserves legacy inventoryFile/OpenSSH mo
 | `src/remote-ops/query.ts` | Production SSH query grammar, per-stage argument validation and literal pipeline construction |
 | `src/remote-ops/runner.ts` | Bounded stdout/stderr, timeout/cancellation/process-group cleanup, shared connection slots for tests/probes/diagnostics, managed transport adapter and per-server evidence without workspace switching |
 | `src/remote-ops/managed-types.ts` | Strict public UI write schemas, password-free environment/host DTOs and non-sensitive errors; browser consumers import types only |
-| `src/remote-ops/managed-store.ts` | Private AES-256-GCM vault: UUID AAD, owner/permission checks, revision-checked record transfers, atomic snapshots, credential-free views and drain-on-close |
+| `src/remote-ops/managed-store.ts` | Private AES-256-GCM vault, production authenticator enrollment and persistent replay checks, owner/permission checks, revision-checked transfers, atomic snapshots, credential-free views and drain-on-close |
 | `src/remote-ops/catalog-types.ts` | Stable shared-environment ID, project/relationship/person/team schemas and explicit per-project model consent |
 | `src/remote-ops/repository.ts` | Bounded read-only Git object access, commit-diff layer snapshots, filtered model evidence and two Markdown views |
 | `src/remote-ops/project-refresh.ts` | Commit polling, manual refresh, cancellation, bounded tool-free DSH model summaries and retained good snapshots |
@@ -508,7 +508,7 @@ The Source entries under `src/sources` are built by `tsdown.config.ts` and expor
 | `tests/remote-ops-store.spec.ts` | Vault file permissions, restart/decryption, no plaintext snapshots, CAS/uniqueness, pin invalidation, tamper/UUID replay/key loss and atomic failure recovery |
 | `tests/remote-ops-password.spec.ts` | Real password authentication against ephemeral loopback SSH fixtures, no-auth fingerprint probes, changed-key refusal before password, bounded output, timeout and cancellation |
 | `tests/remote-ops-query.spec.ts` | Linux query pipelines, literal quoting and refusal of writes, command substitutions and executable hooks |
-| `tests/remote-ops-http.spec.ts` | Same-origin remote CRUD, secret-free GET/errors, trust-token expiry/revision/single-use, managed tools, disconnect/disposal cancellation and vault drain-on-stop |
+| `tests/remote-ops-http.spec.ts` | Same-origin remote CRUD, secret-free GET/errors, trust-token expiry/revision/single-use, authenticator binding, production SSH and SQL approvals, replay prevention and vault drain-on-stop |
 | `tests/remote-ops-catalog.spec.ts` | Shared scope, stable cross-environment project links, referential integrity and atomic credential-free portability |
 | `tests/remote-ops-repository.spec.ts` | Real Git fixtures for full scans, commit-diff updates and reusable unchanged layers |
 | `tests/panel-remote.spec.tsx` | Environment and host CRUD, password clearing/non-persistence, CAS conflict, fingerprint confirmation, actual connection status and response isolation |

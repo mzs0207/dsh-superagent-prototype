@@ -1,5 +1,6 @@
 /** Environment inventory management; credential inputs are cleared on submission or unmount. */
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type FormEvent } from 'react'
+import { QRCodeSVG } from 'qrcode.react'
 import type { ConnectionTest, HostKeyProbe, HostWrite, ManagedEnvironment, ManagedHost, ManagedResource,
   ManagedView, RecordTransfer, ResourceAction, ResourceWrite } from './managed-types.ts'
 import { Button, Icon, Input, Tag } from '../client/controls.tsx'
@@ -644,6 +645,56 @@ function CatalogCard({ item, environment, revision, projects, actions, onEdit, o
   </article>
 }
 
+function ProductionAuthenticator({ view, actions }: { view: ManagedView; actions: Actions }) {
+  const t = useContext(Language)
+  const [pending, setPending] = useState<RemoteApi['POST remote/authenticator/start']['response']>()
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string>()
+  useEffect(() => {
+    if (!pending) return
+    const timer = setTimeout(() => { setPending(undefined); setError(t('remoteTotpExpired')) }, Math.max(0, pending.expires - Date.now()))
+    return () => clearTimeout(timer)
+  }, [pending, t])
+  if (view.productionTotpBound) return <div role="status"><Tag tone="success">{t('remoteTotpBound')}</Tag></div>
+
+  const begin = async () => {
+    setLoading(true); setError(undefined)
+    try { setPending(await call('POST remote/authenticator/start', { body: { revision: view.revision } })) }
+    catch (failure) { setError(failureText(t, failure)) }
+    finally { setLoading(false) }
+  }
+  const bind = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!pending || actions.disabled) return
+    const code = String(new FormData(event.currentTarget).get('code') ?? '')
+    event.currentTarget.reset()
+    setError(undefined)
+    const body = { revision: view.revision, token: pending.token, code }
+    if (await actions.commit(() => call('POST remote/authenticator/confirm', { body }))) setPending(undefined)
+    else setError(t('remoteTotpInvalid'))
+  }
+  return <div className="dt-form">
+    {!pending ? <div className="dt-actions">
+      <Button size="sm" variant="outline" icon={<Icon name="shield" />} disabled={actions.disabled || loading}
+        onClick={() => { void begin() }}>{t('remoteTotpStart')}</Button>
+      <Hint>{t('remoteTotpRequired')}</Hint>
+    </div> : <form className="dt-form dt-card" autoComplete="off" onSubmit={bind} aria-label={t('remoteTotpStart')}>
+      <Fields disabled={actions.disabled}>
+        <h3 className="dt-block-title">{t('remoteTotpStart')}</h3>
+        <Hint>{t('remoteTotpInstructions')}</Hint>
+        <QRCodeSVG value={pending.uri} title={t('remoteTotpStart')} size={228} marginSize={4} />
+        <Field label={t('remoteTotpCode')}><Input name="code" type="password" inputMode="numeric" autoComplete="one-time-code"
+          required minLength={6} maxLength={6} pattern="[0-9]{6}" /></Field>
+        <div className="dt-actions">
+          <Button type="submit" variant="primary">{t('remoteTotpConfirm')}</Button>
+          <Button onClick={() => { setPending(undefined); setError(undefined) }}>{t('cancel')}</Button>
+        </div>
+      </Fields>
+    </form>}
+    {error && <p className="dt-error" role="alert">{error}</p>}
+  </div>
+}
+
 function TransferConfiguration({ actions }: { actions: Actions }) {
   const t = useContext(Language)
   const [bundle, setBundle] = useState<unknown>()
@@ -822,6 +873,7 @@ function Inventory() {
     <Button variant="outline" size="sm" icon={<Icon name="refresh" />} disabled={busy || loading}
       onClick={() => { void reload() }}>{t('remoteRefresh')}</Button></div>}>
     <Hint>{t('remoteIntro')}</Hint>
+    {view && <ProductionAuthenticator key={`${epoch}:${view.revision}`} view={view} actions={actions} />}
     {error && <p className="dt-error" role="alert">{error}</p>}
     {conflict && <p className="dt-banner" role="status">{t('remoteConflict')}</p>}
     {loading && <p className="dt-hint" role="status">{t('loading')}</p>}
