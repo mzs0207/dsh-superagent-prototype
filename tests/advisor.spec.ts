@@ -105,7 +105,7 @@ async function setup(answer: string | string[] = guide, options = { advisor: exp
   })
   const executed: string[] = []
   for (const name of ['subagent', 'read', 'edit', 'write', 'glob', 'bash', 'pwsh', 'todo_write', 'remote_ops_resource_write',
-    'remote_ops_resource_sql', 'remote_ops_resource_exec']) tools.register({ name, description: name,
+    'remote_ops_resource_sql', 'remote_ops_resource_exec', 'remote_ops_resource_query', 'remote_ops_resource_ssh_write']) tools.register({ name, description: name,
     parameters: { type: 'object' }, output: { schema: { type: 'string' }, render: () => [] },
     execute: async () => { executed.push(name); return 'ok' } })
   const completed: SubagentResult = { stopReason: 'completed', output: [{ type: 'text', text: '已处理边界。' }] }
@@ -931,6 +931,7 @@ it.each([
   ['remote_ops_resource_write', { body: 'private-body' }, '{"ok":false,"path":"/private"}', ''],
   ['remote_ops_resource_write', { body: 'private-body' }, '{"ok":false,"status":504}', ''],
   ['remote_ops_resource_exec', { host: 'private-id', command: 'docker exec api custom-change' }, '{"ok":false,"exitCode":null,"timedOut":true}', ''],
+  ['remote_ops_resource_ssh_write', { mode: 'execute', host: 'private-id', command: 'custom-change' }, '{"ok":false,"exitCode":null,"timedOut":true}', ''],
   ['bash', { command: 'ssh host custom-change' }, '[timed out after 2s]', ''],
 ] as const)('treats ambiguous %s writes as unknown and never authorizes a retry: %s %s', async (name, args, text, code) => {
   const { driver, calls, activations, executed } = await setup(takeover)
@@ -1074,6 +1075,20 @@ it.each([
   expect(retry.error?.message).toContain('结果不明')
   expect(JSON.stringify(retry)).not.toMatch(/private|remote\/path/)
   expect(executed).toEqual([])
+})
+
+it('permits production readback during an uncertain write without authorizing an SSH retry', async () => {
+  const { driver, executed, calls } = await setup()
+  const d = driver()
+  await d.start()
+  const check = { host: 'app', command: 'docker exec app cat /logs/private | grep ready' }
+  d.tool(sqlTool, mutation, 'interrupted', { name: 'HarnessError', code: 'database_commit_unknown' })
+  expect((await d.invoke('remote_ops_resource_query', check)).isError).toBeFalsy()
+  d.tool('remote_ops_resource_query', check, '{"ok":false,"readOnly":true,"timedOut":true}')
+  expect((await d.invoke('remote_ops_resource_exec', check)).isError).toBe(true)
+  expect(executed).toEqual(['remote_ops_resource_query'])
+  expect(await d.next()).toContain('结果不明')
+  expect(JSON.stringify(calls)).not.toContain('/logs/private')
 })
 
 it('only diagnoses repeated read errors on the same target, not isolated failed lookups', async () => {

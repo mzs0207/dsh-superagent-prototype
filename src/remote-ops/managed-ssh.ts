@@ -54,12 +54,12 @@ export async function probeHostKey(address: ProbeAddress, signal: AbortSignal, l
 
 /** Run one non-interactive SSH command; undefined means authentication test only. */
 export async function runManagedSsh(connection: SshConnection, command: string | undefined,
-  signal: AbortSignal, limits: ProcessLimits): Promise<ProcessResult> {
+  signal: AbortSignal, limits: ProcessLimits, beforeCommand?: () => Promise<void>): Promise<ProcessResult> {
   signal.throwIfAborted()
   FingerprintSchema.parse(connection.fingerprint)
   const method = connection.privateKey === undefined ? 'password' : 'publickey'
   const started = Date.now()
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
     const client = new Client()
     const stdout: Buffer[] = [], stderr: Buffer[] = []
     let saved = 0, truncated = false, timedOut = false, cancelled = false, authenticated = false, finished = false
@@ -89,10 +89,15 @@ export async function runManagedSsh(connection: SshConnection, command: string |
       destroy()
     })
     client.on('close', finish)
-    client.on('ready', () => {
+    client.on('ready', async () => {
       authenticated = true
       if (signal.aborted || timedOut) { destroy(); return }
       if (command === undefined) { exitCode = 0; client.end(); return }
+      if (beforeCommand) {
+        try { await beforeCommand() }
+        catch (failure) { reject(failure); destroy(); return }
+        if (finished || signal.aborted || timedOut || error) { destroy(); return }
+      }
       client.exec(command, { pty: false }, (failure, stream) => {
         if (failure) { error = 'SSH server refused the command'; client.end(); return }
         channel = stream

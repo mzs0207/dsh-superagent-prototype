@@ -55,7 +55,7 @@ import { HindsightMemory } from './memory.ts'
 import { OptimizationLedger } from './optimization.ts'
 
 // Sources use SourceHost; environment resources also verify live Worker identity here.
-declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & Pick<Runtime, 'masterId' | 'reviewModel' | 'allowsWorkerWrite' | 'workerWriteSource' | 'workerProductionSqlNotice' | 'attachSupervisor'> } }
+declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & Pick<Runtime, 'masterId' | 'reviewModel' | 'allowsWorkerWrite' | 'workerWriteSource' | 'workerProductionNotice' | 'attachSupervisor'> } }
 const now = (): string => new Date().toISOString()
 
 /**
@@ -262,12 +262,13 @@ export class Runtime extends Service implements SourceHost {
     return typeof prefix === 'string' && text.startsWith(prefix) ? text.slice(prefix.length).trimStart() : text
   }
   /** Deliver the plugin-generated plan only to the bound owner's verified private thread. */
-  workerProductionSqlNotice(agent: Agent, requestId: string, owner: string, planId: string, text: string): boolean {
+  workerProductionNotice(agent: Agent, requestId: string, owner: string, planId: string, text: string): boolean {
     if (!owner) return false
     const result = this.workerWriteTrigger(agent, requestId, owner)
     const channel = result?.trigger.channel
     if (!result || channel?.source !== 'feishu' || channel.address.direct !== 'true') return false
-    this.outbox.send({ id: key('production-sql-plan', result.ticket.id, planId), channel, ticketId: result.ticket.id, kind: 'notice', text })
+    const kind = planId.startsWith('S') ? 'production-ssh-plan' : 'production-sql-plan'
+    this.outbox.send({ id: key(kind, result.ticket.id, planId), channel, ticketId: result.ticket.id, kind: 'notice', text })
     return true
   }
   private workerWriteTrigger(agent: Agent, requestId: string, productionOwner?: string, sameActorAs?: string) {

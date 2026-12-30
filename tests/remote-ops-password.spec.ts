@@ -133,7 +133,7 @@ it('runs one exact SSH command on the selected development or test host, with th
   apply({ get: (name: string) => name === 'orchestrator' ? { allowsWorkerWrite: (agent: unknown) => agent === worker } : undefined,
     on: () => () => {}, effect: (start: () => typeof dispose) => { dispose = start() },
     tools: { register: (tool: ToolDefinition) => { tools.set(tool.name, tool); return () => tools.delete(tool.name) } },
-  } as never, Config({ stateDir: directory, nonProductionSshCommands: true }))
+  } as never, Config({ stateDir: directory, nonProductionSshCommands: true, productionSshQueries: true }))
   try {
     const agent = { id: 'ordinary', session: { header: {} } }
     const call = (name: string, args: object, caller = agent) => tools.get(name)!.execute(args, { agent: caller, signal: signal() } as never)
@@ -156,15 +156,83 @@ it('runs one exact SSH command on the selected development or test host, with th
     const destination = created.environments.find(item => item.name === 'green')!.id
     const moved = await store.transferRecord(first.environment, first.host, { revision: created.revision, destination, mode: 'move' })
     const next = { environment: destination, host: first.host, command: 'pwd' }
+    const query = 'remote_ops_resource_query'
+    assertObjectJsonSchema(tools.get(query)!.parameters)
     await expect(call(tool, { ...first, command })).rejects.toMatchObject({ code: 'resource_not_found' })
     await expect(call(tool, next, worker)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    expect(await call('remote_ops_inventory', {})).toMatchObject({ environments: expect.arrayContaining([
+      expect.objectContaining({ id: destination, servers: [expect.objectContaining({ canQuery: true, canExec: false })] }),
+    ]) })
+    await expect(call(query, { ...next, command: 'docker exec app sh -c \"ls\"' }, worker)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    await expect(call(query, { ...next, command: 'docker restart app' })).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    expect(dev.passwords).toHaveLength(1)
+    const read = await call(query, { ...next, command: 'docker exec app tail -n 10 /app/server.log | grep -F ready' }, worker)
+    expect(read).toMatchObject({ ok: true, readOnly: true, stdout: 'inside\n', host: first.host, environment: destination })
+    expect(JSON.stringify(read)).not.toContain(secret)
     const unmarked = await store.updateEnvironment(destination, { revision: moved.revision, name: '2.0 生产环境', production: false })
+    await expect(call(query, next)).rejects.toMatchObject({ code: 'resource_not_allowed' })
     expect(await call(tool, { ...next, environment: '2.0 生产环境' }, worker)).toMatchObject({ ok: true, host: first.host })
     await store.updateEnvironment(destination, { revision: unmarked.revision, name: '开发', production: true })
     await expect(call(tool, next)).rejects.toMatchObject({ code: 'resource_not_allowed' })
-    expect(dev.commands).toEqual([command, 'pwd'])
+    expect(await call(query, { ...next, command: 'ls -la /app' })).toMatchObject({ ok: true, readOnly: true })
+    expect(dev.commands).toEqual([command, expect.stringMatching(/docker.*exec.*app.*tail.*server\.log.*\|.*grep.*ready/),
+      'pwd', expect.stringMatching(/ls.*-la.*\/app/)])
     expect(test.commands).toEqual([compose])
   } finally { await dispose() }
+})
+
+it('consumes a production SSH confirmation once even when calls race or the remote exits unsuccessfully', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-ssh-write-'))
+  const local = await sshServer({ code: 7 }), store = new ManagedStore(directory)
+  disposals.push(async () => { await store.close(); await rm(directory, { recursive: true, force: true }) })
+  const created = await store.createEnvironment({ revision: 0, name: 'blue', production: true })
+  const environment = created.environments[0]!.id
+  const saved = await store.createHost(environment, { revision: 1, name: 'app', host: local.host, port: local.port,
+    username: local.username, password: secret })
+  const host = saved.environments[0]!.hosts[0]!.id
+  await store.trustHost(environment, host, saved.revision, local.fingerprint)
+  const events: object[] = []
+  const agent = { id: 'owner', session: { header: {}, get seq() { return events.length },
+    isOwnSeq: () => true, eventAt: (i: number) => events[i] } }
+  const prompt = (text: string) => events.push({ type: 'turn/start' }, { type: 'user/message', data: {
+    id: `message-${events.length}`, source: { kind: 'user', rpcId: 'native' }, content: [{ type: 'text', text }] } })
+  let dispose!: () => Promise<void>, tool!: ToolDefinition
+  apply({ get: () => undefined, on: () => () => {}, effect: (start: () => typeof dispose) => { dispose = start() },
+    tools: { register: (definition: ToolDefinition) => {
+      if (definition.name === 'remote_ops_resource_ssh_write') tool = definition
+      return () => {}
+    } },
+  } as never, Config({ stateDir: directory, productionSshWrites: true }))
+  try {
+    assertObjectJsonSchema(tool.parameters)
+    const command = 'docker restart app'
+    const call = (args: object) => tool.execute({ environment, host, command, ...args }, { agent, signal: signal() } as never)
+    prompt('重启应用')
+    const first = await call({ mode: 'plan' }) as { planId: string; confirmation: string }
+    const plan = await call({ mode: 'plan' }) as typeof first
+    expect(local.passwords).toEqual([])
+    prompt(first.confirmation)
+    await expect(call({ mode: 'execute', planId: first.planId })).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    prompt(plan.confirmation)
+    const execute = () => call({ mode: 'execute', planId: plan.planId })
+    const results = await Promise.allSettled([execute(), execute()])
+    expect(results).toEqual(expect.arrayContaining([
+      expect.objectContaining({ status: 'fulfilled', value: expect.objectContaining({ exitCode: 7, readOnly: false, ok: false }) }),
+      expect.objectContaining({ status: 'rejected', reason: expect.objectContaining({ code: 'resource_not_allowed' }) }),
+    ]))
+    await expect(execute()).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    expect(local.commands).toEqual([command])
+    expect(local.passwords).toHaveLength(1)
+  } finally { await dispose() }
+})
+
+it('does not dispatch if production approval is withdrawn while authenticating', async () => {
+  const local = await sshServer()
+  await expect(runManagedSsh(local, 'docker restart app', signal(), limits, async () => {
+    expect(local.passwords).toHaveLength(1)
+    throw new Error('approval expired')
+  })).rejects.toThrow('approval expired')
+  expect(local.commands).toEqual([])
 })
 
 it('returns fixed authentication failure text without the secret or server protocol details', async () => {

@@ -24,9 +24,12 @@ const string = (v: unknown) => typeof v === 'string' ? v : ''
 
 export function remoteOperation(name: string, args: Record<string, unknown>): Operation | undefined {
   const resource = string(args.resource), environment = string(args.environment)
-  if (name === 'remote_ops_resource_exec') {
+  if (name === 'remote_ops_resource_ssh_write' && args.mode === 'execute') {
+    return { kind: 'ssh', write: true, target: key(name, string(args.host), string(args.command)) }
+  }
+  if (name === 'remote_ops_resource_exec' || name === 'remote_ops_resource_query') {
     const command = string(args.command)
-    return { kind: 'ssh', write: !simpleRead(command), target: key(name, string(args.host), command) }
+    return { kind: 'ssh', write: name === 'remote_ops_resource_exec' && !simpleRead(command), target: key(name, string(args.host), command) }
   }
   if (name === 'remote_ops_resource_sql') {
     if (args.mode !== 'read' && args.mode !== 'write' && args.mode !== 'preview') return

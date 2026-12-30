@@ -64,6 +64,11 @@ export const ResourceExecSchema = z.object({
   command: z.string().max(65_536).refine(value => value.trim().length > 0 && !value.includes('\0') && Buffer.byteLength(value) <= 65_536,
     'Provide a nonempty SSH command of up to 64 KiB without NUL characters.'),
 }).strict()
+export const ProductionSshSchema = ResourceExecSchema.extend({
+  mode: z.enum(['plan', 'execute']), planId: z.string().regex(/^S[0-9a-f]{12}$/u).optional(),
+  command: ResourceExecSchema.shape.command.refine(value => !/[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Cf}]/u.test(value),
+    'Use a visible command without terminal or direction controls.'),
+}).refine(value => (value.mode === 'execute') === (value.planId !== undefined), 'Only execution requires the confirmed plan ID.')
 const databaseSqlFields = { environment: clean(100), host: z.uuid(), resource: z.uuid(), database: DatabaseName.optional(),
   sql: z.string().trim().min(1).max(65_536) }
 const databaseMutationFields = { ...databaseSqlFields, expectedRows: z.number().int().min(0).max(1_000), verifySql: databaseSqlFields.sql.optional() }

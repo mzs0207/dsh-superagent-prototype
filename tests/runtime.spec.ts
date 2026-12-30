@@ -190,7 +190,8 @@ beforeEach(async () => {
       const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
         'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit',
         ...(remoteToolsInstalled ? ['remote_ops_inventory', 'remote_ops_inspect', 'remote_ops_resources', 'remote_ops_resource_check',
-          'remote_ops_resource_login', 'remote_ops_resource_read', 'remote_ops_resource_write', 'remote_ops_resource_sql', 'remote_ops_resource_exec'] : [])]
+          'remote_ops_resource_login', 'remote_ops_resource_read', 'remote_ops_resource_write', 'remote_ops_resource_sql', 'remote_ops_resource_exec',
+          'remote_ops_resource_query', 'remote_ops_resource_ssh_write'] : [])]
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
       agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
@@ -1620,7 +1621,7 @@ it('grants installed environment resource tools to active workers but not the ro
   const rules = restricts.get(sessionId) as { allow: string[] }[]
   expect(rules[0]!.allow).toEqual(expect.arrayContaining([
     'remote_ops_inventory', 'remote_ops_inspect', 'remote_ops_resources', 'remote_ops_resource_check', 'remote_ops_resource_login', 'remote_ops_resource_read',
-    'remote_ops_resource_write', 'remote_ops_resource_sql', 'remote_ops_resource_exec',
+    'remote_ops_resource_write', 'remote_ops_resource_sql', 'remote_ops_resource_exec', 'remote_ops_resource_query', 'remote_ops_resource_ssh_write',
   ]))
   const router = restricts.get(runtime.masterId) as { allow: string[] }[]
   expect(router[0]!.allow).not.toContain('remote_ops_inspect')
@@ -1630,6 +1631,8 @@ it('grants installed environment resource tools to active workers but not the ro
   expect(router[0]!.allow).not.toContain('remote_ops_resource_write')
   expect(router[0]!.allow).not.toContain('remote_ops_resource_sql')
   expect(router[0]!.allow).not.toContain('remote_ops_resource_exec')
+  expect(router[0]!.allow).not.toContain('remote_ops_resource_query')
+  expect(router[0]!.allow).not.toContain('remote_ops_resource_ssh_write')
   expect(guards.get(sessionId)!()).toBeUndefined()
   const worker = agents.get(sessionId)! as unknown as Agent
   expect(runtime.allowsWorkerWrite(worker)).toBe(true)
@@ -1718,6 +1721,57 @@ it.each([
   } finally { await dispose() }
   runtime.engine.stopTicket(ticket.id)
   expect(runtime.workerWriteSource(worker, id, MEMBER)).toBeUndefined()
+})
+
+it('delivers a production SSH plan only to the bound Feishu owner and requires an actual reply on the same thread', async () => {
+  const meta = { chat_type: 'p2p', type: 'im.message.receive_v1', message_type: 'text', mentions: [] }
+  const { ticket, sessionId } = await acceptedTicket(feishu('81', '重启生产应用', meta))
+  await runtime.idle()
+  const worker = agents.get(sessionId)! as unknown as Agent
+  const journal = Session.create(SessionId(sessionId))
+  Object.assign(worker, { session: journal })
+  const relay = (id: string, turn: number) => {
+    const message = [...worker.inbox.nextTurn, ...worker.inbox.nextStep].find(m => m.id === id)
+    expect(message).toBeDefined()
+    journal.append('turn/start', { turn })
+    journal.append('user/message', JSON.parse(JSON.stringify(message)), { surfaceOp: 'append' })
+  }
+  const sourceId = runtime.sessions.promptedId(`assignment:${ticket.id}`)
+  relay(sourceId, 1)
+  const stateDir = join(directory, 'prod-ssh'), store = new ManagedStore(stateDir)
+  const created = await store.createEnvironment({ revision: 0, name: 'blue', production: true })
+  const environment = created.environments[0]!.id
+  const added = await store.createHost(environment, { revision: 1, host: 'fixture.invalid', name: 'api', username: 'ops', password: 'fixture' })
+  const host = added.environments[0]!.hosts[0]!.id
+  await store.trustHost(environment, host, added.revision, `SHA256:${'A'.repeat(43)}`)
+  const ssh = vi.spyOn(managedSsh, 'runManagedSsh').mockRejectedValue(new RemoteManagementError(400, 'ssh_connect_failed', 'fixture'))
+  let execute!: (args: unknown, execution: unknown) => Promise<unknown>, dispose!: () => Promise<void>
+  remoteApply({ get: (name: string) => name === 'orchestrator' ? runtime : undefined,
+    on: () => () => {}, effect: (start: () => () => Promise<void>) => { dispose = start() },
+    tools: { register: (tool: { name: string; execute: typeof execute }) => {
+      if (tool.name === 'remote_ops_resource_ssh_write') execute = tool.execute
+      return () => {}
+    } } } as never, RemoteConfig({ stateDir, productionSshWrites: true, productionSqlFeishuOwner: MEMBER }))
+  try {
+    const command = 'docker restart api'
+    const call = (args: object) => execute({ host, environment, command, ...args }, { agent: worker, signal: AbortSignal.timeout(5000) })
+    const plan = await call({ mode: 'plan' }) as { planId: string; confirmation: string }
+    await runtime.sendReplies()
+    expect(vi.mocked(Commands.prototype.lark).mock.calls.map(([a]) => a)).toContainEqual(expect.arrayContaining([
+      '--reply-in-thread', '--message-id', 'om_81', expect.stringContaining(command), expect.stringContaining(plan.confirmation),
+    ]))
+    const args = { mode: 'execute', planId: plan.planId }
+    await expect(call(args)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    expect(ssh).not.toHaveBeenCalled()
+    const reply = feishu('82', plan.confirmation, { ...meta, root_id: 'om_81' })
+    await receive(reply)
+    const input = runtime.store.tickets.get(ticket.id)!.inputs.find(item => item.kind === 'trigger' && item.triggerId === reply.id)!
+    journal.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    relay(runtime.sessions.promptedId(input.id), 2)
+    await expect(call(args)).rejects.toMatchObject({ code: 'ssh_connect_failed' })
+    await expect(call(args)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    expect(ssh).toHaveBeenCalledTimes(1)
+  } finally { ssh.mockRestore(); await dispose(); await store.close() }
 })
 
 it('gives an explicit ticket\'s worker a prompt without the limits of an inferred Mandate', async () => {

@@ -3,8 +3,9 @@ import { randomUUID } from 'node:crypto'
 import { ManagedStore } from './managed-store.ts'
 import { InventorySchema, normalizeName, type Inventory } from './inventory.ts'
 import { diagnosticCommand, InspectSchema, planInspection } from './commands.ts'
-import { RemoteOps, type ProcessLimits, type ProcessResult } from './runner.ts'
-import { probeHostKey, runManagedSsh, withManagedSshForward, type SshConnection, type ProbeAddress } from './managed-ssh.ts'
+import { productionQuery } from './query.ts'
+import { RemoteOps, type ProcessLimits } from './runner.ts'
+import { probeHostKey, runManagedSsh, withManagedSshForward, type ProbeAddress } from './managed-ssh.ts'
 import type { WebsiteSystem } from './api.ts'
 import { checkResource, isWebsiteApiPath, isWebsiteReadPath, openWebsite, type WebsiteConnection, type WebsiteReadResult,
   type WebsiteWriteResult } from './resource-checks.ts'
@@ -17,7 +18,7 @@ import { assertDatabaseStatement, executeTunneledSql } from './database-sql.ts'
 
 interface ManagedSshTransport {
   probe(address: ProbeAddress, signal: AbortSignal, limits: ProcessLimits): Promise<string>
-  run(connection: SshConnection, command: string | undefined, signal: AbortSignal, limits: ProcessLimits): Promise<ProcessResult>
+  run: typeof runManagedSsh
 }
 interface Challenge { environment: string; host: string; address: string; port: number; revision: number; fingerprint: string; expires: number }
 const LIMITS = { timeoutMs: 30000, maxOutputBytes: 65536 }
@@ -165,35 +166,56 @@ export class ManagedRemoteOps {
     return { ok: result.ok, message: result.ok ? 'SSH authentication succeeded; no remote command was executed'
       : result.error ?? 'SSH connection test failed', durationMs: result.durationMs }
   }
-  async inventory(commandsEnabled = false) {
+  async inventory({ nonProductionSshCommands = false, productionSshQueries = false, productionSshWrites = false }:
+    { nonProductionSshCommands?: boolean; productionSshQueries?: boolean; productionSshWrites?: boolean } = {}) {
     const view = await this.store.view()
     return { configured: true, source: 'managed', readOnly: true, environments: view.environments.map(environment => ({
       id: environment.id, label: environment.name, aliases: environment.aliases, production: environment.production,
       ...(environment.shared && { shared: true }),
       servers: environment.hosts.map(host => ({ id: host.id, label: host.name, trusted: !!host.hostKeyFingerprint,
-        canExec: commandsEnabled && !!host.hostKeyFingerprint && allowsCommand(view, environment, host) })),
+        canExec: nonProductionSshCommands && !!host.hostKeyFingerprint && allowsCommand(view, environment, host),
+        canQuery: productionSshQueries && !!host.hostKeyFingerprint && environment.production,
+        canPlanWrite: productionSshWrites && !!host.hostKeyFingerprint && environment.production })),
     })) }
   }
-  async exec(input: unknown, signal: AbortSignal, liveWorker?: () => boolean) {
-    const request = ResourceExecSchema.parse(input)
-    const requireWorker = () => {
-      if (liveWorker && !liveWorker()) throw new RemoteManagementError(400, 'resource_not_allowed', 'SSH commands require an open Worker ticket.')
-    }
-    requireWorker()
+  async sshTarget(request: { environment: string; host: string }, production: boolean) {
     const view = await this.store.view()
     const environment = selectEnvironment(view, request.environment)
     const target = environment.hosts.find(host => host.id === request.host)
     if (!target) throw new RemoteManagementError(404, 'resource_not_found', 'Select a saved SSH host in the specified environment.')
-    if (!allowsCommand(view, environment, target)) {
-      throw new RemoteManagementError(400, 'resource_not_allowed', 'SSH commands are not enabled for this host. Use remote_ops_inspect for diagnostics.')
+    if (production ? !environment.production : !allowsCommand(view, environment, target)) {
+      throw new RemoteManagementError(400, 'resource_not_allowed', 'This SSH operation is not enabled for the host. Check remote_ops_inventory.')
     }
-    const fingerprint = requireTrustedFingerprint(target)
+    return { environmentId: environment.id, environment: environment.name, host: target.name, hostId: target.id,
+      revision: view.revision, fingerprint: requireTrustedFingerprint(target) }
+  }
+
+  async exec(input: unknown, signal: AbortSignal, mode: 'exec' | 'query' | { environmentId: string; revision: number; confirm: () => void },
+    liveWorker?: () => boolean) {
+    const request = ResourceExecSchema.parse(input)
+    const requireAccess = () => {
+      if (liveWorker && !liveWorker()) throw new RemoteManagementError(400, 'resource_not_allowed', 'SSH commands require an open Worker ticket.')
+      if (typeof mode === 'object') mode.confirm()
+    }
+    requireAccess()
+    const readOnly = mode === 'query'
+    const command = readOnly ? productionQuery(request.command) : request.command
+    const route = await this.sshTarget(request, mode !== 'exec')
+    if (typeof mode === 'object' && (route.revision !== mode.revision || route.environmentId !== mode.environmentId)) {
+      throw new RemoteManagementError(409, 'remote/conflict', 'SSH target changed; prepare a new plan.')
+    }
     return this.runner.withSlot(this.signal(signal), async active => {
-      const { host, revision: _, ...secret } = await this.store.credentials(environment.id, target.id, view.revision)
-      requireWorker()
-      const result = await this.ssh.run({ host: host.host, port: host.port, username: host.username, ...secret, fingerprint },
-        request.command, active, LIMITS)
-      return { environment: environment.id, host: host.id, readOnly: false, ...result }
+      const { host, revision: _, ...secret } = await this.store.credentials(route.environmentId, route.hostId, route.revision)
+      requireAccess()
+      const result = await this.ssh.run({ host: host.host, port: host.port, username: host.username, ...secret, fingerprint: route.fingerprint },
+        command, active, LIMITS, async () => {
+          // Authentication can outlive a confirmation, an open ticket, or a production cutover.
+          if ((await this.store.view()).revision !== route.revision) {
+            throw new RemoteManagementError(409, 'remote/conflict', 'Environment resources changed; the SSH command was not sent.')
+          }
+          requireAccess()
+        })
+      return { environment: route.environmentId, host: host.id, readOnly, ...result }
     })
   }
   async findResources(input: unknown) {

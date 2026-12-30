@@ -450,6 +450,7 @@ The independent remote-ops tool plugin preserves legacy inventoryFile/OpenSSH mo
 | `src/remote-ops/index.ts` | Independent DSH plugin: locks the managed vault, registers its management page, diagnostics and scoped resource tools, drains work before releasing the lock |
 | `src/remote-ops/inventory.ts` | Bounded, dynamically read JSON environment/server inventory; strict schemas, normalized exact selectors and credential-free discovery |
 | `src/remote-ops/commands.ts` | All-target preflight, fixed read-only Docker/Linux commands, shell-data quoting and hardened noninteractive OpenSSH argv |
+| `src/remote-ops/query.ts` | Production SSH query grammar, per-stage argument validation and literal pipeline construction |
 | `src/remote-ops/runner.ts` | Bounded stdout/stderr, timeout/cancellation/process-group cleanup, shared connection slots for tests/probes/diagnostics, managed transport adapter and per-server evidence without workspace switching |
 | `src/remote-ops/managed-types.ts` | Strict public UI write schemas, password-free environment/host DTOs and non-sensitive errors; browser consumers import types only |
 | `src/remote-ops/managed-store.ts` | Private AES-256-GCM vault: UUID AAD, owner/permission checks, revision-checked record transfers, atomic snapshots, credential-free views and drain-on-close |
@@ -463,7 +464,7 @@ The independent remote-ops tool plugin preserves legacy inventoryFile/OpenSSH mo
 | `src/remote-ops/api.ts`, `http.ts` | Independent `/environment-resources` page and credential-safe management API on the local DSH web server |
 | `src/remote-ops/client.tsx`, `page.tsx`, `theme.css` | Shared bilingual settings and standalone UI: connection and catalog CRUD, record transfers, import/export, Git summaries, ephemeral credentials and SSH trust |
 
-The Source entries under `src/sources` are built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./gitlab-watch`, `./zentao-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts them alongside the main plugin, with Feishu disabled. The independent `./remote-ops` entry registers before managed Sessions compute their inherited tool allowlist. An empty `inventoryFile` selects the managed vault. When `nonProductionSshCommands` is enabled, inventory and execution both check the current production flag.
+The Source entries under `src/sources` are built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./gitlab-watch`, `./zentao-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts them alongside the main plugin, with Feishu disabled. The independent `./remote-ops` entry registers before managed Sessions compute their inherited tool allowlist. An empty `inventoryFile` selects the managed vault. The current production flag separates non-production shell access from production queries and owner-confirmed production SSH changes. A confirmation is valid for one exact command in the originating session and vault revision.
 
 ## Tests
 
@@ -506,6 +507,7 @@ The Source entries under `src/sources` are built by `tsdown.config.ts` and expor
 | `tests/remote-ops-runner.spec.ts` | Output bounds, timeout/cancellation/kill, shared concurrency, failure isolation, dynamic inventory, canonical tool schemas and plugin disposal; local fixture processes only |
 | `tests/remote-ops-store.spec.ts` | Vault file permissions, restart/decryption, no plaintext snapshots, CAS/uniqueness, pin invalidation, tamper/UUID replay/key loss and atomic failure recovery |
 | `tests/remote-ops-password.spec.ts` | Real password authentication against ephemeral loopback SSH fixtures, no-auth fingerprint probes, changed-key refusal before password, bounded output, timeout and cancellation |
+| `tests/remote-ops-query.spec.ts` | Linux query pipelines, literal quoting and refusal of writes, command substitutions and executable hooks |
 | `tests/remote-ops-http.spec.ts` | Same-origin remote CRUD, secret-free GET/errors, trust-token expiry/revision/single-use, managed tools, disconnect/disposal cancellation and vault drain-on-stop |
 | `tests/remote-ops-catalog.spec.ts` | Shared scope, stable cross-environment project links, referential integrity and atomic credential-free portability |
 | `tests/remote-ops-repository.spec.ts` | Real Git fixtures for full scans, commit-diff updates and reusable unchanged layers |

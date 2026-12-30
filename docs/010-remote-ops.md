@@ -94,15 +94,39 @@ OMS 限 `/api/oms/`、社区限 `/api/`（不含 OMS）、禅道限 `/api.php/v1
 
 ### 在指定环境执行 SSH 命令
 
-普通会话和工单仍有效的 Worker 可通过 `remote_ops_resource_exec` 在一台已信任的主机上执行命令，包括 `docker exec`、Compose 和宿主机脚本。**命令具有所存 SSH 账号的全部权限，可能修改数据、重启服务或读取秘密。** 命令和输出会进入会话历史，不要传入密码或输出完整环境变量。
+普通会话和工单仍有效的 Worker 可在一台已信任的主机上按权限执行命令。**命令使用所存 SSH 账号，文件、日志和进程参数可能含秘密，命令和输出会进入会话历史。** 仅查询必要内容，不把密码、令牌或私钥写进命令。先用 `remote_ops_inventory` 确认环境和服务器 UUID。
 
-默认关闭。先核对所有环境的**生产标记**，再在私有 profile 的 `dsh-superagent-remote-ops.config` 里设置 `nonProductionSshCommands: true`（见[示例](../examples/profile.cordis.patch.yml)）并重新加载插件。保持 `inventoryFile` 为空。此开关对全部托管环境生效，不按名称、别名或环境 ID 授权。
+先核对所有环境的**生产标记**。在私有 profile 的 `dsh-superagent-remote-ops.config` 里按需开启下表选项（[示例](../examples/profile.cordis.patch.yml)）并重新加载插件。三项默认关闭，互不授权。保持 `inventoryFile` 为空。
 
-- **勾选生产**：只保留固定 SSH 诊断。公用环境、与生产主机共用 SSH 地址端口或可信指纹的主机也不能执行任意命令。
-- **未勾选生产**：已信任主机可执行命令，即使环境名称含「生产」。新建环境默认未勾选。
+| 生产标记 | 设置为 `true` 的选项 | 服务器能力 | 工具 |
+| --- | --- | --- | --- |
+| 未勾选 | `nonProductionSshCommands` | `canExec` | `remote_ops_resource_exec`，非交互命令及脚本 |
+| 已勾选 | `productionSshQueries` | `canQuery` | `remote_ops_resource_query`，只读查询，无需确认 |
+| 已勾选 | `productionSshWrites` | `canPlanWrite` | `remote_ops_resource_ssh_write`，先制定计划，逐次确认 |
+
+- 公用环境不开放以上能力。与生产主机共用 SSH 地址端口或可信指纹的非生产记录不能执行任意命令。
+- 新建环境默认未勾选。环境名称含「生产」并不能代替勾选生产。
 - 保存标记或迁移主机后，下一次查询和执行即按最新台账判断，无需重启。仅改名不改变标记。变更不会中断已发出的远程命令。
 
-先在 `remote_ops_inventory` 找 `canExec: true` 的服务器，用 `remote_ops_inspect` 的 `containers` 查实际容器名。例如：
+#### 生产查询
+
+传 `environment`、`host` 和 `command`。例如 `ls -la /app`、`ps aux`、`df -h`、`du -sh /var/log`、`journalctl -u api -n 100`、`docker exec api-1 tail -n 100 /app/api.log | grep -i error`。容器名先用 `remote_ops_inspect` 的 `containers` 确认。
+
+- 文件与文本：`ls`、`stat`、`readlink`、`realpath`、`find` 的常用筛选和打印、`cat`、`head`、`tail`、`grep`、`cut`、`tr`、`wc`、校验和、只读排序、管道内的 `uniq`、`sed -n '1,20p'`。
+- 系统：`ps`、`pgrep`、`pidof`、`top -bn1`、`uptime`、`free`、`df`、`du`、`lsblk`、`lscpu`、`uname`、`ss -lntp`、`ip addr`、`systemctl status/show/is-active`、`journalctl` 等。
+- Docker：`ps`、`images`、`inspect`、`logs`、`stats`（单次）、`top`、`version`、`info`、`system df`、网络和卷的列表与详情。`docker exec 容器名 查询命令` 只允许直接运行同类查询，不允许额外 Docker 参数、嵌套 Docker 或 `sh -c`。
+- 单行，最多 16 段管道。空格、通配符和正则请用引号包成字面参数，如 `find /app -name '*.log'`；不展开变量或通配符。不允许重定向、命令串、替换、脚本或可写参数。不能确认只读时直接拒绝，不自动转为写入。
+- 主机需有 `/bin/bash` 和标准 Linux 工具。插件约束命令语法，不是远端沙箱；须信任主机和容器中的工具及运行环境，使用最小权限账号。
+
+#### 生产写入
+
+1. 所有者明确提出变更。使用 `mode: \"plan\"` 和目标 `environment`、`host`、完整 `command`。此时只查台账，不连接 SSH。核对返回的环境、主机名及 UUID、**完整命令**和过期时间，勿只看模型摘要。
+2. 同一 DSH 原生所有者会话单独回复 `执行 S0123456789ab`（示例，替换为当前计划号）。Worker 复用 `productionSqlFeishuOwner` 绑定账号，只接受有效明确工单、同一飞书私聊线程的实时纯文本。计划过长时在 DSH 工单会话查看全文和口令。群聊、转发、历史回补、移动入口、子代理或模型提供的确认均无效。
+3. 使用 `mode: \"execute\"`、原参数和 `planId`。计划只在当前会话保留 15 分钟，更换计划、台账变更或重启后失效。确认在尝试连接前消耗，连接失败也须重新准备。**一次确认授权整条命令，包括其中的多个步骤，不自动回滚**。中断或失败可能已部分执行，应先只读核对，不自动重放。生产 SQL 的 `P…` 计划与 SSH 的 `S…` 不能互用。
+
+#### 非生产命令
+
+用 `remote_ops_resource_exec` 在 `canExec: true` 的主机上执行，例如：
 
 ```json
 {
@@ -124,7 +148,7 @@ OMS 限 `/api/oms/`、社区限 `/api/`（不含 OMS）、禅道限 `/api.php/v1
 
 - 一个环境可登记多台 Linux 主机，支持自定义名称和中文别名。
 - 同一对话按环境逐台采集，返回每台服务器的目标、退出码、输出、耗时、超时和截断状态，不修改当前工作目录/远程工作区。
-- `remote_ops_inspect` 仅允许固定只读动作；`file_sha256` 使用受限 `docker exec` 计算容器文件指纹。其他 SSH 命令使用单独授权的 `remote_ops_resource_exec`。PostgreSQL 工具单独使用绑定台账数据库的临时 SSH 通道，不提供通用端口转发或 Shell。
+- `remote_ops_inspect` 仅允许固定只读动作；`file_sha256` 使用受限 `docker exec` 计算容器文件指纹。其他 SSH 操作见上方查询、写入和非生产命令的独立授权。PostgreSQL 工具使用绑定台账数据库的临时 SSH 通道，不提供通用端口转发或 Shell。
 - 当前已安装的第三方 [dsh-remote](https://github.com/flymysql/dsh-remote) 仍负责交互式 SSH、密码登录、终端和远程工作区。本插件不读取其机器注册文件或密码，不依赖内部连接池，也不会自动导入旧 skill 中的真实服务器地址。
 - UI 管理的主机使用加密保存的密码或私钥；可选旧台账使用本机 OpenSSH 身份：密钥、ssh-agent、`~/.ssh/config`、ProxyJump、Kerberos 等。仅保存在 dsh-remote 中的凭据不会自动复用；需要 OTP 或交互式终端时继续使用原插件。
 

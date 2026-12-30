@@ -62,12 +62,13 @@ function addressedRequest(agent: Agent, message: UserMessage) {
 }
 
 const INSPECTIONS = new Set(['read', 'grep', 'glob', 'web_fetch', 'web_search', 'job_output', 'todo_write', 'list_subagent_models',
-  'remote_ops_inventory', 'remote_ops_resources', 'remote_ops_inspect', 'remote_ops_resource_read'])
+  'remote_ops_inventory', 'remote_ops_resources', 'remote_ops_inspect', 'remote_ops_resource_read', 'remote_ops_resource_query'])
 
 function operation({ name, arguments: args }: ToolExecution, checkDelivery: boolean) {
   if (INSPECTIONS.has(name)) return 'read'
   if (name === 'remote_ops_resource_write') return 'remote-write'
   if (!args || typeof args !== 'object') return
+  if (name === 'remote_ops_resource_ssh_write' && 'mode' in args && args.mode === 'execute') return 'remote-write'
   if (name === 'remote_ops_resource_exec' && 'command' in args && typeof args.command === 'string') {
     return simpleRead(args.command) ? 'read' : 'remote-write'
   }

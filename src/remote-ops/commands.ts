@@ -6,7 +6,7 @@ const SelectorSchema = z.string().min(1).max(200)
   .refine(value => !/[\u0000-\u001f\u007f-\u009f]/u.test(value), 'Control characters are not allowed')
   .refine(value => value.trim().length > 0, 'A nonempty selector is required')
   .transform(value => value.trim())
-const ContainerSchema = z.string().min(1).max(200).regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/u)
+export const ContainerSchema = z.string().min(1).max(200).regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/u)
 const FilePathSchema = z.string().min(2).max(4096).refine(value =>
   value.startsWith('/') && !value.endsWith('/') && !/[\u0000-\u001f\u007f-\u009f]/u.test(value),
   'Use an absolute path to a file inside the container')
@@ -69,7 +69,7 @@ export function planInspection(inventory: Inventory, request: InspectRequest): I
 function quote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`
 }
-const command = (args: string[]) => args.map(quote).join(' ')
+export const command = (args: string[]) => args.map(quote).join(' ')
 
 function docker(server: Server): string[] {
   return server.sudo ? ['sudo', '-n', 'docker'] : ['docker']

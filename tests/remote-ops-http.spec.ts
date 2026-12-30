@@ -399,7 +399,7 @@ function requestEvent(text: string): WriteEvent {
 function toolHost(stateDir: string, orchestrator: {
   masterId: string
   allowsWorkerWrite(agent: unknown): boolean
-}, options: { productionSql?: boolean; nonProductionSshCommands?: boolean } = {}) {
+}, options: { productionSql?: boolean; nonProductionSshCommands?: boolean; productionSshQueries?: boolean; productionSshWrites?: boolean; inventoryFile?: string } = {}) {
   type Agent = { id: string; session: { header: { parentSession?: string } } }
   const tools = new Map<string, (args: unknown, execution: unknown) => Promise<unknown>>()
   let dispose!: () => Promise<void>
@@ -423,6 +423,91 @@ it('keeps the production flag when an environment is renamed without an explicit
   expect(renamed.body.environments[0]).toMatchObject({ id: environment, name: 'green', production: true })
   const unmarked = await h.call('PUT', path, { revision: renamed.body.revision, name: 'green', production: false })
   expect(unmarked.body.environments[0]).toMatchObject({ id: environment, production: false })
+})
+
+it('isolates production queries from unrestricted SSH, shared hosts, other sessions and legacy inventories', async () => {
+  const h = await host(), { environment, id } = await h.create()
+  const directory = join(h.dir, 'remote-ops')
+  const orchestrator = { masterId: 'router', allowsWorkerWrite: () => false }
+  const ordinary = websiteAgent('ordinary')
+  for (const options of [{ nonProductionSshCommands: true }, { productionSshQueries: true, inventoryFile: '/inventory.json' }]) {
+    const disabled = toolHost(directory, orchestrator, options)
+    try { expect(disabled.tools.has('remote_ops_resource_query')).toBe(false) } finally { await disabled.dispose() }
+  }
+  const tools = toolHost(directory, orchestrator, { productionSshQueries: true })
+  const request = { environment: 'dev2', host: id, command: 'ps aux' }
+  try {
+    expect(tools.tools.has('remote_ops_resource_exec')).toBe(false)
+    expect(tools.tools.has('remote_ops_resource_ssh_write')).toBe(false)
+    await expect(tools.run('query', request, ordinary)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    const prod = await h.remote.store.updateEnvironment(environment, { revision: 2, name: 'blue', aliases: ['dev2'], production: true })
+    await expect(tools.run('query', request, ordinary)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    await expect(tools.run('query', request, websiteAgent('worker-ended'))).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    await expect(tools.run('query', request, ordinary, {})).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    await expect(tools.run('query', request, websiteAgent('router'))).rejects.toThrow('not the router or a subagent')
+    await expect(tools.run('query', request, { id: 'child', session: { header: { parentSession: ordinary.id } } })).rejects.toThrow('subagent')
+    await expect(tools.run('query', { ...request, readOnly: false }, ordinary)).rejects.toMatchObject({ name: 'ZodError' })
+    const trusted = await h.remote.store.trustHost(environment, id, prod.revision, fingerprint)
+    const copy = await h.remote.store.transferRecord(environment, id,
+      { revision: trusted.revision, destination: SHARED_ENVIRONMENT, mode: 'copy' })
+    const host = copy.environments.find(env => env.shared)!.hosts[0]!.id
+    await expect(tools.run('query', { ...request, host }, ordinary)).rejects.toMatchObject({ code: 'resource_not_found' })
+    await expect(tools.run('query', { ...request, host, environment: SHARED_ENVIRONMENT }, ordinary))
+      .rejects.toMatchObject({ code: 'resource_not_allowed' })
+  } finally { await tools.dispose() }
+})
+
+it('binds production SSH approval to the original owner, exact command, session, current revision and deadline', async () => {
+  const h = await host(), { environment, id } = await h.create()
+  const agent = websiteAgent('native-ssh')
+  const prompt = (source: object, ...blocks: string[]) => {
+    agent.events.push({ type: 'turn/end' }, { type: 'turn/start' }, { type: 'user/message', time: Date.now(), data: {
+      id: `request-${agent.events.length}`, source: { kind: 'user', ...source }, content: blocks.map(text => ({ type: 'text', text })) } })
+  }
+  const owner = { rpcId: 'native-owner' }, denied = { code: 'resource_not_allowed' }
+  const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router', allowsWorkerWrite: () => true }, { productionSshWrites: true })
+  const request = { environment: 'blue', host: id, command: 'docker restart api', mode: 'plan' }
+  const call = (args: object) => tools.run('ssh_write', args, agent)
+  try {
+    prompt(owner, '重启应用')
+    await expect(call({ ...request, environment })).rejects.toMatchObject(denied)
+    const marked = await h.remote.store.updateEnvironment(environment, { revision: 2, name: 'blue', production: true })
+    await expect(call(request)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    const trusted = await h.remote.store.trustHost(environment, id, marked.revision, fingerprint)
+    await expect(tools.run('ssh_write', request, agent, {})).rejects.toMatchObject(denied)
+    await expect(tools.run('ssh_write', request, websiteAgent('worker-no-binding'))).rejects.toMatchObject(denied)
+    prompt({ rpcId: 'mobile:paired' }, '重启应用')
+    await expect(call(request)).rejects.toMatchObject(denied)
+    prompt(owner, '重启应用')
+    const plan = await call(request) as { planId: string; confirmation: string }
+    expect(plan).toMatchObject({ planId: expect.stringMatching(/^S[0-9a-f]{12}$/), confirmation: `执行 ${plan.planId}`,
+      environment: 'blue', hostId: id, command: request.command, connected: false })
+    expect(JSON.stringify(plan)).not.toContain(secret)
+    const run = { ...request, mode: 'execute', planId: plan.planId }
+    await expect(call(run)).rejects.toMatchObject(denied)
+    for (const source of [{ rpcId: 'mobile' }, { rpcId: 'mobile-prompt-old' }, { rpcId: 'superagent-mobile:test' },
+      { ...owner, principal: { kind: 'guest' } }, { kind: 'retry', rpcId: 'internal' }]) {
+      prompt(source, plan.confirmation)
+      await expect(call(run)).rejects.toMatchObject(denied)
+    }
+    for (const blocks of [['同意'], [`引用：${plan.confirmation}`], [plan.confirmation, '取消'], [`提交 ${plan.planId}`]]) {
+      prompt(owner, ...blocks)
+      await expect(call(run)).rejects.toMatchObject(denied)
+    }
+    prompt(owner, plan.confirmation)
+    await expect(call(request)).rejects.toMatchObject(denied)
+    await expect(tools.run('ssh_write', run, websiteAgent('other'))).rejects.toMatchObject(denied)
+    for (const changed of [{ host: SHARED_ENVIRONMENT }, { environment }, { command: 'docker restart other' },
+      { planId: 'S000000000000' }]) await expect(call({ ...run, ...changed })).rejects.toMatchObject(denied)
+    await h.remote.store.updateEnvironment(environment, { revision: trusted.revision, name: 'blue', production: true, aliases: ['prod'] })
+    await expect(call(run)).rejects.toMatchObject({ code: 'remote/conflict' })
+    await h.remote.store.updateEnvironment(environment, { revision: trusted.revision + 1, name: 'blue', production: true })
+    prompt(owner, '重新安排')
+    const next = await call(request) as typeof plan
+    prompt(owner, next.confirmation)
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(Date.now() + 15 * 60_000)
+    await expect(call({ ...run, planId: next.planId })).rejects.toMatchObject(denied)
+  } finally { vi.useRealTimers(); await tools.dispose() }
 })
 
 it('keeps shell access opt-in and scoped to the resolved environment, trusted host and live agent', async () => {
