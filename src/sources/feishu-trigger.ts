@@ -4,6 +4,12 @@ import { key, type ChannelRef, type Trigger } from '../core/index.ts'
 import type { FeishuMessage, FeishuRef } from './feishu-read.ts'
 
 export const SOURCE = 'feishu'
+/** A display projection, never proof of identity, delivery, validity or consent. */
+export function confirmationPreview(text: string, allowShort: boolean): string | undefined {
+  const match = /^(?:((?:执行|预演|提交)\s+[SPW][0-9a-f]{12})\s+)?[0-9]{6}$/u.exec(text.trim())
+  if (!match || (!match[1] && !allowShort)) return
+  return `${match[1] ? `${match[1]} ` : ''}[生产动态码已隐藏，仅由环境资源插件核验原计划，尚未验证]`
+}
 /** Constructs a Feishu reply channel address; records `direct` explicitly because both group and direct chat IDs start with `oc_`. */
 export const feishuChannel = (chatId: string, messageId: string, direct = false): ChannelRef =>
   ({ source: SOURCE, thread: `feishu:${chatId}`, address: { chatId, messageId, ...direct ? { direct: 'true' } : {} } })
@@ -56,7 +62,8 @@ export const feishuParent = (trigger: Trigger): string | undefined =>
 export function feishuRef(trigger: Trigger): FeishuRef | undefined {
   const meta = trigger.meta as { chatId?: string; messageId?: string }
   if (trigger.source !== SOURCE || !meta.chatId || !meta.messageId) return undefined
-  return { triggerId: trigger.id, chatId: meta.chatId, messageId: meta.messageId, at: trigger.at }
+  return { triggerId: trigger.id, chatId: meta.chatId, messageId: meta.messageId, at: trigger.at,
+    ...(trigger.meta.direct === true ? { direct: true } : {}) }
 }
 
 /** A message from the history API; a deleted message may have no body/content. */

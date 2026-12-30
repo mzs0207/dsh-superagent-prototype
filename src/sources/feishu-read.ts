@@ -3,12 +3,12 @@ import { z } from 'zod'
 import type { Trigger } from '../core/index.ts'
 import { validItems, type Commands } from '../infra/commands.ts'
 import { admissionImageKeys, readAdmissionImage } from './feishu-image.ts'
-import { feishuRef, feishuTime, HistoricalMessageSchema, HistoryPageSchema, historyText, withMentionNames, type HistoricalMessage }
+import { confirmationPreview, feishuRef, feishuTime, HistoricalMessageSchema, HistoryPageSchema, historyText, withMentionNames, type HistoricalMessage }
   from './feishu-trigger.ts'
 import type { ContextMessage, ThreadContext } from './kind.ts'
 
 /** Retained source message reference anchoring context reads; `at` is the timestamp around which `chatAround` queries. */
-export interface FeishuRef { triggerId: string; chatId: string; messageId: string; at?: string }
+export interface FeishuRef { triggerId: string; chatId: string; messageId: string; at?: string; direct?: boolean }
 const messageId = z.string().regex(/^om_[a-zA-Z0-9_-]+$/)
 const sourceSchema = z.object({
   message_id: messageId, chat_id: z.string(), root_id: messageId.optional(), parent_id: messageId.optional(),
@@ -98,16 +98,21 @@ export async function readFeishu(commands: Commands, ref: FeishuRef, resource: s
 function isoTime(value: string): string {
   try { return feishuTime(value) } catch { return value }
 }
-export function feishuView(message: FeishuMessage): ContextMessage {
+// The upstream history API still has the original reply even after its local copy was redacted.
+function visibleText(ref: FeishuRef, content: string, mentions: FeishuMessage['mentions']) {
+  const text = withMentionNames(content, mentions ?? [])
+  return ref.direct ? confirmationPreview(text, true) ?? text : text
+}
+function feishuView(ref: FeishuRef, message: FeishuMessage): ContextMessage {
   return { id: message.message_id, from: message.sender.name || message.sender.id, at: isoTime(message.create_time),
-    text: message.deleted ? '' : withMentionNames(message.content ?? '', message.mentions ?? []),
+    text: message.deleted ? '' : visibleText(ref, message.content ?? '', message.mentions),
     ...message.sender.sender_type !== 'user' ? { bot: true } : {}, ...message.deleted ? { deleted: true } : {},
     ...message.parent_id ? { reply_to: message.parent_id } : {}, ...message.message_app_link ? { url: message.message_app_link } : {} }
 }
 /** Formats a chat history API message for model inspection; the history API identifies senders by `open_id` only. */
-function historyView(message: HistoricalMessage): ContextMessage {
+function historyView(ref: FeishuRef, message: HistoricalMessage): ContextMessage {
   return { id: message.message_id, from: message.sender.id, at: isoTime(message.create_time),
-    text: message.deleted ? '' : withMentionNames(historyText(message), message.mentions ?? []),
+    text: message.deleted ? '' : visibleText(ref, historyText(message), message.mentions),
     ...message.sender.sender_type !== 'user' ? { bot: true } : {}, ...message.deleted ? { deleted: true } : {},
     ...message.parent_id ? { reply_to: message.parent_id } : {}, ...message.message_app_link ? { url: message.message_app_link } : {} }
 }
@@ -128,7 +133,7 @@ async function chatAround(commands: Commands, ref: FeishuRef, cursor: string | u
     : (await list({ start_time: String(Math.floor(time / 1000)), sort_type: 'ByCreateTimeAsc', page_size: after + 1 })).items
   const seen = new Set<string>()
   const messages = [...earlier.items.reverse(), ...later].filter(item => !seen.has(item.message_id) && seen.add(item.message_id))
-    .map(historyView)
+    .map(message => historyView(ref, message))
   const more = earlier.has_more && earlier.page_token && earlier.page_token !== cursor
   const next = more ? `feishu/${ref.triggerId}/around/${encodeURIComponent(earlier.page_token!)}` : null
   return { status: 'available', messages, next_resource: next }
@@ -142,8 +147,8 @@ export async function feishuRead(commands: Commands, ref: FeishuRef, resource: s
     return chatAround(commands, ref, request.cursor)
   }
   const result = await readFeishu(commands, ref, resource, pageSize)
-  if ('messages' in result) return { ...result, messages: result.messages.map(feishuView) }
-  return { status: result.status, message: result.message ? feishuView(result.message) : null }
+  if ('messages' in result) return { ...result, messages: result.messages.map(message => feishuView(ref, message)) }
+  return { status: result.status, message: result.message ? feishuView(ref, result.message) : null }
 }
 function sourceRef(trigger: Trigger): FeishuRef {
   const ref = feishuRef(trigger)

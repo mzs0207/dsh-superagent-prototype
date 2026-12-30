@@ -70,6 +70,17 @@ it('reads a topic page as messages a model reads: id, author, ISO time, text and
     messages: [{ id: 'om_reply', from: 'User', at: new Date('2026-09-11 12:00').toISOString(), text: message.content, reply_to: 'om_root',
       url: 'https://applink.feishu.cn/x' }, { id: 'om_bot', from: 'Bot', at: new Date('2026-09-11 12:00').toISOString(), text: message.content, bot: true }] })
 })
+it('redacts private confirmation replies when the model reopens the source thread', async () => {
+  vi.spyOn(commands, 'lark').mockResolvedValueOnce({ items: [source] }).mockResolvedValueOnce({
+    thread_id: 'omt_thread', has_more: false, messages: ['123456', '执行 Waaaaaaaaaaaa 234567', '查询订单 999999'].map((content, n) =>
+      ({ ...message, message_id: `om_reply${n}`, msg_type: 'text', content, parent_id: 'om_root' })),
+  })
+  const result = await feishuRead(commands, { ...event, direct: true }, 'feishu/source/thread', 20)
+  expect(JSON.stringify(result)).not.toMatch(/123456|234567/)
+  expect(result).toMatchObject({ messages: [{ text: expect.stringContaining('动态码') },
+    { text: expect.stringContaining('执行 Waaaaaaaaaaaa') }, { text: '查询订单 999999' }] })
+})
+
 it('reads the chat around a message by time: five before it, the message and five after, then earlier pages', async () => {
   const at = Date.parse('2026-09-11T12:00:00Z')
   const item = (n: number) => ({ message_id: `om_${n}`, chat_id: 'oc_chat', create_time: String(at + n * 1000), sender: { id: 'ou_user', sender_type: 'user' },

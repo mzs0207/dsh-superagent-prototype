@@ -6,13 +6,14 @@ import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { dirname } from 'node:path'
 import { z } from 'zod'
-import { key, liveTicket, type Ticket } from '../core/index.ts'
+import { key, liveTicket, runningAssignment, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
+import { installModelSignIn } from './model-signin.ts'
 import { initializeRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
@@ -27,7 +28,7 @@ export interface SessionsHost {
   readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
-  /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
+  /** The `models` health entry reports model-budget and sign-in waits. */
   readonly health: HealthEntry
   readonly masterId: string
   readonly lifetime: AbortSignal
@@ -102,6 +103,7 @@ export class Sessions {
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
+  private signInWaits = 0
   private readonly ctx: Context
   /** Registers ordered relays to the main Session and notices to their managed target Sessions. */
   constructor(private readonly host: SessionsHost) {
@@ -115,6 +117,12 @@ export class Sessions {
   install(): void {
     const ctx = this.ctx
     const { store } = this.host
+    installModelSignIn(ctx, this.host.lifetime, agent => {
+      if (agent.id === this.host.masterId) return !store.settings().paused
+      if (!ticketOfSession(agent.id)) return true
+      const ticket = this.ticketOf(agent)
+      return !!ticket && liveTicket(ticket) && !!runningAssignment(ticket) && !store.settings().paused
+    }, count => { this.signInWaits = count; this.updateModelHealth() })
     ctx.on('llm/stream', function (options, next) {
       if (options.purpose !== 'compaction' || !options.sessionId) return next()
       const ticketId = ticketOfSession(options.sessionId)
@@ -250,6 +258,10 @@ export class Sessions {
     return retry ? { model_retry: retry } : {}
   }
   private updateModelHealth(): void {
+    if (this.signInWaits) {
+      this.host.health.set({ state: 'error', detail: `${this.signInWaits} 个会话正在等待重新登录 Codex 订阅。凭据变动后仅重试当前模型请求。` })
+      return
+    }
     const retries = this.retryHealth.list()
     this.host.health.set(retries.length
       ? { state: 'error', detail: retries.slice(0, 5).map(item => `${item.sessionId}: ${item.provider} is over its model budget; retried ${item.attempts} times, waiting since ${item.since}; the model and retry policy are unchanged`).join('; ') + (retries.length > 5 ? `; ${retries.length - 5} more Sessions` : ''), at: retries.at(-1)!.lastAt }

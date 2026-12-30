@@ -173,7 +173,7 @@ function offerConfirmation(agent: Agent, ctx: Context, config: RemoteOpsConfig, 
     const notice = Buffer.byteLength(full) <= 8_000 && wordCount(full) <= IM_WORDS ? full
       : `请先到 DSH 工单会话核对完整计划。\n${confirmation}`
     const noticeId = plans.sql === plan ? `${plan.id}:after-preview` : plan.id
-    sentBefore = ctx.get('orchestrator')?.workerProductionNotice(agent, plan.sourceId, config.productionSqlFeishuOwner, noticeId, notice)
+    sentBefore = ctx.get('orchestrator')?.workerProductionNotice(agent, plan.sourceId, config.productionSqlFeishuOwner, noticeId, notice, plan.expires)
     if (!sentBefore) throw new HarnessError('Cannot send the confirmation to the bound owner’s private thread.', 'resource_not_allowed')
   }
   plans.shortcut = ambiguous ? undefined : { plan, action, since: agent.session.seq, at, sentBefore }
@@ -331,8 +331,6 @@ function authorizeDatabase(agent: Agent, ctx: Context, worker: boolean, config: 
       const current = plan && productionRequest(agent, ctx, worker, config, plan.sourceId)
       if (!current || !plan || plan.id !== request.planId || Date.now() >= plan.expires || current.seq <= plan.sourceSeq
         || current.id === plan.sourceId || (admittedSeq !== undefined && current.seq !== admittedSeq)) return false
-      const code = confirmationCode(agent, ctx, plans, plan, current, request.mode === 'write' ? '提交' : '预演')
-      if (!code) return false
       const staged = plan.request
       if (plan.environmentId !== target.environment.id || staged.host !== request.host || staged.resource !== request.resource
         || staged.database !== request.database || staged.sql !== request.sql
@@ -343,6 +341,8 @@ function authorizeDatabase(agent: Agent, ctx: Context, worker: boolean, config: 
       requireSafeDatabaseContinuation(agent.session, target)
       if (admittedPlan) return admittedPlan === plan
       if (plan.checking || plan.used === request.mode || plan.used === 'write') return false
+      const code = confirmationCode(agent, ctx, plans, plan, current, request.mode === 'write' ? '提交' : '预演')
+      if (!code) return false
       plan.checking = true
       try { await consumeCode(inventory, plans, plan, current, code) }
       finally { plan.checking = false }

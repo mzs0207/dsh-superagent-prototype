@@ -42,6 +42,7 @@ import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
+import { confirmationPreview } from '../sources/feishu-trigger.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
 import { Settings } from './settings.ts'
@@ -84,6 +85,8 @@ export class Runtime extends Service implements SourceHost {
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
   readonly masterId: string
   private readonly sourceLinks = new TextCache(200_000)
+  private readonly productionThreads = new Map<string, number>()
+  private readonly privateReplies = new Map<string, string>()
   private readonly stopped = new AbortController()
   private readonly disposers: (() => void | Promise<void>)[] = []
   private detachSupervisor?: () => Promise<void>
@@ -189,7 +192,7 @@ export class Runtime extends Service implements SourceHost {
       const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
       const passes = this.passes = new Passes({ engine: {
         receive: trigger => receiveZentaoFollowup({ store, sources, engine, outbox,
-          appId: setup.configured() ? setup.deployment.feishu?.appId : undefined }, trigger) ?? engine.receive(trigger), evaluateDue },
+          appId: setup.configured() ? setup.deployment.feishu?.appId : undefined }, trigger) ?? this.receiveTrigger(trigger), evaluateDue },
         effects, health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
@@ -234,6 +237,20 @@ export class Runtime extends Service implements SourceHost {
     return ticketEnvironment({ deployment, sources, settings: this.store.settings(), ticket, ...trigger ? { trigger } : {} })
   }
   checkSetup(): void { this.setup.check() }
+  /** Keep the original only for the live authorization check, never in a ticket, relay or replayed input. */
+  private receiveTrigger(trigger: Trigger): ReceiveResult {
+    if (trigger.source !== 'feishu' || !trigger.human || trigger.meta.direct !== true) return this.engine.receive(trigger)
+    const until = this.productionThreads.get(key(trigger.actor.id, trigger.threads[0]!.id))
+    const text = confirmationPreview(trigger.text, until !== undefined && until > Date.now())
+    if (!text) return this.engine.receive(trigger)
+    const result = this.engine.receive({ ...trigger, text, meta: { ...trigger.meta, productionConfirmation: true } })
+    if (result === 'stored' && trigger.meta.livePlainText === true && until !== undefined && until > Date.now()) {
+      const { id } = trigger
+      this.privateReplies.set(id, trigger.text)
+      setTimeout(() => this.privateReplies.delete(id), 30_000).unref()
+    }
+    return result
+  }
   receive(trigger: Trigger): ReceiveResult { return this.passes.receive(trigger) }
   idle(): Promise<void> { return this.passes.idle() }
   pump(): Promise<void> { return this.passes.pump() }
@@ -262,6 +279,11 @@ export class Runtime extends Service implements SourceHost {
     if (!result) return undefined
     const { trigger } = result
     const receivedAt = Date.parse(trigger.at)
+    if (trigger.meta.productionConfirmation === true) {
+      if (!productionOwner || !sameActorAs) return
+      // After verification the transport still checks the message identity, not the code.
+      return { text: this.privateReplies.get(trigger.id) ?? '', receivedAt }
+    }
     if (productionOwner) return { text: trigger.text, receivedAt }
     // The Feishu adapter records this prefix only for a real leading mention of our bot.
     const prefix = trigger.source === 'feishu' ? trigger.meta.leadingBotMention : undefined
@@ -269,7 +291,7 @@ export class Runtime extends Service implements SourceHost {
     return { text: typeof prefix === 'string' && text.startsWith(prefix) ? text.slice(prefix.length).trimStart() : text, receivedAt }
   }
   /** Deliver the plugin-generated plan only to the bound owner's verified private thread. */
-  workerProductionNotice(agent: Agent, requestId: string, owner: string, planId: string, text: string): ((replyTime: number) => boolean) | undefined {
+  workerProductionNotice(agent: Agent, requestId: string, owner: string, planId: string, text: string, expires: number): ((replyTime: number) => boolean) | undefined {
     if (!owner) return
     const result = this.workerWriteTrigger(agent, requestId, owner)
     const channel = result?.trigger.channel
@@ -277,6 +299,10 @@ export class Runtime extends Service implements SourceHost {
     const kind = planId.startsWith('S') ? 'production-ssh-plan' : planId.startsWith('W') ? 'production-website-plan' : 'production-sql-plan'
     const id = key(kind, result.ticket.id, planId)
     this.outbox.send({ id, channel, ticketId: result.ticket.id, kind: 'notice', text })
+    // Scope short numeric replies to the verified private owner and thread, not every six-digit business ID.
+    const thread = key(owner, result.trigger.threads[0]!.id)
+    for (const [id, until] of this.productionThreads) if (until <= Date.now()) this.productionThreads.delete(id)
+    this.productionThreads.set(thread, Math.max(expires, this.productionThreads.get(thread) ?? 0))
     // Compare the original Feishu creation time with the send acknowledgement, not Worker delivery time.
     return replyTime => {
       const receipt = this.store.receipts.get(id)
@@ -417,6 +443,8 @@ export class Runtime extends Service implements SourceHost {
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
   private async shutdown(): Promise<void> {
     this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
+    this.privateReplies.clear()
+    this.productionThreads.clear()
     try {
       this.assessor.stop()
       const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]

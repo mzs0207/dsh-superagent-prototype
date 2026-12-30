@@ -85,8 +85,12 @@ const FOLLOWUP_NOTE = 'Its ticket\'s worker has it and decides; act only if the 
  */
 export function followupNotice(store: Store, sources: SourceRegistry, triggerId: string): Relay | undefined {
   const trigger = store.triggers.get(triggerId)
+  if (!trigger || (trigger.source === 'feishu' && trigger.meta.productionConfirmation === true)) return
+  const owners = followupOwners(trigger, store)
+  if (!owners.length) return
+  // Suppress only an exact acknowledgement. Questions, changes, stops and ambiguous fan-out still reach the router.
+  if (owners.length === 1 && /^(?:好[的]?|收到|可以|同意|确认(?:执行)?|(?:请)?继续(?:执行)?|ok(?:ay)?|yes|confirmed|proceed)[。.!！]?$/iu.test(trigger.text.trim())) return
   const disposition = store.triggers.disposition(triggerId)
-  if (!trigger || !followupOwners(trigger, store).length) return undefined
   const tickets = disposition!.fanout.flatMap(id => {
     const ticket = store.tickets.get(id)
     const context = disposition!.context?.includes(id) ? { context: true } : {}

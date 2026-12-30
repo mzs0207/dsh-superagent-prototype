@@ -1717,6 +1717,9 @@ it.each([
       expect(input).toMatchObject({ deliveredTo: expect.any(String) })
       const reply = [...worker.inbox.nextTurn, ...worker.inbox.nextStep].find(m => m.id === runtime.sessions.promptedId(input.id))
       expect(reply).toBeDefined()
+      expect(runtime.store.triggers.get(confirmation.id)?.text).not.toContain(confirmation.text)
+      expect(JSON.stringify(reply?.content)).not.toContain(confirmation.text)
+      expect(relays(runtime.masterId).some(message => message.trigger_id === confirmation.id)).toBe(false)
       journal.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
       vi.setSystemTime(sent + 2_000)
       journal.append('turn/start', { turn: 2 })
@@ -1820,6 +1823,17 @@ it.each(['code', 'full', 'undelivered', 'before-send', 'at-send', 'after-send', 
     await receive(reply)
     const input = runtime.store.tickets.get(ticket.id)!.inputs.find(item => item.kind === 'trigger' && item.triggerId === reply.id)!
     relay(runtime.sessions.promptedId(input.id))
+    const saved = runtime.store.triggers.get(reply.id)!
+    expect(saved.text).toContain('动态码')
+    expect(saved.text).not.toContain(code)
+    if (format === 'full') expect(saved.text).toContain(`执行 ${plan.planId}`)
+    expect(relays(runtime.masterId).some(message => message.trigger_id === reply.id)).toBe(false)
+    const read = await runTool(runtime.masterId, 'orchestrator_read', { resource: `trigger/${reply.id}` })
+    expect(read.text).toBe(saved.text)
+    const user = session.snapshotEvents().findLast(event => event.type === 'user/message')
+    expect(user?.type === 'user/message' && JSON.stringify(user.data.content)).toContain(saved.text)
+    // A duplicate transport event must not replace the code associated with the first delivery.
+    expect(runtime.receive({ ...reply, text: code === '123456' ? '654321' : '123456' })).toBe('duplicate')
     if (format === 'note-after') relay(await note(ticket.id))
     if (['undelivered', 'before-send', 'at-send', 'user-update', 'foreign-note', 'unknown-relay'].includes(format)) {
       await expect(execute()).rejects.toMatchObject({ code: 'website_write_not_authorized' })
@@ -1878,6 +1892,8 @@ it.each([2_000, 30_000])('uses the original Feishu time for SSH approval with %i
     vi.useFakeTimers({ toFake: ['Date'], now: sent })
     const reply = feishu('82', app.generate(), { ...meta, root_id: 'om_81', create_time: String(sent) })
     await receive(reply)
+    expect(runtime.store.triggers.get(reply.id)?.text).not.toContain(reply.text)
+    expect(relays(runtime.masterId).some(message => message.trigger_id === reply.id)).toBe(false)
     const input = runtime.store.tickets.get(ticket.id)!.inputs.find(item => item.kind === 'trigger' && item.triggerId === reply.id)!
     journal.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
     vi.setSystemTime(sent + delay)

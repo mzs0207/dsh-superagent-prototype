@@ -32,6 +32,30 @@ it('delivers a follow-up to the worker and tells the main Session with a card, w
   expect(h.runtime.store.triggers.disposition(message.id)).toEqual({ fanout: [ticket.id], at: expect.any(String) })
 })
 
+it('keeps ordinary six-digit references outside a production challenge readable', async () => {
+  h = await startRuntime()
+  const direct = { chat_type: 'p2p', mentions: [], type: 'im.message.receive_v1', message_type: 'text' }
+  const { sessionId } = await h.acceptedTicket(feishu('1', '查一笔订单', direct))
+  h.deliveries.mockClear()
+  h.runtime.receive(followup('2', '782134', direct))
+  await h.runtime.idle()
+  expect(h.relays(sessionId)).toMatchObject([{ text: '782134' }])
+  expect(notices(h)).toMatchObject([{ text: '782134' }])
+})
+
+it('does not expose an explicit private confirmation through a later reply preview', async () => {
+  h = await startRuntime()
+  const direct = { chat_type: 'p2p', mentions: [], type: 'im.message.receive_v1', message_type: 'text' }
+  const { sessionId } = await h.acceptedTicket(feishu('1', '检查运行环境', direct))
+  h.deliveries.mockClear()
+  h.runtime.receive(followup('2', '提交 Paaaaaaaaaaaa 647219', direct))
+  h.runtime.receive(followup('3', '停止执行', { ...direct, parent_id: 'om_2' }))
+  await h.runtime.idle()
+  expect(h.relays(sessionId).map(message => message.text)).toEqual([expect.stringContaining('提交 Paaaaaaaaaaaa'), '停止执行'])
+  expect(notices(h)).toMatchObject([{ text: '停止执行', replies_to: { preview: expect.stringContaining('动态码') } }])
+  expect(JSON.stringify(h.deliveries.mock.calls)).not.toContain('647219')
+})
+
 it('sends a person\'s message that reaches no ticket, such as only one a person stopped, to Eval as before', async () => {
   h = await startRuntime()
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
@@ -99,6 +123,41 @@ function modelCalls(host: Host) {
   master.steer.mockImplementation((message: unknown) => { seen.push(master.status); steer(message) })
   return () => seen.filter(status => status === 'idle').length + (seen.includes('running') ? 1 : 0)
 }
+
+it('delivers only unambiguous confirmations to the owning worker without waking the router', async () => {
+  h = await startRuntime()
+  const { sessionId, ticket } = await h.acceptedTicket(feishu('1', '@bot 检查配置'))
+  const main = h.agents.get(h.runtime.masterId)!
+  main.status = 'idle'
+  h.deliveries.mockClear()
+  const calls = modelCalls(h)
+  for (const [id, text] of ['继续', ' 好的。', '确认执行', 'OK!', '继续执行'].entries()) {
+    const message = followup(String(id + 2), text)
+    h.runtime.receive(message)
+    expect(h.runtime.receive(message)).toBe('duplicate')
+  }
+  await h.runtime.idle()
+  expect(calls()).toBe(0)
+  expect(h.relays(sessionId).map(message => message.text)).toEqual(['继续', ' 好的。', '确认执行', 'OK!', '继续执行'])
+  const changes = ['继续？', '确认停止', '好的，先暂停', '继续执行，改为测试环境', '执行失败了', 'stop']
+  for (const [id, text] of changes.entries()) h.runtime.receive(followup(String(id + 20), text))
+  await h.runtime.idle()
+  expect(notices(h).map(item => item.text)).toEqual(changes)
+  expect(await h.route({ kind: 'stop', ticket_id: ticket.id, trigger_id: notices(h).at(-1)!.trigger_id }))
+    .toMatchObject({ decision: 'stop' })
+})
+
+it('still evaluates a confirmation that its worker hands back', async () => {
+  h = await startRuntime()
+  const { sessionId } = await h.acceptedTicket(feishu('1', '@bot 检查配置'))
+  const message = followup('2', '确认')
+  h.deliveries.mockClear()
+  h.runtime.receive(message); await h.runtime.idle()
+  expect(notices(h)).toEqual([])
+  await h.runTool(sessionId, 'orchestrator_trigger_handback', { trigger_id: message.id, reason: 'Responding to a different request.' })
+  await h.runtime.pump(); await h.runtime.idle()
+  expect(h.candidates()).toEqual([message.id])
+})
 
 it('costs the main Session one model call for a burst of follow-ups while it works, and two while it idles', async () => {
   for (const busy of [true, false]) {
