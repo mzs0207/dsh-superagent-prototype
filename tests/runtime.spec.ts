@@ -1729,6 +1729,69 @@ it.each([
   expect(runtime.workerWriteSource(worker, id, MEMBER)).toBeUndefined()
 })
 
+it('delivers the production website plan to the bound Feishu thread and only sends the approved request once', async () => {
+  const meta = { chat_type: 'p2p', type: 'im.message.receive_v1', message_type: 'text', mentions: [] }
+  const { ticket, sessionId } = await acceptedTicket(feishu('91', '修改生产记录', meta))
+  await runtime.idle()
+  const worker = agents.get(sessionId)! as unknown as Agent
+  const session = Session.create(SessionId(sessionId))
+  Object.assign(worker, { session })
+  const relay = (id: string, turn: number) => {
+    const message = [...worker.inbox.nextTurn, ...worker.inbox.nextStep].find(m => m.id === id)
+    expect(message).toBeDefined()
+    session.append('turn/start', { turn })
+    session.append('user/message', JSON.parse(JSON.stringify(message)), { surfaceOp: 'append' })
+  }
+  relay(runtime.sessions.promptedId(`assignment:${ticket.id}`), 1)
+  const stateDir = join(directory, 'website'), store = new ManagedStore(stateDir)
+  const env = await store.createEnvironment({ revision: 0, name: 'blue', production: true })
+  const environment = env.environments[0]!.id, origin = 'https://fixture.invalid'
+  const view = await store.saveResource(environment, undefined, { revision: env.revision, type: 'website-account', name: 'Community',
+    system: 'community', origin, username: 'app@example.invalid', password: 'fixture-password', allowWorker: true })
+  const resource = view.environments[0]!.resources![0]!.id
+  const { app } = await bindAuthenticator(store)
+  const tools = new Map<string, (args: unknown, exec: unknown) => Promise<unknown>>()
+  let dispose!: () => Promise<void>
+  remoteApply({ get: (name: string) => name === 'orchestrator' ? runtime : undefined, on: () => () => {},
+    effect: (start: () => () => Promise<void>) => { dispose = start() },
+    tools: { register: (tool: { name: string; execute: (args: unknown, exec: unknown) => Promise<unknown> }) => {
+      tools.set(tool.name, tool.execute); return () => tools.delete(tool.name)
+    } } } as never, RemoteConfig({ stateDir, productionSqlFeishuOwner: MEMBER }))
+  const writes: string[] = []
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url === origin + '/api/auth/login') return Response.json({ user_id: 'user', access_token: 'private-session' })
+    if (url === origin + '/api/users/user-profiles') return Response.json({ id: 'user' })
+    writes.push(`${init.method} ${url}`)
+    return Response.json({ code: 0 })
+  })
+  try {
+    const call = (name: string, args: object) => tools.get('remote_ops_resource_' + name)!({ environment, resource, ...args },
+      { agent: worker, signal: AbortSignal.timeout(5000) })
+    expect(await call('login', { mode: 'api' })).toMatchObject({ ok: true })
+    const request = { method: 'DELETE', path: '/api/items/42?note=private-query', body: '{"note":"private-body"}' }
+    const plan = await call('write', { ...request, mode: 'plan' }) as { planId: string; confirmation: string }
+    await runtime.sendReplies()
+    const sent = vi.mocked(Commands.prototype.lark).mock.calls.map(([args]) => args)
+    expect(sent).toContainEqual(expect.arrayContaining(['--reply-in-thread', '--message-id', 'om_91',
+      expect.stringContaining('/api/items/42'), expect.stringContaining(plan.confirmation)]))
+    expect(JSON.stringify(sent)).not.toMatch(/fixture-password|private-session|private-query|private-body/)
+    const execute = () => call('write', { ...request, mode: 'execute', planId: plan.planId })
+    await expect(execute()).rejects.toMatchObject({ code: 'website_write_not_authorized' })
+    expect(writes).toEqual([])
+    const now = Math.ceil(Date.now() / 30_000) * 30_000 + 29_000
+    vi.useFakeTimers({ toFake: ['Date'], now })
+    const reply = feishu('92', `执行 ${plan.planId} ${app.generate()}`, { ...meta, root_id: 'om_91', create_time: String(now) })
+    await receive(reply)
+    const input = runtime.store.tickets.get(ticket.id)!.inputs.find(item => item.kind === 'trigger' && item.triggerId === reply.id)!
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    vi.setSystemTime(now + 2000)
+    relay(runtime.sessions.promptedId(input.id), 2)
+    await expect(execute()).resolves.toMatchObject({ ok: true, status: 200 })
+    await expect(execute()).rejects.toMatchObject({ code: 'website_write_not_authorized' })
+    expect(writes).toEqual([`DELETE ${origin}${request.path}`])
+  } finally { vi.useRealTimers(); vi.unstubAllGlobals(); await dispose(); await store.close() }
+})
+
 it.each([2_000, 30_000])('uses the original Feishu time for SSH approval with %i ms Worker delay', async delay => {
   const meta = { chat_type: 'p2p', type: 'im.message.receive_v1', message_type: 'text', mentions: [] }
   const { ticket, sessionId } = await acceptedTicket(feishu('81', '重启生产应用', meta))

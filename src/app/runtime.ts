@@ -268,7 +268,7 @@ export class Runtime extends Service implements SourceHost {
     const result = this.workerWriteTrigger(agent, requestId, owner)
     const channel = result?.trigger.channel
     if (!result || channel?.source !== 'feishu' || channel.address.direct !== 'true') return false
-    const kind = planId.startsWith('S') ? 'production-ssh-plan' : 'production-sql-plan'
+    const kind = planId.startsWith('S') ? 'production-ssh-plan' : planId.startsWith('W') ? 'production-website-plan' : 'production-sql-plan'
     this.outbox.send({ id: key(kind, result.ticket.id, planId), channel, ticketId: result.ticket.id, kind: 'notice', text })
     return true
   }

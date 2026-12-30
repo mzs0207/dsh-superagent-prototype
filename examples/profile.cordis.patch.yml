@@ -23,10 +23,11 @@
     stateDir: /home/me/.dsh/state/superagent/remote-ops
     # Optional: check production flags first. This grants shell access to all eligible non-production hosts.
     # nonProductionSshCommands: true
-    # Optional production features, independent and off by default. Review the SSH account's access first.
+    # Independent opt-ins. Production SQL reads and website sign-in/reads need none of these switches.
     # productionSshQueries: true
     # productionSshWrites: true
-    # productionSqlFeishuOwner: <owner open_id for private SQL and SSH plan confirmations>
+    # productionSql: true  # SQL mutation plans, previews and commits only
+    # productionSqlFeishuOwner: <owner open_id for private SQL, SSH and website plan confirmations>
     # Optional legacy OpenSSH inventory for tools (overrides the managed vault for diagnostics):
     # inventoryFile: /home/me/.config/dsh/remote-ops.json
     # timeoutSeconds: 30

@@ -659,8 +659,39 @@ it('requires an allowed statement and a trusted saved SSH host before connecting
     await expect(tools.run('sql', read, worker)).rejects.toMatchObject({ code: 'resource_not_allowed' })
     await expect(tools.run('sql', read, ordinary)).rejects.toMatchObject({ code: 'remote/untrusted' })
     expect((await h.call('PUT', `environments/${environment}`, { revision: 3, name: 'Production', production: true })).status).toBe(200)
-    await expect(tools.run('sql', read, ordinary)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    await expect(tools.run('sql', read, ordinary)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    await expect(tools.run('sql', write, ordinary)).rejects.toMatchObject({ code: 'resource_not_allowed' })
   } finally { await tools.dispose() }
+})
+
+it('routes production SELECT through the pinned host without a plan or code, but never accepts a write as a read', async () => {
+  const h = await host(), { environment, id } = await h.create()
+  const prod = await h.remote.store.updateEnvironment(environment, { revision: 2, name: 'live', production: true })
+  const trusted = await h.remote.store.trustHost(environment, id, prod.revision, fingerprint)
+  const saved = await h.remote.store.saveResource(environment, undefined, { revision: trusted.revision, type: 'postgresql', name: 'PG',
+    host: 'db.example.invalid', database: 'app', username: 'ops', password: secret, allowWorker: true })
+  const resource = saved.environments[0]!.resources![0]!.id
+  const request = { environment: 'live', host: id, resource, mode: 'read', sql: 'SELECT 1' }
+  const worker = websiteAgent('worker-read'), ordinary = websiteAgent('ordinary')
+  let open = true
+  const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router', allowsWorkerWrite: agent => open && agent === worker },
+    { productionSql: true })
+  const forward = vi.spyOn(managedSsh, 'withManagedSshForward').mockRejectedValue(
+    new RemoteManagementError(400, 'ssh_connect_failed', 'Stopped at the SSH boundary'))
+  try {
+    await expect(tools.run('sql', request, ordinary)).rejects.toMatchObject({ code: 'ssh_connect_failed' })
+    await expect(tools.run('sql', { ...request, sql: 'WITH n AS (SELECT 1) SELECT * FROM n' }, worker))
+      .rejects.toMatchObject({ code: 'ssh_connect_failed' })
+    open = false
+    await expect(tools.run('sql', request, worker)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    await expect(tools.run('sql', { ...request, sql: 'DELETE FROM items' }, ordinary))
+      .rejects.toMatchObject({ code: 'database_statement_not_allowed' })
+    await expect(tools.run('sql', { ...request, mode: 'write', sql: 'DELETE FROM items', expectedRows: 1 }, ordinary))
+      .rejects.toMatchObject({ code: 'database_write_not_authorized' })
+    expect(forward).toHaveBeenCalledTimes(2)
+    expect(forward.mock.calls[0]![0]).toMatchObject({ fingerprint })
+    expect(forward.mock.calls[0]![1]).toMatchObject({ database: 'app' })
+  } finally { forward.mockRestore(); await tools.dispose() }
 })
 
 it('lets ordinary sessions and admitted Workers reach non-production SQL without an authorization phrase', async () => {
@@ -928,6 +959,14 @@ it.each(['ordinary', 'worker'] as const)('lets a %s conversation request an uplo
     await expect(tools.run('login', login, agent)).rejects.toMatchObject({ code: 'website_target_not_allowed' })
     await expect(tools.run('write', { ...write, resource: selected.resource }, agent)).rejects.toMatchObject({ code: 'login_expired' })
     expect(calls).toHaveBeenCalledTimes(7)
+    const productionLogin = { ...login, temporary: { ...account, origin } }
+    if (role === 'worker') {
+      await expect(tools.run('login', productionLogin, agent)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    } else {
+      const production = await tools.run('login', productionLogin, agent) as { resource: string }
+      await expect(tools.run('read', { ...read, resource: production.resource }, agent)).resolves.toMatchObject({ ok: true })
+      await expect(tools.run('write', { ...write, resource: production.resource }, agent)).rejects.toMatchObject({ code: 'website_write_not_authorized' })
+    }
   } finally { await tools.dispose(); vi.unstubAllGlobals() }
 })
 
@@ -1053,9 +1092,126 @@ it.each([
     await expect(run('login', login)).rejects.toThrow('not enabled')
     expect((await h.call('PUT', `${base}/${resource}`, { ...fields, revision: 4, allowWorker: true })).status).toBe(200)
     expect((await h.call('PUT', `environments/${environment}`, { revision: 5, name: 'Production', production: true })).status).toBe(200)
-    await expect(run('login', login)).rejects.toThrow('not enabled')
+    expect(await run('login', login)).toMatchObject({ ok: true })
+    expect(await run('read', { ...login, path: fixture.identity })).toMatchObject({ ok: true, data: fixture.profile })
+    await expect(run('write', write)).rejects.toMatchObject({ code: 'website_write_not_authorized' })
     expect(writes).toHaveLength(1)
   } finally { await dispose(); vi.unstubAllGlobals() }
+})
+
+it('checks production website credentials and keeps the login bound to the allowed Worker and revision', async () => {
+  const h = await host(), { environment } = await h.create()
+  const origin = 'https://community.example.invalid'
+  const prod = await h.remote.store.updateEnvironment(environment, { revision: 2, name: 'blue', production: true })
+  const fields = { type: 'website-account', name: 'app', origin, system: 'community', username: 'qa@example.invalid' } as const
+  const saved = await h.remote.store.saveResource(environment, undefined, { ...fields, revision: prod.revision, password: secret })
+  const resource = saved.environments[0]!.resources![0]!.id
+  const worker = websiteAgent('worker-check'), ordinary = websiteAgent('owner')
+  let open = true
+  const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router', allowsWorkerWrite: agent => agent === worker && open })
+  const login = { environment, resource, mode: 'api' }, query = { ...login, path: '/api/items' }
+  const fetch = vi.fn(async (url: string, init: RequestInit) => {
+    if (url.endsWith('/auth/login')) return Response.json({ user_id: 'fixture', access_token: 'test-access' })
+    if (url.endsWith('/user-profiles')) return Response.json({ id: 'fixture' })
+    expect(init.method ?? 'GET').toBe('GET')
+    return Response.json({ name: 'sample', token: 'test-access', echo: secret })
+  })
+  vi.stubGlobal('fetch', fetch)
+  try {
+    await expect(tools.run('login', login, worker)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    expect(fetch).not.toHaveBeenCalled()
+    const checked = await h.call('POST', `environments/${environment}/resources/${resource}/check`, { revision: saved.revision, action: 'api' })
+    expect(checked).toMatchObject({ status: 200, body: { ok: true } })
+    expect(await tools.run('login', login, ordinary)).toMatchObject({ ok: true })
+    expect(await tools.run('read', query, ordinary)).toEqual({ ok: true, path: query.path, data: { name: 'sample', echo: '[redacted]' } })
+    await expect(tools.run('read', query, websiteAgent('different'))).rejects.toMatchObject({ code: 'login_required' })
+    await expect(tools.run('read', { ...query, path: '/api/oms/me' }, ordinary)).rejects.toMatchObject({ code: 'path_not_allowed' })
+    await h.remote.store.saveResource(environment, resource, { ...fields, revision: saved.revision, allowWorker: true })
+    await expect(tools.run('read', query, ordinary)).rejects.toMatchObject({ code: 'login_expired' })
+    expect(await tools.run('login', login, worker)).toMatchObject({ ok: true })
+    open = false
+    await expect(tools.run('read', query, worker)).rejects.toThrow('open ticket')
+    await expect(tools.run('check', { environment, resource, action: 'api' }, worker)).rejects.toThrow('open ticket')
+  } finally { await tools.dispose(); vi.unstubAllGlobals() }
+})
+
+it('binds a production API write to the exact request, owner and API login; a code is consumed only once', async () => {
+  const h = await host(), { environment } = await h.create()
+  const origin = 'https://community.example.invalid'
+  const prod = await h.remote.store.updateEnvironment(environment, { revision: 2, name: 'blue', production: true })
+  const saved = await h.remote.store.saveResource(environment, undefined, { revision: prod.revision, type: 'website-account',
+    name: 'site', origin, system: 'community', username: 'test@example.invalid', password: secret })
+  const resource = saved.environments[0]!.resources![0]!.id
+  const { app } = await bindAuthenticator(h.remote.store)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const user = websiteAgent('owner'), other = websiteAgent('other')
+  const prompt = (text: string, rpcId = 'native') => user.events.push({ type: 'turn/end' }, { type: 'turn/start' },
+    { type: 'user/message', time: Date.now(), data: { id: `request-${user.events.length}`, source: { kind: 'user', rpcId },
+      content: [{ type: 'text', text }] } })
+  const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router', allowsWorkerWrite: () => false })
+  const login = { environment, resource, mode: 'api' }
+  const request = { environment, resource, path: '/api/items/42?lang=en', method: 'PATCH', body: '{"title":"edited"}',
+    idempotencyKey: '75e77d56-4d51-4dfa-93f6-519fcdb48652' }
+  const writes: unknown[] = []
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url === origin + '/api/auth/login') return Response.json({ user_id: 'user', access_token: 'private-session' })
+    if (url === origin + '/api/users/user-profiles') return Response.json({ id: 'user' })
+    writes.push({ url, method: init.method, body: init.body, key: new Headers(init.headers).get('idempotency-key') })
+    return Response.json({ code: 0, access_token: 'private-session' })
+  })
+  const stage = () => tools.run('write', { ...request, mode: 'plan' }, user) as Promise<{ planId: string; confirmation: string; expiresAt: string }>
+  const denied = { code: 'website_write_not_authorized' }
+  try {
+    prompt('更新生产记录')
+    await expect(stage()).rejects.toMatchObject({ code: 'login_required' })
+    expect(await tools.run('login', login, user)).toMatchObject({ ok: true })
+    await expect(tools.run('write', request, user)).rejects.toMatchObject(denied)
+    await expect(tools.run('write', { ...request, path: '/api/auth/login', mode: 'plan' }, user))
+      .rejects.toMatchObject({ code: 'path_not_allowed' })
+    await expect(tools.run('write', { ...request, mode: 'plan' }, user, {})).rejects.toMatchObject(denied)
+    const plan = await stage()
+    expect(plan).toMatchObject({ ...request, environment: 'blue', origin, planId: expect.stringMatching(/^W[a-f0-9]{12}$/),
+      confirmation: `执行 ${plan.planId} 六位动态码`, connected: false })
+    expect(JSON.stringify(plan)).not.toMatch(/private-session|fixture password/)
+    expect(Date.parse(plan.expiresAt)).toBeLessThanOrEqual(Date.now() + 300_000)
+    const run = { ...request, mode: 'execute', planId: plan.planId }
+    const execute = () => tools.run('write', run, user)
+    const code = app.generate(), confirmation = `执行 ${plan.planId} ${code}`
+    await expect(execute()).rejects.toMatchObject(denied)
+    prompt(confirmation, 'mobile:device')
+    await expect(execute()).rejects.toMatchObject(denied)
+    prompt(`执行 ${plan.planId} ${code === '000000' ? '111111' : '000000'}`)
+    await expect(execute()).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    prompt(confirmation)
+    await expect(stage()).rejects.toMatchObject(denied)
+    await expect(tools.run('write', run, other)).rejects.toMatchObject(denied)
+    for (const change of [{ environment: 'blue' }, { resource: SHARED_ENVIRONMENT }, { method: 'DELETE' },
+      { body: '{"title":"different"}' }, { path: '/api/items/43' }, { idempotencyKey: undefined }]) {
+      await expect(tools.run('write', { ...run, ...change }, user)).rejects.toMatchObject(denied)
+    }
+    expect(writes).toEqual([])
+    const results = await Promise.allSettled([execute(), execute()])
+    expect(results).toEqual(expect.arrayContaining([
+      expect.objectContaining({ status: 'fulfilled', value: { ok: true, status: 200, path: request.path, data: { code: 0 } } }),
+      expect.objectContaining({ status: 'rejected', reason: expect.objectContaining(denied) }),
+    ]))
+    await expect(execute()).rejects.toMatchObject(denied)
+    expect(writes).toEqual([{ url: origin + request.path, method: request.method, body: request.body, key: request.idempotencyKey }])
+    prompt('下一条')
+    const replaced = await stage()
+    prompt(`执行 ${replaced.planId} ${code}`)
+    await expect(tools.run('write', { ...run, planId: replaced.planId }, user)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    vi.setSystemTime(Date.now() + 30_000)
+    await tools.run('login', login, user)
+    prompt(`执行 ${replaced.planId} ${app.generate()}`)
+    await expect(tools.run('write', { ...run, planId: replaced.planId }, user)).rejects.toMatchObject(denied)
+    prompt('准备过期计划')
+    const expired = await stage()
+    vi.setSystemTime(Date.parse(expired.expiresAt))
+    prompt(`执行 ${expired.planId} ${app.generate()}`)
+    await expect(tools.run('write', { ...run, planId: expired.planId }, user)).rejects.toMatchObject(denied)
+    expect(writes).toHaveLength(1)
+  } finally { await tools.dispose(); vi.unstubAllGlobals() }
 })
 
 it('preserves existing OMS credentials after removing the old account metadata', async () => {

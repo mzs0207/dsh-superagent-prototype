@@ -102,6 +102,22 @@ it('creates and edits a host without Compose settings and never echoes the saved
   noStoredPassword('cancel-this-secret')
 })
 
+it('offers production read-only checks without bypassing the community Web consent requirement', async () => {
+  seed([{ ...environment('live', []), production: true, resources: [
+    { id: 'pg', name: 'Database', notes: '', type: 'postgresql', host: 'db.example.invalid', port: 5432, username: 'ops',
+      database: 'first', additionalDatabases: ['second'], hasPassword: true, allowWorker: false, ca: '', tls: true },
+    { id: 'site', name: 'Community', type: 'website-account', system: 'community', origin: 'https://example.invalid',
+      username: 'qa@example.invalid', notes: '', allowWorker: false, hasPassword: true },
+  ] }])
+  await mount()
+  expect(buttonIn(card('Community'), zh.remoteTestWeb).disabled).toBe(true)
+  await click(buttonIn(card('Community'), zh.remoteTestApi))
+  await click(buttonIn(card('Database'), zh.remoteTest))
+  expect(requests('POST').map(item => item.body)).toEqual([
+    { revision: 4, action: 'api' }, { revision: 4, action: 'database', database: 'first' },
+  ])
+})
+
 it('edits environments and confirms host/environment deletions inline with current revisions', async () => {
   seed()
   await mount()

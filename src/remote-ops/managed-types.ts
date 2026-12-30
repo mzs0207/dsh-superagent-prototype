@@ -97,6 +97,9 @@ export const ResourceSessionWriteSchema = WebsiteSessionSchema.omit({ mode: true
   idempotencyKey: z.uuid().optional(),
 })
 export type WebsiteWriteRequest = Omit<z.infer<typeof ResourceSessionWriteSchema>, 'environment' | 'resource'>
+export const WebsiteWriteToolSchema = ResourceSessionWriteSchema.extend({
+  mode: z.enum(['plan', 'execute']).optional(), planId: z.string().regex(/^W[0-9a-f]{12}$/u).optional(),
+}).refine(value => (value.mode === 'execute') === (value.planId !== undefined), 'Only execution requires the confirmed website plan ID.')
 export type WebsiteMode = z.infer<typeof WebsiteSessionSchema>['mode']
 export const HostAuthSchema = z.enum(['password', 'private-key'])
 export const PrivateKeySecretSchema = z.object({

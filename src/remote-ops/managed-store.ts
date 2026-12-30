@@ -261,7 +261,7 @@ export class ManagedStore {
     })
   }
 
-  /** Serialize approvals across SSH, SQL and sessions. Persist before dispatch, without invalidating the reviewed plan. */
+  /** Serialize approvals across all production tools and sessions before dispatch without changing the reviewed revision. */
   consumeProductionTotp(code: string, receivedAt: number, revision: number): Promise<void> {
     return this.#execute(async (state, key) => {
       if (state.revision !== revision) throw new RemoteManagementError(409, 'remote/conflict', 'Resources changed. Prepare a new plan.')
@@ -541,13 +541,13 @@ export class ManagedStore {
     })
   }
 
-  resourceCredentials(environmentId: string, id: string, expectedRevision: number, worker: boolean, capability?: 'production-sql') {
+  resourceCredentials(environmentId: string, id: string, expectedRevision: number, worker: boolean, productionType?: ManagedResource['type']) {
     return this.#execute(async (state, key) => {
       assertRevision(state, expectedRevision)
       const environment = findEnvironment(state, environmentId)
       const resource = environment.resources.find(item => item.id === id)
       if (!resource) throw new RemoteManagementError(404, 'resource_not_found', 'Environment resource was not found.')
-      if ((environment.production && (capability !== 'production-sql' || resource.type !== 'postgresql')) || (worker && !resource.allowWorker)) {
+      if ((environment.production && resource.type !== productionType) || (worker && !resource.allowWorker)) {
         throw new RemoteManagementError(400, 'resource_not_allowed', 'Credential use is not enabled for this environment and session.')
       }
       return { resource: resourceView(resource), password: decrypt(key, resource, PasswordSchema) }

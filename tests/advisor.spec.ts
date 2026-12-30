@@ -1077,6 +1077,18 @@ it.each([
   expect(executed).toEqual([])
 })
 
+it('does not count a website plan as a dispatched or ambiguous write', async () => {
+  const { driver, executed, calls } = await setup()
+  const d = driver()
+  await d.start()
+  const target = { resource: 'site', path: '/api/items', method: 'POST', body: '{}' }
+  d.tool('remote_ops_resource_write', { ...target, mode: 'plan' }, '{"connected":false,"planId":"W0123456789ab"}')
+  expect(await d.next()).toBe('')
+  expect((await d.invoke('remote_ops_resource_write', { ...target, mode: 'execute', planId: 'W0123456789ab' })).isError).toBeFalsy()
+  expect(executed).toEqual(['remote_ops_resource_write'])
+  expect(calls).toHaveLength(0)
+})
+
 it('permits production readback during an uncertain write without authorizing an SSH retry', async () => {
   const { driver, executed, calls } = await setup()
   const d = driver()

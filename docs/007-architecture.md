@@ -460,11 +460,11 @@ The independent remote-ops tool plugin preserves legacy inventoryFile/OpenSSH mo
 | `src/remote-ops/portable.ts` | Strict versioned import/export contract, conflict-free ID merge planning and missing-credential preview |
 | `src/remote-ops/managed-ssh.ts` | ssh2 password or private-key authentication, unauthenticated fingerprint probe, strict pins, bounded command output and cancellable connection tests |
 | `src/remote-ops/managed.ts` | Owns the encrypted store, endpoint/revision-bound SSH trust, and short-lived website logins scoped to an agent, resource, mode and vault revision |
-| `src/remote-ops/resource-checks.ts` | TLS PostgreSQL checks and OMS, WorksBase Community and ZenTao Web/API authentication, read-only access and response redaction |
+| `src/remote-ops/resource-checks.ts` | PostgreSQL checks, OMS, WorksBase Community and ZenTao sign-in, read-only Web access, scoped API requests and response redaction |
 | `src/remote-ops/api.ts`, `http.ts` | Independent `/environment-resources` page and credential-safe management API on the local DSH web server |
 | `src/remote-ops/client.tsx`, `page.tsx`, `theme.css` | Shared bilingual settings and standalone UI: connection and catalog CRUD, record transfers, import/export, Git summaries, ephemeral credentials and SSH trust |
 
-The Source entries under `src/sources` are built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./gitlab-watch`, `./zentao-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts them alongside the main plugin, with Feishu disabled. The independent `./remote-ops` entry registers before managed Sessions compute their inherited tool allowlist. An empty `inventoryFile` selects the managed vault. The current production flag separates non-production shell access from production queries and owner-confirmed production SSH changes. A confirmation is valid for one exact command in the originating session and vault revision.
+The Source entries under `src/sources` are built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./gitlab-watch`, `./zentao-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts them alongside the main plugin, with Feishu disabled. The independent `./remote-ops` entry registers before managed Sessions compute their inherited tool allowlist. An empty `inventoryFile` selects the managed vault. The current production flag requires owner confirmation for SSH changes, SQL previews and commits, and website API changes, not for queries or website sign-in. Each confirmation covers one exact action in the originating session and vault revision. Website plans also expire with the specific API login.
 
 ## Tests
 

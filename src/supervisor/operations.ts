@@ -40,6 +40,7 @@ export function remoteOperation(name: string, args: Record<string, unknown>): Op
   }
   if (name === 'remote_ops_resource_write' || name === 'remote_ops_resource_read') {
     const path = string(args.path), write = name === 'remote_ops_resource_write'
+    if (write && args.mode === 'plan') return
     return { kind: 'website', write, target: key(name, resource || environment, string(args.method), path, string(args.body)),
       health: !write && HEALTH.test(path.split('?')[0]!) ? 'endpoint' : undefined }
   }

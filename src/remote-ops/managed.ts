@@ -88,16 +88,17 @@ function registeredInProduction(view: ManagedView, origin: string): boolean {
 }
 
 /** Resolve the site from catalog metadata only; an unsaved credential cannot select an unregistered origin. */
-function temporaryWebsite(view: ManagedView, environment: ManagedEnvironment, { system, origin, username }: TemporaryWebsiteLogin) {
-  if (environment.production) {
-    throw new RemoteManagementError(400, 'website_target_not_allowed', 'Temporary website login is only available in non-production environments.')
-  }
+function temporaryWebsite(view: ManagedView, environment: ManagedEnvironment, { system, origin, username }: TemporaryWebsiteLogin, worker: boolean) {
   const origins = new Set(environment.resources?.flatMap(item => item.type === 'website-account' && item.system === system ? [item.origin] : []))
   if (origin === undefined && origins.size === 1) origin = origins.values().next().value
   if (!origin || !origins.has(origin)) {
     throw new RemoteManagementError(400, 'website_target_not_allowed', 'Use the exact registered website address for this system and environment. It can be omitted only when there is one address.')
   }
-  if (registeredInProduction(view, origin)) {
+  if (worker && environment.production && !environment.resources?.some(item =>
+    item.type === 'website-account' && item.system === system && item.origin === origin && item.allowWorker)) {
+    throw new RemoteManagementError(400, 'resource_not_allowed', 'The Worker needs permission to use this production site.')
+  }
+  if (!environment.production && registeredInProduction(view, origin)) {
     throw new RemoteManagementError(400, 'website_target_not_allowed', 'This website origin is also registered in a production environment.')
   }
   return { type: 'website-account' as const, origin, system, username }
@@ -284,7 +285,7 @@ export class ManagedRemoteOps {
       }
     }
     return this.runner.withSlot(this.signal(signal), async active => {
-      const { resource, password } = await this.store.resourceCredentials(environment.id, target.id, view.revision, worker)
+      const { resource, password } = await this.store.resourceCredentials(environment.id, target.id, view.revision, worker, target.type)
       active.throwIfAborted()
       return checkResource(resource.type === 'postgresql' && database !== undefined && database !== resource.database
         ? { ...resource, database } : resource, password, request.action, this.browserExecutable, active)
@@ -301,7 +302,7 @@ export class ManagedRemoteOps {
     }
     const databaseName = selectDatabase(database, request.database)
     if ((!environment.production && registeredProductionDatabase(view, database, databaseName))
-      || (environment.production && (!productionSql || request.mode === 'read')) || (request.mode === 'plan' && !environment.production)) {
+      || (environment.production && request.mode !== 'read' && !productionSql) || (request.mode === 'plan' && !environment.production)) {
       throw new RemoteManagementError(400, 'resource_not_allowed', 'SQL execution or planning is not enabled for this database or route.')
     }
     const requireWorker = () => {
@@ -337,8 +338,7 @@ export class ManagedRemoteOps {
     const linked = AbortSignal.any([this.signal(signal), AbortSignal.timeout(LIMITS.timeoutMs)])
     return this.runner.withSlot(linked, async active => {
       const { host: verified, revision: _, ...sshSecret } = await this.store.credentials(environment.id, host.id, revision)
-      const { password } = await this.store.resourceCredentials(environment.id, database.id, revision, liveWorker !== undefined,
-        environment.production ? 'production-sql' : undefined)
+      const { password } = await this.store.resourceCredentials(environment.id, database.id, revision, liveWorker !== undefined, 'postgresql')
       const beforeOperation = async () => {
         if ((await this.store.view()).revision !== revision) throw new RemoteManagementError(409, 'remote/conflict', 'Configuration changed; SQL was not committed.')
         await requireAccess()
@@ -356,7 +356,7 @@ export class ManagedRemoteOps {
     const request = ResourceLoginSchema.parse(input), view = await this.store.view()
     const environment = selectEnvironment(view, request.environment)
     const temporary = 'temporary' in request
-    const target = temporary ? temporaryWebsite(view, environment, request.temporary) : undefined
+    const target = temporary ? temporaryWebsite(view, environment, request.temporary, worker) : undefined
     const resourceId = temporary ? randomUUID() : request.resource
     const key = `${environment.id}:${resourceId}:${request.mode}`
     // Temporary handles rotate on replacement; the slot is stable for the same account and resolved site.
@@ -377,7 +377,7 @@ export class ManagedRemoteOps {
         }
         const { resource, password } = temporary && target
           ? { resource: target, password: request.temporary.password }
-          : await this.store.resourceCredentials(environment.id, resourceId, view.revision, worker)
+          : await this.store.resourceCredentials(environment.id, resourceId, view.revision, worker, 'website-account')
         if (resource.type !== 'website-account') throw new RemoteManagementError(404, 'resource_not_found', 'Website account was not found.')
         active.throwIfAborted()
         let connection: WebsiteConnection | undefined
@@ -400,14 +400,14 @@ export class ManagedRemoteOps {
 
   async readSession(input: unknown, owner: object, signal: AbortSignal, worker: boolean): Promise<WebsiteReadResult> {
     const request = ResourceSessionReadSchema.parse(input)
-    const login = await this.websiteSession(request, owner, worker)
+    const { login } = await this.websiteSession(request, owner, worker)
     if (!isWebsiteReadPath(login.system, request.mode, request.path)) {
       throw new RemoteManagementError(400, 'path_not_allowed', 'This path is not allowed for the selected system and read mode.')
     }
     return this.useWebsiteSession(login, request.path, signal, active => login.connection.read(request.path, active))
   }
 
-  async writeSession(input: unknown, owner: object, signal: AbortSignal, liveWorker?: () => boolean): Promise<WebsiteWriteResult> {
+  private async websiteWriteTarget(input: unknown, owner: object, production: boolean, liveWorker?: () => boolean) {
     const request = ResourceSessionWriteSchema.parse(input)
     const requireWorker = () => {
       if (liveWorker && !liveWorker()) {
@@ -415,7 +415,12 @@ export class ManagedRemoteOps {
       }
     }
     requireWorker()
-    const login = await this.websiteSession({ ...request, mode: 'api' }, owner, liveWorker !== undefined, 'write')
+    const { login, environment, resource } = await this.websiteSession({ ...request, mode: 'api' }, owner, liveWorker !== undefined, 'write')
+    if (production !== environment.production) {
+      throw new RemoteManagementError(400, 'website_write_not_authorized', environment.production
+        ? 'Use mode plan, then confirm the production website change with an Authenticator code in this conversation.'
+        : 'Omit mode and planId for non-production websites.')
+    }
     const write = login.connection.write
     if (!write || !isWebsiteApiPath(login.system, request.path)) {
       throw new RemoteManagementError(400, 'path_not_allowed', 'This path is not allowed for API writes on the selected system.')
@@ -428,6 +433,24 @@ export class ManagedRemoteOps {
       catch { throw new RemoteManagementError(400, 'invalid_body', 'The body must be valid JSON.') }
     }
     requireWorker()
+    return { login, environment, resource, write, request }
+  }
+
+  async productionWebsitePlan(input: unknown, owner: object, liveWorker?: () => boolean) {
+    const { login, environment, resource } = await this.websiteWriteTarget(input, owner, true, liveWorker)
+    return { environment: environment.name, account: resource?.name, origin: login.origin, system: login.system,
+      revision: login.revision, expires: login.expiresAt, lease: login.stop.signal }
+  }
+
+  async writeSession(input: unknown, owner: object, signal: AbortSignal, liveWorker?: () => boolean,
+    approval?: { lease: AbortSignal; confirm: () => void }): Promise<WebsiteWriteResult> {
+    const { login, request, write } = await this.websiteWriteTarget(input, owner, !!approval, liveWorker)
+    if (approval) {
+      if (approval.lease !== login.stop.signal) {
+        throw new RemoteManagementError(400, 'website_write_not_authorized', 'Website login changed. Prepare and confirm a new plan.')
+      }
+      approval.confirm()
+    }
     return this.useWebsiteSession(login, request.path, signal, active => write(request, active))
   }
 
@@ -439,16 +462,16 @@ export class ManagedRemoteOps {
       && candidate.key === `${environment.id}:${request.resource}:${request.mode}`)
     if (!login) throw new RemoteManagementError(400, 'login_required', 'Sign in from this conversation before using the resource.')
     const resource = login.temporary ? undefined : environment.resources?.find(item => item.id === request.resource)
-    if (login.expiresAt <= Date.now() || login.revision !== view.revision || environment.production
+    if (login.expiresAt <= Date.now() || login.revision !== view.revision
       || (!login.temporary && (resource?.type !== 'website-account' || (worker && !resource.allowWorker)))) {
       await this.closeLogin(login)
       throw new RemoteManagementError(400, 'login_expired', 'Sign in again; the resource configuration or login has changed.')
     }
     // Temporary logins already check the origin at sign-in and expire on any vault revision change.
-    if (access === 'write' && resource?.type === 'website-account' && registeredInProduction(view, resource.origin)) {
+    if (access === 'write' && !environment.production && resource?.type === 'website-account' && registeredInProduction(view, resource.origin)) {
       throw new RemoteManagementError(400, 'website_target_not_allowed', 'This website origin is also registered in a production environment.')
     }
-    return login
+    return { login, environment, resource }
   }
 
   private async useWebsiteSession<T extends { ok: boolean; path: string }>(login: WebsiteLease, path: string, signal: AbortSignal,

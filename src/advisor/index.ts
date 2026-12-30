@@ -66,8 +66,8 @@ const INSPECTIONS = new Set(['read', 'grep', 'glob', 'web_fetch', 'web_search', 
 
 function operation({ name, arguments: args }: ToolExecution, checkDelivery: boolean) {
   if (INSPECTIONS.has(name)) return 'read'
-  if (name === 'remote_ops_resource_write') return 'remote-write'
   if (!args || typeof args !== 'object') return
+  if (name === 'remote_ops_resource_write' && !('mode' in args && args.mode === 'plan')) return 'remote-write'
   if (name === 'remote_ops_resource_ssh_write' && 'mode' in args && args.mode === 'execute') return 'remote-write'
   if (name === 'remote_ops_resource_exec' && 'command' in args && typeof args.command === 'string') {
     return simpleRead(args.command) ? 'read' : 'remote-write'

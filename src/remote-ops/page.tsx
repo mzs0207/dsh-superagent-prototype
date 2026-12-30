@@ -418,7 +418,7 @@ function ResourceCard({ resource, environment, revision, actions, onEdit, onTran
     : undefined
   const params = { environment: environment.id, resource: resource.id }
   const check = async (action: ResourceAction) => {
-    if (pending || actions.disabled || environment.production) return
+    if (pending || actions.disabled) return
     setPending(action); setError(undefined); setResult(undefined)
     try { setResult(await call('POST remote/environments/:environment/resources/:resource/check', {
       ...params, body: { revision, action, ...(database && { database }) },
@@ -437,17 +437,17 @@ function ResourceCard({ resource, environment, revision, actions, onEdit, onTran
         : `${resource.origin} · ${resource.username}`}</span></div>
       <Tag>{resource.type === 'postgresql' ? t('remotePostgres') : t(`remoteSite.${resource.system}`)}</Tag></div>
     {resource.notes && <Hint>{resource.notes}</Hint>}
-    {resource.type === 'postgresql' && additionalDatabases && !environment.production && <Field label={t('remoteDbCheckName')}>
+    {resource.type === 'postgresql' && additionalDatabases && <Field label={t('remoteDbCheckName')}>
       <select className="dt-select" value={database} disabled={disabled}
         onChange={event => { setSelected(event.target.value); setResult(undefined); setError(undefined) }}>
         {[resource.database, ...additionalDatabases].map(name => <option key={name} value={name}>{name}</option>)}
       </select>
     </Field>}
     <div className="dt-actions">
-      {resource.type === 'postgresql' ? <Button size="sm" disabled={disabled || environment.production}
+      {resource.type === 'postgresql' ? <Button size="sm" disabled={disabled}
         onClick={() => { void check('database') }}>{t('remoteTest')}</Button> : <>
-        <Button size="sm" disabled={disabled || environment.production || termsRequired} onClick={() => { void check('web') }}>{t('remoteTestWeb')}</Button>
-        <Button size="sm" disabled={disabled || environment.production} onClick={() => { void check('api') }}>{t('remoteTestApi')}</Button>
+        <Button size="sm" disabled={disabled || termsRequired} onClick={() => { void check('web') }}>{t('remoteTestWeb')}</Button>
+        <Button size="sm" disabled={disabled} onClick={() => { void check('api') }}>{t('remoteTestApi')}</Button>
       </>}
       <Button size="sm" disabled={disabled} onClick={onEdit}>{t('remoteEditResource')}</Button>
       {onTransfer && <Button size="sm" disabled={disabled} onClick={onTransfer}>{t('remoteTransfer')}</Button>}
