@@ -8,6 +8,8 @@ const clean = (max: number) => z.string().trim().min(1).max(max).refine(value =>
 export const RevisionSchema = z.number().int().nonnegative()
 export const EnvironmentWriteSchema = z.object({ revision: RevisionSchema, name: clean(100),
   aliases: z.array(clean(100)).max(20).default([]), production: z.boolean().default(false) }).strict()
+// Only creation defaults to non-production. A rename must not silently grant command access.
+export const EnvironmentUpdateSchema = EnvironmentWriteSchema.extend({ production: z.boolean().optional() })
 const AddressSchema = clean(253).refine(value => /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(value) || isIP(value) !== 0,
   'Use a hostname or IP address, not an SSH alias with options or a URL')
 const PasswordSchema = z.string().max(4096).refine(value => !value.includes('\u0000'), 'NUL is not supported in passwords').optional()
@@ -57,6 +59,11 @@ export const ResourceSearchSchema = z.object({ environment: clean(100), type: Re
 export const ResourceActionSchema = z.object({ environment: clean(100), resource: z.uuid(),
   action: z.enum(['database', 'api', 'web']), database: DatabaseName.optional() }).strict()
 export type ResourceCheck = z.input<typeof ResourceActionSchema>
+export const ResourceExecSchema = z.object({
+  environment: clean(100), host: z.uuid(),
+  command: z.string().max(65_536).refine(value => value.trim().length > 0 && !value.includes('\0') && Buffer.byteLength(value) <= 65_536,
+    'Provide a nonempty SSH command of up to 64 KiB without NUL characters.'),
+}).strict()
 const databaseSqlFields = { environment: clean(100), host: z.uuid(), resource: z.uuid(), database: DatabaseName.optional(),
   sql: z.string().trim().min(1).max(65_536) }
 const databaseMutationFields = { ...databaseSqlFields, expectedRows: z.number().int().min(0).max(1_000), verifySql: databaseSqlFields.sql.optional() }

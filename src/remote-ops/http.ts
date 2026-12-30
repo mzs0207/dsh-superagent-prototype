@@ -6,8 +6,8 @@ import { z } from 'zod'
 import { json, match, readBody, RouteError, sameOrigin } from '../infra/management-http.ts'
 import { REMOTE_API, REMOTE_PAGE, type RemoteApi, type RemoteParams } from './api.ts'
 import type { ManagedRemoteOps } from './managed.ts'
-import { DeleteSchema, EnvironmentWriteSchema, HostWriteSchema, RemoteManagementError, ResourceActionSchema, ResourceWriteSchema,
-  RecordTransferSchema, RevisionSchema } from './managed-types.ts'
+import { DeleteSchema, EnvironmentUpdateSchema, EnvironmentWriteSchema, HostWriteSchema, RemoteManagementError, ResourceActionSchema,
+  ResourceWriteSchema, RecordTransferSchema, RevisionSchema } from './managed-types.ts'
 import { CatalogWriteSchema } from './catalog-types.ts'
 import { MAX_IMPORT_BYTES } from './portable.ts'
 
@@ -36,7 +36,7 @@ export function registerRemoteHttp(web: Context['webServer'], remote: ManagedRem
       return groups
     },
     'POST remote/environments': async ({ body }) => store.createEnvironment(EnvironmentWriteSchema.parse(await body())),
-    'PUT remote/environments/:environment': async ({ params, body }) => store.updateEnvironment(params.environment, EnvironmentWriteSchema.parse(await body())),
+    'PUT remote/environments/:environment': async ({ params, body }) => store.updateEnvironment(params.environment, EnvironmentUpdateSchema.parse(await body())),
     'DELETE remote/environments/:environment': async ({ params, body }) => {
       const updated = await store.deleteEnvironment(params.environment, DeleteSchema.parse(await body()).revision)
       remote.projects.cancelEnvironment(params.environment)

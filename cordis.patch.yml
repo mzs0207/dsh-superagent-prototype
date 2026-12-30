@@ -3,7 +3,7 @@
 # refuses to start without stateDir.
 - insert:
     # Register before managed Sessions compute their inherited tool allowlist.
-    # No SSH runs without an explicit check/diagnostic request against configured hosts. Diagnostic actions are read-only.
+    # Diagnostics are read-only. Optional SSH commands follow the current production flag in the managed vault.
     - id: dsh-superagent-remote-ops
       name: dsh-superagent/remote-ops
     - id: dsh-superagent

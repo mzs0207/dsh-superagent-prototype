@@ -104,7 +104,8 @@ async function setup(answer: string | string[] = guide, options = { advisor: exp
     processPath: (path: string) => `/workspace/${path}`, stat: async () => undefined,
   })
   const executed: string[] = []
-  for (const name of ['subagent', 'read', 'edit', 'write', 'glob', 'bash', 'pwsh', 'todo_write', 'remote_ops_resource_write', 'remote_ops_resource_sql']) tools.register({ name, description: name,
+  for (const name of ['subagent', 'read', 'edit', 'write', 'glob', 'bash', 'pwsh', 'todo_write', 'remote_ops_resource_write',
+    'remote_ops_resource_sql', 'remote_ops_resource_exec']) tools.register({ name, description: name,
     parameters: { type: 'object' }, output: { schema: { type: 'string' }, render: () => [] },
     execute: async () => { executed.push(name); return 'ok' } })
   const completed: SubagentResult = { stopReason: 'completed', output: [{ type: 'text', text: '已处理边界。' }] }
@@ -929,6 +930,7 @@ it.each([
   [sqlTool, mutation, '{"ok":true,"mode":"write"}', ''],
   ['remote_ops_resource_write', { body: 'private-body' }, '{"ok":false,"path":"/private"}', ''],
   ['remote_ops_resource_write', { body: 'private-body' }, '{"ok":false,"status":504}', ''],
+  ['remote_ops_resource_exec', { host: 'private-id', command: 'docker exec api custom-change' }, '{"ok":false,"exitCode":null,"timedOut":true}', ''],
   ['bash', { command: 'ssh host custom-change' }, '[timed out after 2s]', ''],
 ] as const)('treats ambiguous %s writes as unknown and never authorizes a retry: %s %s', async (name, args, text, code) => {
   const { driver, calls, activations, executed } = await setup(takeover)
@@ -947,6 +949,7 @@ it.each([
 it.each([
   [sqlTool, mutation, 'rejected', statementError, 'database'],
   ['remote_ops_resource_write', { method: 'POST' }, '{"ok":false,"status":409}', false, 'website'],
+  ['remote_ops_resource_exec', { host: 'app', command: 'docker compose restart api' }, '{"ok":false,"exitCode":7}', false, 'ssh'],
   ['remote_ops_resource_write', { method: 'POST' }, '{"ok":true,"status":200,"data":{"code":12345}}', false, 'website'],
   ['bash', { command: 'git push origin main' }, 'error: failed to push some refs\n[exit code: 1]', true, 'push'],
 ] as const)('classifies a definite %s failure without claiming a committed change', async (name, args, text, error, kind) => {
@@ -1058,6 +1061,7 @@ it.each(['steer', 'next', 'interrupted', 'model'] as const)('keeps an unknown da
 
 it.each([
   ['remote_ops_resource_write', { resource: 'site', path: '/api/submit', method: 'POST', body: 'private' }],
+  ['remote_ops_resource_exec', { host: 'app', command: 'docker exec app private' }],
   ['bash', { command: 'scp file host:/remote/path' }],
 ] as const)('does not resubmit an ambiguous %s after a Worker follow-up', async (name, args) => {
   const { driver, executed } = await setup()

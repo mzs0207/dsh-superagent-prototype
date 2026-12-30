@@ -190,7 +190,7 @@ beforeEach(async () => {
       const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
         'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit',
         ...(remoteToolsInstalled ? ['remote_ops_inventory', 'remote_ops_inspect', 'remote_ops_resources', 'remote_ops_resource_check',
-          'remote_ops_resource_login', 'remote_ops_resource_read', 'remote_ops_resource_write', 'remote_ops_resource_sql'] : [])]
+          'remote_ops_resource_login', 'remote_ops_resource_read', 'remote_ops_resource_write', 'remote_ops_resource_sql', 'remote_ops_resource_exec'] : [])]
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
       agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
@@ -1620,7 +1620,7 @@ it('grants installed environment resource tools to active workers but not the ro
   const rules = restricts.get(sessionId) as { allow: string[] }[]
   expect(rules[0]!.allow).toEqual(expect.arrayContaining([
     'remote_ops_inventory', 'remote_ops_inspect', 'remote_ops_resources', 'remote_ops_resource_check', 'remote_ops_resource_login', 'remote_ops_resource_read',
-    'remote_ops_resource_write', 'remote_ops_resource_sql',
+    'remote_ops_resource_write', 'remote_ops_resource_sql', 'remote_ops_resource_exec',
   ]))
   const router = restricts.get(runtime.masterId) as { allow: string[] }[]
   expect(router[0]!.allow).not.toContain('remote_ops_inspect')
@@ -1629,6 +1629,7 @@ it('grants installed environment resource tools to active workers but not the ro
   expect(router[0]!.allow).not.toContain('remote_ops_resource_read')
   expect(router[0]!.allow).not.toContain('remote_ops_resource_write')
   expect(router[0]!.allow).not.toContain('remote_ops_resource_sql')
+  expect(router[0]!.allow).not.toContain('remote_ops_resource_exec')
   expect(guards.get(sessionId)!()).toBeUndefined()
   const worker = agents.get(sessionId)! as unknown as Agent
   expect(runtime.allowsWorkerWrite(worker)).toBe(true)

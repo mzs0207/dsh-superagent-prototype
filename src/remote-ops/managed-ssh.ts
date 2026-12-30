@@ -52,7 +52,7 @@ export async function probeHostKey(address: ProbeAddress, signal: AbortSignal, l
   })
 }
 
-/** Connect and optionally execute ONE internally planned read-only command; undefined means authentication test only. */
+/** Run one non-interactive SSH command; undefined means authentication test only. */
 export async function runManagedSsh(connection: SshConnection, command: string | undefined,
   signal: AbortSignal, limits: ProcessLimits): Promise<ProcessResult> {
   signal.throwIfAborted()
@@ -69,6 +69,7 @@ export async function runManagedSsh(connection: SshConnection, command: string |
       if (finished) return
       finished = true; clearTimeout(timer); signal.removeEventListener('abort', abort)
       const ok = authenticated && exitCode === 0 && !error && !timedOut && !cancelled
+      if (exitCode !== null && exitCode !== 0) error ??= `SSH command exited with status ${exitCode}`
       resolve({ ok, exitCode, signal: exitSignal, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8'),
         truncated, timedOut, cancelled, durationMs: Date.now() - started,
         ...(!ok ? { error: cancelled ? 'SSH operation cancelled' : timedOut ? 'SSH connection timed out' : error ?? 'SSH connection closed before the operation completed' } : {}) })
@@ -93,14 +94,15 @@ export async function runManagedSsh(connection: SshConnection, command: string |
       if (signal.aborted || timedOut) { destroy(); return }
       if (command === undefined) { exitCode = 0; client.end(); return }
       client.exec(command, { pty: false }, (failure, stream) => {
-        if (failure) { error = 'SSH server refused the diagnostic command'; client.end(); return }
+        if (failure) { error = 'SSH server refused the command'; client.end(); return }
         channel = stream
         stream.on('data', (chunk: Buffer) => collect(stdout, chunk))
         stream.stderr.on('data', (chunk: Buffer) => collect(stderr, chunk))
-        stream.on('error', () => { error = 'SSH diagnostic stream failed'; destroy() })
+        stream.on('error', () => { error = 'SSH command stream failed'; destroy() })
         stream.on('close', (code: number | undefined, kind: string | undefined) => {
           exitCode = typeof code === 'number' ? code : null; exitSignal = kind ?? null; client.end()
         })
+        stream.end() // No interactive input; let commands reading stdin observe EOF.
         if (signal.aborted || timedOut) destroy()
       })
     })

@@ -8,7 +8,7 @@ import { probeHostKey, runManagedSsh, withManagedSshForward, type SshConnection,
 import type { WebsiteSystem } from './api.ts'
 import { checkResource, isWebsiteApiPath, isWebsiteReadPath, openWebsite, type WebsiteConnection, type WebsiteReadResult,
   type WebsiteWriteResult } from './resource-checks.ts'
-import { DatabaseSqlSchema, RemoteManagementError, ProbeSchema, TrustSchema, ResourceActionSchema, ResourceLoginSchema, ResourceSearchSchema,
+import { DatabaseSqlSchema, RemoteManagementError, ProbeSchema, TrustSchema, ResourceActionSchema, ResourceExecSchema, ResourceLoginSchema, ResourceSearchSchema,
   ResourceSessionReadSchema, ResourceSessionWriteSchema, type ConnectionTest, type HostKeyProbe, type ManagedEnvironment, type ManagedHost,
   type DatabaseSqlMutation, type DatabaseSqlPlan, type DatabaseSqlRequest, type ManagedView, type PostgresResource, type TemporaryWebsiteLogin,
   type WebsiteMode } from './managed-types.ts'
@@ -70,6 +70,14 @@ function selectEnvironment(view: ManagedView, selector: string): ManagedEnvironm
 function requireTrustedFingerprint(host: ManagedHost): string {
   if (!host.hostKeyFingerprint) throw new RemoteManagementError(400, 'remote/untrusted', 'SSH host fingerprint is not trusted')
   return host.hostKeyFingerprint
+}
+
+// Resolve aliases first. A copied production host must not gain a shell through another environment.
+function allowsCommand(view: ManagedView, environment: ManagedEnvironment, host: ManagedHost): boolean {
+  return !environment.production && !environment.shared
+    && !view.environments.some(env => env.production && env.hosts.some(other =>
+      (other.port === host.port && normalizeName(other.host) === normalizeName(host.host))
+      || (host.hostKeyFingerprint !== null && other.hostKeyFingerprint === host.hostKeyFingerprint)))
 }
 
 function registeredInProduction(view: ManagedView, origin: string): boolean {
@@ -157,13 +165,36 @@ export class ManagedRemoteOps {
     return { ok: result.ok, message: result.ok ? 'SSH authentication succeeded; no remote command was executed'
       : result.error ?? 'SSH connection test failed', durationMs: result.durationMs }
   }
-  async inventory() {
+  async inventory(commandsEnabled = false) {
     const view = await this.store.view()
     return { configured: true, source: 'managed', readOnly: true, environments: view.environments.map(environment => ({
       id: environment.id, label: environment.name, aliases: environment.aliases, production: environment.production,
       ...(environment.shared && { shared: true }),
-      servers: environment.hosts.map(host => ({ id: host.id, label: host.name, trusted: !!host.hostKeyFingerprint })),
+      servers: environment.hosts.map(host => ({ id: host.id, label: host.name, trusted: !!host.hostKeyFingerprint,
+        canExec: commandsEnabled && !!host.hostKeyFingerprint && allowsCommand(view, environment, host) })),
     })) }
+  }
+  async exec(input: unknown, signal: AbortSignal, liveWorker?: () => boolean) {
+    const request = ResourceExecSchema.parse(input)
+    const requireWorker = () => {
+      if (liveWorker && !liveWorker()) throw new RemoteManagementError(400, 'resource_not_allowed', 'SSH commands require an open Worker ticket.')
+    }
+    requireWorker()
+    const view = await this.store.view()
+    const environment = selectEnvironment(view, request.environment)
+    const target = environment.hosts.find(host => host.id === request.host)
+    if (!target) throw new RemoteManagementError(404, 'resource_not_found', 'Select a saved SSH host in the specified environment.')
+    if (!allowsCommand(view, environment, target)) {
+      throw new RemoteManagementError(400, 'resource_not_allowed', 'SSH commands are not enabled for this host. Use remote_ops_inspect for diagnostics.')
+    }
+    const fingerprint = requireTrustedFingerprint(target)
+    return this.runner.withSlot(this.signal(signal), async active => {
+      const { host, revision: _, ...secret } = await this.store.credentials(environment.id, target.id, view.revision)
+      requireWorker()
+      const result = await this.ssh.run({ host: host.host, port: host.port, username: host.username, ...secret, fingerprint },
+        request.command, active, LIMITS)
+      return { environment: environment.id, host: host.id, readOnly: false, ...result }
+    })
   }
   async findResources(input: unknown) {
     const request = ResourceSearchSchema.parse(input), view = await this.store.view()

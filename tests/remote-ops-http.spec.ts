@@ -399,7 +399,7 @@ function requestEvent(text: string): WriteEvent {
 function toolHost(stateDir: string, orchestrator: {
   masterId: string
   allowsWorkerWrite(agent: unknown): boolean
-}, options: { productionSql?: boolean } = {}) {
+}, options: { productionSql?: boolean; nonProductionSshCommands?: boolean } = {}) {
   type Agent = { id: string; session: { header: { parentSession?: string } } }
   const tools = new Map<string, (args: unknown, execution: unknown) => Promise<unknown>>()
   let dispose!: () => Promise<void>
@@ -410,10 +410,64 @@ function toolHost(stateDir: string, orchestrator: {
       tools.set(tool.name, tool.execute); return () => tools.delete(tool.name)
     } },
     effect: (effect: () => () => Promise<void>) => { dispose = effect() } } as never,
-  Config({ stateDir, productionSql: options.productionSql }))
-  return { dispose, release, run: (tool: string, args: unknown, agent: Agent, parent?: object) =>
+  Config({ stateDir, ...options }))
+  return { dispose, release, tools, run: (tool: string, args: unknown, agent: Agent, parent?: object) =>
     tools.get(`remote_ops_resource_${tool}`)!(args, { agent, parent, signal: AbortSignal.timeout(5000) }) }
 }
+
+it('keeps the production flag when an environment is renamed without an explicit flag change', async () => {
+  const h = await host(), { environment } = await h.create()
+  const path = `environments/${environment}`
+  const marked = await h.call('PUT', path, { revision: 2, name: 'blue', production: true })
+  const renamed = await h.call('PUT', path, { revision: marked.body.revision, name: 'green' })
+  expect(renamed.body.environments[0]).toMatchObject({ id: environment, name: 'green', production: true })
+  const unmarked = await h.call('PUT', path, { revision: renamed.body.revision, name: 'green', production: false })
+  expect(unmarked.body.environments[0]).toMatchObject({ id: environment, production: false })
+})
+
+it('keeps shell access opt-in and scoped to the resolved environment, trusted host and live agent', async () => {
+  const h = await host(), { environment, id } = await h.create()
+  const directory = join(h.dir, 'remote-ops')
+  const ordinary = websiteAgent('ordinary'), worker = websiteAgent('worker-ssh')
+  const orchestrator = { masterId: 'router', allowsWorkerWrite: () => false }
+  const defaults = toolHost(directory, orchestrator)
+  try { expect(defaults.tools.has('remote_ops_resource_exec')).toBe(false) } finally { await defaults.dispose() }
+  const tools = toolHost(directory, orchestrator, { nonProductionSshCommands: true })
+  const request = { environment: 'dev2', host: id, command: 'docker exec api pwd' }
+  try {
+    await expect(tools.run('exec', request, ordinary)).rejects.toMatchObject({ code: 'remote/untrusted' })
+    await expect(tools.run('exec', request, worker)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    await expect(tools.run('exec', request, websiteAgent('router'))).rejects.toThrow('not the router or a subagent')
+    await expect(tools.run('exec', request, { id: 'child', session: { header: { parentSession: ordinary.id } } })).rejects.toThrow('subagent')
+    await expect(tools.run('exec', request, ordinary, {})).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    for (const extra of [{ host: undefined }, { host: 'other.invalid' }, { command: ' ' }, { command: 'id\0echo' },
+      { command: '界'.repeat(22_000) }, { production: false }, { nonProductionSshCommands: true }]) {
+      await expect(tools.run('exec', { ...request, ...extra }, ordinary)).rejects.toMatchObject({ name: 'ZodError' })
+    }
+    const trusted = await h.remote.store.trustHost(environment, id, 2, fingerprint)
+    const sharedCopy = await h.remote.store.transferRecord(environment, id, { revision: trusted.revision, destination: SHARED_ENVIRONMENT, mode: 'copy' })
+    const sharedHost = sharedCopy.environments.find(env => env.shared)!.hosts[0]!.id
+    await expect(tools.run('exec', { ...request, environment: SHARED_ENVIRONMENT, host: sharedHost }, ordinary))
+      .rejects.toMatchObject({ code: 'resource_not_allowed' })
+    const other = await h.remote.store.createEnvironment({ revision: sharedCopy.revision, name: '2.0 生产环境', production: false })
+    const destination = other.environments.find(env => env.name === '2.0 生产环境')!.id
+    const copy = await h.remote.store.transferRecord(environment, id, { revision: other.revision, destination, mode: 'copy' })
+    const copied = copy.environments.find(env => env.id === destination)!.hosts[0]!.id
+    await expect(tools.run('exec', { ...request, host: copied }, ordinary)).rejects.toMatchObject({ code: 'resource_not_found' })
+    const inventory = () => tools.tools.get('remote_ops_inventory')!({}, { signal: AbortSignal.timeout(5000) })
+    const eligibility = (canExec: boolean) => ({ environments: expect.arrayContaining([id, copied].map(host =>
+      expect.objectContaining({ servers: [expect.objectContaining({ id: host, canExec })] }))) })
+    expect(await inventory()).toMatchObject(eligibility(true))
+    const marked = await h.call('PUT', `environments/${destination}`, { revision: copy.revision, name: 'test', production: true })
+    expect(marked.status).toBe(200)
+    expect(await inventory()).toMatchObject(eligibility(false))
+    await expect(tools.run('exec', request, ordinary)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    await expect(tools.run('exec', { ...request, environment: destination, host: copied }, ordinary))
+      .rejects.toMatchObject({ code: 'resource_not_allowed' })
+    await h.call('PUT', `environments/${destination}`, { revision: marked.body.revision, name: 'test', production: false })
+    expect(await inventory()).toMatchObject(eligibility(true))
+  } finally { await tools.dispose() }
+})
 
 it('requires an allowed statement and a trusted saved SSH host before connecting', async () => {
   const h = await host(), { environment, id: hostId } = await h.create()

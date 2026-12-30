@@ -6,7 +6,7 @@ import ssh2 from 'ssh2'
 import { z } from 'zod'
 import { normalizeName } from './inventory.ts'
 import {
-  EnvironmentWriteSchema, FingerprintSchema, HostAuthSchema, HostWriteSchema, PostgresResourceSchema,
+  EnvironmentUpdateSchema, EnvironmentWriteSchema, FingerprintSchema, HostAuthSchema, HostWriteSchema, PostgresResourceSchema,
   PrivateKeySecretSchema, RemoteManagementError, ResourceWriteSchema, RevisionSchema, WebsiteResourceSchema, type EnvironmentWrite,
   RecordTransferSchema, type RecordTransfer,
   type HostCredentials, type HostWrite, type ManagedHost, type ManagedResource, type ManagedView, type PrivateKeySecret, type ResourceWrite,
@@ -241,12 +241,12 @@ export class ManagedStore {
 
   updateEnvironment(id: string, input: EnvironmentWrite): Promise<ManagedView> {
     return this.#execute(async state => {
-      const parsed = parseInput(EnvironmentWriteSchema, input)
+      const parsed = parseInput(EnvironmentUpdateSchema, input)
       assertRevision(state, parsed.revision)
       if (id === SHARED_ENVIRONMENT) throw new RemoteManagementError(400, 'shared_environment', 'The built-in shared environment cannot be renamed or changed.')
       const environment = findEnvironment(state, id)
-      const { revision: _, ...fields } = parsed
-      Object.assign(environment, fields)
+      const { revision: _, production = environment.production, ...fields } = parsed
+      Object.assign(environment, fields, { production })
       return this.#commit(state)
     })
   }

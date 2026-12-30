@@ -5,6 +5,8 @@ import { afterEach, expect, it } from 'vitest'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { assertObjectJsonSchema, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { apply, Config } from '../src/remote-ops/index.ts'
 import { ManagedRemoteOps } from '../src/remote-ops/managed.ts'
 import { ManagedStore } from '../src/remote-ops/managed-store.ts'
 import { hostFingerprint, probeHostKey, runManagedSsh } from '../src/remote-ops/managed-ssh.ts'
@@ -110,6 +112,61 @@ it('authenticates with a saved encrypted private key only after a verified host 
   expect(duplicate.id).not.toBe(host.id)
   expect(await remote.test(destination, duplicate.id, { revision: copied.revision }, signal())).toMatchObject({ ok: true })
 })
+it('runs one exact SSH command on the selected development or test host, with the real exit status', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-ssh-exec-'))
+  const store = new ManagedStore(directory)
+  disposals.push(async () => { await store.close(); await rm(directory, { recursive: true, force: true }) })
+  const dev = await sshServer({ output: 'inside\n' }), test = await sshServer({ code: 7 })
+  async function save(name: string, local: typeof dev) {
+    const created = await store.createEnvironment({ revision: (await store.view()).revision, name, aliases: [name.slice(-4)] })
+    const environment = created.environments.find(item => item.name === name)!.id
+    const saved = await store.createHost(environment, { revision: created.revision, name: 'app', host: local.host,
+      port: local.port, username: local.username, password: secret })
+    const host = saved.environments.find(item => item.id === environment)!.hosts[0]!.id
+    await store.trustHost(environment, host, saved.revision, local.fingerprint)
+    return { environment, host }
+  }
+  const first = await save('2.0版本开发环境', dev), second = await save('2.0测试环境', test)
+  const tools = new Map<string, ToolDefinition>()
+  const worker = { id: 'worker-ssh', session: { header: {} } }
+  let dispose!: () => Promise<void>
+  apply({ get: (name: string) => name === 'orchestrator' ? { allowsWorkerWrite: (agent: unknown) => agent === worker } : undefined,
+    on: () => () => {}, effect: (start: () => typeof dispose) => { dispose = start() },
+    tools: { register: (tool: ToolDefinition) => { tools.set(tool.name, tool); return () => tools.delete(tool.name) } },
+  } as never, Config({ stateDir: directory, nonProductionSshCommands: true }))
+  try {
+    const agent = { id: 'ordinary', session: { header: {} } }
+    const call = (name: string, args: object, caller = agent) => tools.get(name)!.execute(args, { agent: caller, signal: signal() } as never)
+    const inventory = await call('remote_ops_inventory', {})
+    expect(inventory).toMatchObject({ environments: expect.arrayContaining([first, second].map(target => expect.objectContaining({
+      id: target.environment, servers: [expect.objectContaining({ id: target.host, canExec: true })],
+    }))) })
+    const tool = 'remote_ops_resource_exec'
+    assertObjectJsonSchema(tools.get(tool)!.parameters)
+    const command = `set -e\ndocker exec app sh -c 'printf "%s" "$PWD" | head -1'`
+    const output = await call(tool, { ...first, environment: '开发环境', command })
+    expect(output).toMatchObject({ ...first, ok: true, readOnly: false, stdout: 'inside\n', exitCode: 0 })
+    expect(JSON.stringify(output)).not.toContain(secret)
+    const compose = 'docker compose -f compose.test.yml ps'
+    expect(await call(tool, { ...second, command: compose }, worker)).toMatchObject({
+      ...second, ok: false, exitCode: 7, stderr: 'fixture stderr\n', error: expect.stringContaining('7'),
+    })
+    // The same tool instance must follow a cutover, even if its previous inventory is still in the conversation.
+    const created = await store.createEnvironment({ revision: (await store.view()).revision, name: 'green', production: true })
+    const destination = created.environments.find(item => item.name === 'green')!.id
+    const moved = await store.transferRecord(first.environment, first.host, { revision: created.revision, destination, mode: 'move' })
+    const next = { environment: destination, host: first.host, command: 'pwd' }
+    await expect(call(tool, { ...first, command })).rejects.toMatchObject({ code: 'resource_not_found' })
+    await expect(call(tool, next, worker)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    const unmarked = await store.updateEnvironment(destination, { revision: moved.revision, name: '2.0 生产环境', production: false })
+    expect(await call(tool, { ...next, environment: '2.0 生产环境' }, worker)).toMatchObject({ ok: true, host: first.host })
+    await store.updateEnvironment(destination, { revision: unmarked.revision, name: '开发', production: true })
+    await expect(call(tool, next)).rejects.toMatchObject({ code: 'resource_not_allowed' })
+    expect(dev.commands).toEqual([command, 'pwd'])
+    expect(test.commands).toEqual([compose])
+  } finally { await dispose() }
+})
+
 it('returns fixed authentication failure text without the secret or server protocol details', async () => {
   const local = await sshServer({ failAuth: true })
   const value = await runManagedSsh(local, undefined, signal(), limits)

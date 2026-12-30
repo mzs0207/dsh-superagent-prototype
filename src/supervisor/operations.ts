@@ -1,8 +1,9 @@
 /** Interpret bounded tool receipts locally. Neither target fingerprints nor payloads are model evidence. */
 import { key } from '../core/ids.ts'
+import { simpleRead } from './commands.ts'
 
 export interface Operation {
-  kind: 'database' | 'website' | 'inspection' | 'push' | 'remote' | 'health' | 'backup'
+  kind: 'database' | 'website' | 'inspection' | 'push' | 'remote' | 'ssh' | 'health' | 'backup'
   target: string
   write: boolean
   database?: string
@@ -23,6 +24,10 @@ const string = (v: unknown) => typeof v === 'string' ? v : ''
 
 export function remoteOperation(name: string, args: Record<string, unknown>): Operation | undefined {
   const resource = string(args.resource), environment = string(args.environment)
+  if (name === 'remote_ops_resource_exec') {
+    const command = string(args.command)
+    return { kind: 'ssh', write: !simpleRead(command), target: key(name, string(args.host), command) }
+  }
   if (name === 'remote_ops_resource_sql') {
     if (args.mode !== 'read' && args.mode !== 'write' && args.mode !== 'preview') return
     const database = key(resource || environment, string(args.database))
@@ -120,6 +125,9 @@ export function operationReceipt(op: Operation, text: string, error: boolean, co
   }
   const body = record(parse(text))
   if (body?.ok === false) {
+    if (op.kind === 'ssh' && typeof body.exitCode === 'number' && !body.timedOut && !body.cancelled) {
+      return { state: 'failed', cause: 'rejected' }
+    }
     if (op.write && !(typeof body.status === 'number' && body.status >= 400 && body.status < 500 && body.status !== 408)) {
       return { state: 'unknown', cause: 'transport' }
     }

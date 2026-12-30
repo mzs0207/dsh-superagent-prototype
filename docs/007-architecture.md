@@ -447,7 +447,7 @@ The independent remote-ops tool plugin preserves legacy inventoryFile/OpenSSH mo
 | `src/client/marks.ts` | The marks of the states the views classify: a Ticket's or a Thread's stage, a Source's state and a Decision's outcome, each as a dot, an icon, a tone and a label |
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
-| `src/remote-ops/index.ts` | Independent DSH plugin: locks the managed vault, registers its management page and read-only tools, drains work before releasing the lock |
+| `src/remote-ops/index.ts` | Independent DSH plugin: locks the managed vault, registers its management page, diagnostics and scoped resource tools, drains work before releasing the lock |
 | `src/remote-ops/inventory.ts` | Bounded, dynamically read JSON environment/server inventory; strict schemas, normalized exact selectors and credential-free discovery |
 | `src/remote-ops/commands.ts` | All-target preflight, fixed read-only Docker/Linux commands, shell-data quoting and hardened noninteractive OpenSSH argv |
 | `src/remote-ops/runner.ts` | Bounded stdout/stderr, timeout/cancellation/process-group cleanup, shared connection slots for tests/probes/diagnostics, managed transport adapter and per-server evidence without workspace switching |
@@ -463,7 +463,7 @@ The independent remote-ops tool plugin preserves legacy inventoryFile/OpenSSH mo
 | `src/remote-ops/api.ts`, `http.ts` | Independent `/environment-resources` page and credential-safe management API on the local DSH web server |
 | `src/remote-ops/client.tsx`, `page.tsx`, `theme.css` | Shared bilingual settings and standalone UI: connection and catalog CRUD, record transfers, import/export, Git summaries, ephemeral credentials and SSH trust |
 
-The Source entries under `src/sources` are built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./gitlab-watch`, `./zentao-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts them alongside the main plugin, with Feishu disabled. The independent `./remote-ops` entry registers before managed Sessions compute their inherited tool allowlist; an empty inventoryFile prevents SSH connections.
+The Source entries under `src/sources` are built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./gitlab-watch`, `./zentao-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts them alongside the main plugin, with Feishu disabled. The independent `./remote-ops` entry registers before managed Sessions compute their inherited tool allowlist. An empty `inventoryFile` selects the managed vault. When `nonProductionSshCommands` is enabled, inventory and execution both check the current production flag.
 
 ## Tests
 

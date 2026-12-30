@@ -92,6 +92,28 @@ OMS 限 `/api/oms/`、社区限 `/api/`（不含 OMS）、禅道限 `/api.php/v1
 
 界面只获取认证方式等配置元数据，诊断工具不返回密码、密文、密钥路径或认证材料；日志本身仍可能含业务秘密。SSH 凭据通过 SSH2 库在内存中使用，不经过进程参数、环境变量或明文临时文件。当前不复用 dsh-remote 的凭据。
 
+### 在指定环境执行 SSH 命令
+
+普通会话和工单仍有效的 Worker 可通过 `remote_ops_resource_exec` 在一台已信任的主机上执行命令，包括 `docker exec`、Compose 和宿主机脚本。**命令具有所存 SSH 账号的全部权限，可能修改数据、重启服务或读取秘密。** 命令和输出会进入会话历史，不要传入密码或输出完整环境变量。
+
+默认关闭。先核对所有环境的**生产标记**，再在私有 profile 的 `dsh-superagent-remote-ops.config` 里设置 `nonProductionSshCommands: true`（见[示例](../examples/profile.cordis.patch.yml)）并重新加载插件。保持 `inventoryFile` 为空。此开关对全部托管环境生效，不按名称、别名或环境 ID 授权。
+
+- **勾选生产**：只保留固定 SSH 诊断。公用环境、与生产主机共用 SSH 地址端口或可信指纹的主机也不能执行任意命令。
+- **未勾选生产**：已信任主机可执行命令，即使环境名称含「生产」。新建环境默认未勾选。
+- 保存标记或迁移主机后，下一次查询和执行即按最新台账判断，无需重启。仅改名不改变标记。变更不会中断已发出的远程命令。
+
+先在 `remote_ops_inventory` 找 `canExec: true` 的服务器，用 `remote_ops_inspect` 的 `containers` 查实际容器名。例如：
+
+```json
+{
+  "environment": "开发环境V2",
+  "host": "22222222-2222-4222-8222-222222222222",
+  "command": "docker exec api-1 sh -c 'pwd && ls /app'"
+}
+```
+
+`host` 必须是该环境中的服务器 UUID，不对所有主机批量执行。命令可多行，最多 64 KiB；每次独立执行，无交互终端或后续输入，不使用 `-it`。限时 30 秒，标准输出与错误合计最多返回 64 KiB。检查 `exitCode`、`truncated`、`timedOut` 和 `cancelled`；断开连接不保证远端进程停止，写操作中断后先核对实际状态再决定是否重试。
+
 ### 与旧台账的关系
 
 默认 `inventoryFile` 为空时，原有 `remote_ops_inventory` / `remote_ops_inspect` 自动使用此 UI 管理的环境。若显式设置 `inventoryFile`，诊断工具优先使用旧文件/OpenSSH 模式，不混合两套目标；要让新建主机参与诊断，请清空该配置并重新加载插件。下文是兼容旧台账的高级配置方式。
@@ -102,7 +124,7 @@ OMS 限 `/api/oms/`、社区限 `/api/`（不含 OMS）、禅道限 `/api.php/v1
 
 - 一个环境可登记多台 Linux 主机，支持自定义名称和中文别名。
 - 同一对话按环境逐台采集，返回每台服务器的目标、退出码、输出、耗时、超时和截断状态，不修改当前工作目录/远程工作区。
-- SSH 诊断仅允许固定只读动作；`file_sha256` 使用受限 `docker exec` 计算容器文件指纹，不开放任意命令、交互终端、重启、部署、删除、配置或环境变量查询。PostgreSQL 工具单独使用绑定台账数据库的临时 SSH 通道，不提供通用端口转发或 Shell。
+- `remote_ops_inspect` 仅允许固定只读动作；`file_sha256` 使用受限 `docker exec` 计算容器文件指纹。其他 SSH 命令使用单独授权的 `remote_ops_resource_exec`。PostgreSQL 工具单独使用绑定台账数据库的临时 SSH 通道，不提供通用端口转发或 Shell。
 - 当前已安装的第三方 [dsh-remote](https://github.com/flymysql/dsh-remote) 仍负责交互式 SSH、密码登录、终端和远程工作区。本插件不读取其机器注册文件或密码，不依赖内部连接池，也不会自动导入旧 skill 中的真实服务器地址。
 - UI 管理的主机使用加密保存的密码或私钥；可选旧台账使用本机 OpenSSH 身份：密钥、ssh-agent、`~/.ssh/config`、ProxyJump、Kerberos 等。仅保存在 dsh-remote 中的凭据不会自动复用；需要 OTP 或交互式终端时继续使用原插件。
 
@@ -166,7 +188,7 @@ Host bastion
 字段：
 
 - `id` 为稳定标识；环境 `label` 和 `aliases` 也可精确选择目标。不使用模糊匹配或默认生产环境。规范化后冲突的环境名会拒绝加载。
-- `production: true` 标注生产环境，便于结果识别，**不是权限隔离开关**。所有环境只允许相同的只读动作。
+- 旧文件台账中的 `production: true` 标注生产环境，便于结果识别，**不是权限隔离开关**。旧文件模式仅支持只读诊断。
 - `servers[].host` 是 SSH alias、域名或 IP，不是 URL，不带 `user@` 或 shell 参数。旧台账的 `servers[].projects` 会被忽略。
 - 可选服务器字段 `sudo: true` 仅使固定 Docker 命令使用 `sudo -n docker`，不支持交互密码；不授予其他 shell 命令。优先直接配置最小权限诊断账号。
 - 台账严格校验未知字段，不能写 `password`、`passphrase` 或自定义命令。台账有大小上限；每次调用重新读取，修改后不必重启。

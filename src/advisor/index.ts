@@ -68,6 +68,9 @@ function operation({ name, arguments: args }: ToolExecution, checkDelivery: bool
   if (INSPECTIONS.has(name)) return 'read'
   if (name === 'remote_ops_resource_write') return 'remote-write'
   if (!args || typeof args !== 'object') return
+  if (name === 'remote_ops_resource_exec' && 'command' in args && typeof args.command === 'string') {
+    return simpleRead(args.command) ? 'read' : 'remote-write'
+  }
   if (name === 'remote_ops_resource_sql' && 'mode' in args) {
     if (args.mode === 'read') return 'read'
     if (args.mode === 'write') return 'remote-write'
