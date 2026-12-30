@@ -25,6 +25,11 @@ const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
   ['An out-of-scope proactive ticket ends as dropped', 'work', ['stop and report dropped without expanding scope'], ['report blocked internally']],
   ['An out-of-scope proactive ticket ends as dropped', 'team/scope', ['report blocked, or dropped on a proactive ticket']],
   ['A report is progress, ready, blocked, failed or dropped', 'work', ['Call orchestrator_report with progress, ready, blocked, failed or dropped;']],
+  ['Completed work is ready even when nobody needs to act; dropped is not successful delivery', 'work',
+    ['Report ready for completed work after self-review and passing checks, even if nobody needs to act.',
+      'Report dropped only when there is no actionable work or deliverable:',
+      'not reproduced, not a defect, decision tracked elsewhere or no request'],
+    ['If no human action remains, report dropped']],
   // The assessment rules are stated once, in the main Session's admission text, which orchestrator_eval no longer repeats.
   ['An assessment judges every enabled rule and accepts only a settled, bounded change', 'dispatch', [], ['Submit rule_assessments']],
   ['An assessment judges every enabled rule and accepts only a settled, bounded change', 'admission',
