@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { createToolResultMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { createToolResultMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, expect, it, vi } from 'vitest'
 import { registerRemoteHttp } from '../src/remote-ops/http.ts'
@@ -112,6 +112,83 @@ it('rejects expired/revision-stale challenges, arbitrary trust fingerprints and 
   expect((await h.call('DELETE', created.path, { revision: 2 })).status).toBe(409)
   expect(h.run).not.toHaveBeenCalled()
 })
+it.each(['cancel', 'timeout'])('ends a managed inspection while the inventory read is stuck (%s)', async reason => {
+  const h = await host(), { environment, id } = await h.create()
+  const view = await h.remote.store.trustHost(environment, id, 2, fingerprint)
+  const gate = Promise.withResolvers<ManagedView>(), ctl = new AbortController()
+  vi.spyOn(h.remote.store, 'view').mockReturnValueOnce(gate.promise)
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const inspect = h.remote.inspect({ environment, action: 'status' }, ctl.signal)
+  const ended = expect(inspect).rejects.toMatchObject({ code: reason === 'cancel' ? 'remote/cancelled' : 'remote/timeout' })
+  if (reason === 'cancel') ctl.abort()
+  else await vi.advanceTimersByTimeAsync(30_000)
+  await ended
+  gate.resolve(view)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(h.run).not.toHaveBeenCalled()
+})
+
+it('uses the original inspection deadline while both SSH slots are occupied and removes the expired waiter', async () => {
+  const h = await host(), { environment, id } = await h.create()
+  const view = await h.remote.store.trustHost(environment, id, 2, fingerprint)
+  const busy = Promise.withResolvers<ProcessResult>(), full = Promise.withResolvers<void>()
+  h.run.mockImplementation(() => {
+    if (h.run.mock.calls.length === 2) full.resolve()
+    return busy.promise
+  })
+  const ctl = new AbortController()
+  const active = Promise.all([1, 2].map(() => h.remote.test(environment, id, { revision: view.revision }, ctl.signal)))
+  await full.promise
+  try {
+    const read = Promise.withResolvers<ManagedView>()
+    vi.spyOn(h.remote.store, 'view').mockReturnValueOnce(read.promise)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const queued = h.remote.inspect({ environment, action: 'status' }, ctl.signal)
+    const rejection = expect(queued).rejects.toMatchObject({ code: 'remote/timeout' })
+    await vi.advanceTimersByTimeAsync(20_000)
+    read.resolve(view)
+    await vi.advanceTimersByTimeAsync(10_000)
+    await rejection
+  } finally {
+    vi.useRealTimers()
+    busy.resolve(processResult())
+    await active
+  }
+  expect(h.run).toHaveBeenCalledTimes(2)
+  await expect(h.remote.inspect({ environment, action: 'status' }, ctl.signal)).resolves.toMatchObject({ ok: true })
+  expect(h.run).toHaveBeenCalledTimes(3)
+})
+
+it('shares one deadline across inspection hosts and stops fan-out on expiry', async () => {
+  const h = await host(), { environment, id } = await h.create()
+  let view = await h.remote.store.trustHost(environment, id, 2, fingerprint)
+  for (const name of ['second', 'third']) {
+    const next = await h.remote.store.createHost(environment, { name, revision: view.revision, host: `${name}.invalid`, username: 'ops', password: secret })
+    const added = next.environments[0]!.hosts.find(item => item.name === name)!
+    view = await h.remote.store.trustHost(environment, added.id, next.revision, fingerprint)
+  }
+  const first = Promise.withResolvers<ProcessResult>(), started = Promise.withResolvers<void>(), second = Promise.withResolvers<AbortSignal>()
+  h.run.mockImplementationOnce(() => { started.resolve(); return first.promise })
+    .mockImplementationOnce(async (_host, _command, active) => {
+      const cancelled = Promise.withResolvers<void>()
+      active.addEventListener('abort', () => cancelled.resolve(), { once: true })
+      second.resolve(active)
+      await cancelled.promise
+      return processResult({ ok: false, timedOut: true })
+    })
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const work = h.remote.inspect({ environment, action: 'status' }, new AbortController().signal)
+  const rejected = expect(work).rejects.toMatchObject({ code: 'remote/timeout' })
+  await started.promise
+  await vi.advanceTimersByTimeAsync(28_000)
+  first.resolve(processResult())
+  const active = await second.promise
+  await vi.advanceTimersByTimeAsync(2_000)
+  await rejected
+  expect(active.aborted).toBe(true)
+  expect(h.run).toHaveBeenCalledTimes(2)
+})
+
 it('uses pinned SSH for direct Docker diagnostics without configuring a Compose project', async () => {
   const h = await host(), created = await h.create()
   const value = await h.remote.inventory()
@@ -804,6 +881,27 @@ it('requires an allowed statement and a trusted saved SSH host before connecting
   } finally { await tools.dispose() }
 })
 
+it('includes slow approval in the SQL deadline and never opens a tunnel on a late approval', async () => {
+  const h = await host(), { environment, id } = await h.create()
+  const db = await h.remote.store.saveResource(environment, undefined, { revision: 2, type: 'postgresql', name: 'PG',
+    host: 'db.example.invalid', database: 'app', username: 'ops', password: secret })
+  await h.remote.store.trustHost(environment, id, db.revision, fingerprint)
+  const gate = Promise.withResolvers<boolean>(), entered = Promise.withResolvers<void>()
+  const forward = vi.spyOn(managedSsh, 'withManagedSshForward').mockRejectedValue(new Error('Unexpected dispatch'))
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const work = h.remote.databaseSql({ environment, host: id, resource: db.environments[0]!.resources![0]!.id, sql: 'DELETE FROM items',
+      mode: 'write', expectedRows: 1 }, new AbortController().signal, () => { entered.resolve(); return gate.promise }, false)
+    const rejected = expect(work).rejects.toMatchObject({ code: 'remote/timeout', message: expect.stringContaining('No COMMIT was sent') })
+    await entered.promise
+    await vi.advanceTimersByTimeAsync(30_000)
+    await rejected
+    gate.resolve(true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(forward).not.toHaveBeenCalled()
+  } finally { vi.useRealTimers(); forward.mockRestore() }
+})
+
 it('routes production SELECT through the pinned host without a plan or code, but never accepts a write as a read', async () => {
   const h = await host(), { environment, id } = await h.create()
   const prod = await h.remote.store.updateEnvironment(environment, { revision: 2, name: 'live', production: true })
@@ -862,12 +960,12 @@ it('lets ordinary sessions and admitted Workers reach non-production SQL without
   } finally { await tools.dispose() }
 })
 
-function sqlJournal() {
+function writeJournal(name = 'remote_ops_resource_sql') {
   const id = SessionId('same-turn-sql'), session = Session.create(id)
   session.append('turn/start', { turn: 1 })
   const record = (args: object, text: string, code?: string) => {
     const turn = 1, step = session.seq, callId = ToolCallId(`sql-${step}`)
-    const call = session.append('tool/call', { turn, step, callId, name: 'remote_ops_resource_sql', arguments: JSON.stringify(args) })
+    const call = session.append('tool/call', { turn, step, callId, name, arguments: JSON.stringify(args) })
     session.append('tool/result', { turn, step,
       message: createToolResultMessage({ callId, content: [{ type: 'text', text }], isError: code !== undefined }),
       ...(code ? { error: { name: 'HarnessError', code } } : {}) }, { surfaceOp: 'append', sourceEventSeqs: [call.seq] })
@@ -875,7 +973,55 @@ function sqlJournal() {
   return { agent: { id, session }, record }
 }
 
-it.each(['unknown', 'committed', 'aborted'] as const)(
+it.each([[0, 'ssh_command_exit_zero'], [7, 'ssh_command_exit_nonzero']] as const)(
+  'preserves production SSH exit %i on interrupted output and refuses a fresh plan in the next turn', async (exitCode, code) => {
+    const h = await host(), { environment, id } = await h.create()
+    const env = await h.remote.store.updateEnvironment(environment, { revision: 2, production: true, name: 'production' })
+    await h.remote.store.trustHost(environment, id, env.revision, fingerprint)
+    const { app } = await bindAuthenticator(h.remote.store)
+    const run = vi.spyOn(managedSsh, 'runManagedSsh').mockResolvedValue(processResult({ ok: false, commandState: 'exited', cancelled: true, exitCode }))
+    const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router', allowsWorkerWrite: () => false }, { productionSshWrites: true })
+    const { agent, record } = writeJournal('remote_ops_resource_ssh_write')
+    const input = { environment, host: id, command: 'restart service' }
+    const prompt = (text: string) => agent.session.append('user/message', createUserMessage({ source: { kind: 'user', rpcId: 'owner' } as never,
+      content: [{ type: 'text', text }] }), { surfaceOp: 'append' })
+    try {
+      prompt('重启服务')
+      const plan = await tools.run('ssh_write', { ...input, mode: 'plan' }, agent) as { planId: string }
+      const action = { ...input, mode: 'execute', planId: plan.planId }
+      prompt(`执行 ${plan.planId} ${app.generate()}`)
+      const failure = await tools.run('ssh_write', action, agent).catch((error: Error) => error)
+      expect(failure).toMatchObject({ code, message: expect.stringContaining(`status ${exitCode}`) })
+      record(action, (failure as Error).message, code)
+      agent.session.append('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } })
+      agent.session.append('turn/start', { turn: 2 })
+      prompt('继续')
+      await expect(tools.run('ssh_write', { ...input, mode: 'plan' }, agent)).rejects.toMatchObject({ code: 'ssh_retry_not_safe' })
+      expect(run).toHaveBeenCalledOnce()
+    } finally { await tools.dispose(); run.mockRestore() }
+  })
+
+it.each(['ssh_command_unknown', 'ABORTED', 'TOOL_OUTCOME_UNKNOWN', 'ssh_command_exited', 'ssh_command_exit_zero', 'ssh_command_exit_nonzero'])(
+  'refuses to repeat an interrupted production SSH command in a later turn after %s', async code => {
+  const h = await host(), { environment, id } = await h.create()
+  await h.remote.store.updateEnvironment(environment, { revision: 2, production: true, name: 'production' })
+  const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router', allowsWorkerWrite: () => false }, { productionSshWrites: true })
+  const { agent, record } = writeJournal('remote_ops_resource_ssh_write')
+  const input = { environment, host: id, command: 'restart service' }
+  record({ ...input, mode: 'execute', planId: 'S0123456789ab' }, 'interrupted', code)
+  agent.session.append('turn/end', { turn: 1, reason: { kind: 'interrupted' } })
+  agent.session.append('turn/start', { turn: 2 })
+  agent.session.append('user/message', createUserMessage({ source: { kind: 'user', rpcId: 'owner' } as never,
+    content: [{ type: 'text', text: '继续' }] }), { surfaceOp: 'append' })
+  try {
+    const block = code.startsWith('ssh_command_exit') ? 'ssh_retry_not_safe' : 'ssh_command_unknown'
+    await expect(tools.run('ssh_write', { ...input, mode: 'plan' }, agent)).rejects.toMatchObject({ code: block })
+    await expect(tools.run('ssh_write', { ...input, mode: 'plan', command: 'another command' }, agent))
+      .rejects.toMatchObject({ code: 'remote/untrusted' })
+  } finally { await tools.dispose() }
+})
+
+it.each(['unknown', 'committed', 'aborted', 'interrupted', 'acknowledged'] as const)(
   'blocks a legacy SQL write with outcome %s before and after adding a database', async outcome => {
   const h = await host(), { environment, id: hostId } = await h.create()
   const path = `environments/${environment}/resources`
@@ -884,27 +1030,29 @@ it.each(['unknown', 'committed', 'aborted'] as const)(
   const resource = added.body.environments[0]!.resources![0]!.id
   const write = { environment, host: hostId, resource, mode: 'write', sql: 'UPDATE items SET cover = NULL WHERE id = 7',
     verifySql: 'SELECT true', expectedRows: 1 }
-  const { agent, record } = sqlJournal()
+  const { agent, record } = writeJournal()
   const tools = toolHost(join(h.dir, 'remote-ops'), { masterId: 'router-sql', allowsWorkerWrite: () => false })
   try {
     record({ ...write, mode: 'preview' }, '{"ok":true,"mode":"preview","committed":false,"rowCount":1}')
     await expect(tools.run('sql', write, agent)).rejects.toMatchObject({ code: 'remote/untrusted' })
     if (outcome === 'unknown') {
       record(write, 'Error: The COMMIT result is unknown. Read back the data before retrying.', 'database_commit_unknown')
-    } else if (outcome === 'aborted') {
-      record(write, 'Cancelled', 'ABORTED')
+    } else if (outcome === 'aborted' || outcome === 'interrupted') {
+      record(write, 'Cancelled', outcome === 'aborted' ? 'ABORTED' : 'TOOL_OUTCOME_UNKNOWN')
+    } else if (outcome === 'acknowledged') {
+      record(write, 'Committed before cancellation', 'database_commit_confirmed')
     } else {
       record(write, '{"ok":true,"mode":"write","committed":true,"rowCount":1}')
     }
     record({ ...write, sql: 'UPDATE other SET flag = true WHERE id = 7' }, '{"ok":true,"mode":"write","committed":true,"rowCount":1}')
-    const code = outcome === 'committed' ? 'database_retry_not_safe' : 'database_commit_unknown'
+    const code = outcome === 'committed' || outcome === 'acknowledged' ? 'database_retry_not_safe' : 'database_commit_unknown'
     await expect(tools.run('sql', { ...write, expectedRows: 2 }, agent)).rejects.toMatchObject({ code })
     const expanded = await h.call('PUT', `${path}/${resource}`, {
       ...fields, revision: added.body.revision, additionalDatabases: ['oms_db'],
     })
     expect(expanded.status).toBe(200)
     const retry = { ...write, database: 'oms_db' }
-    if (outcome !== 'committed') retry.sql = 'UPDATE items SET cover = NULL WHERE id = 8'
+    if (code === 'database_commit_unknown') retry.sql = 'UPDATE items SET cover = NULL WHERE id = 8'
     await expect(tools.run('sql', retry, agent)).rejects.toMatchObject({ code })
   } finally { await tools.dispose() }
 })
@@ -921,7 +1069,7 @@ it.each([
   const resource = first.body.environments[0]!.resources![0]!.id
   const second = await h.call('POST', path, { ...fields, revision: first.body.revision, name: 'Other PG', host: 'other.example.invalid' })
   const other = second.body.environments[0]!.resources!.find(item => item.id !== resource)!.id
-  const { agent, record } = sqlJournal()
+  const { agent, record } = writeJournal()
   const write = { environment: selector, resource, host: hostId, database: 'user_db', mode: 'write',
     sql: 'UPDATE items SET hits = hits + 1 WHERE id = 7', expectedRows: 1 }
   record(write, '{"ok":true,"mode":"write","committed":true}')

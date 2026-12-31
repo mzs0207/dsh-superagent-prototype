@@ -95,7 +95,15 @@ function dockerHealth(results: unknown[]) {
 const BLOCKED = /^(?:APPROVAL_|AUTO_REVIEW_|ABORTED_BEFORE_DISPATCH|FS_PERMISSION_|FS_SANDBOX_|database_(?:write_not_authorized|retry_not_safe|statement_not_allowed)|resource_not_allowed|website_(?:write_not_authorized|target_not_allowed)|path_not_allowed|login_required|login_expired)/
 
 export function operationReceipt(op: Operation, text: string, error: boolean, code?: string): Receipt {
-  if (code && BLOCKED.test(code)) return { state: 'blocked' }
+  if (code && (BLOCKED.test(code) || code === 'ssh_retry_not_safe')) return { state: 'blocked' }
+  if (op.write && op.kind === 'database' && code === 'database_commit_confirmed') return { state: 'ok', confirmed: true }
+  if (op.write && op.kind === 'ssh') {
+    // Exit status is process evidence, not independent confirmation of a business change.
+    if (code === 'ssh_command_exit_zero') return { state: 'ok' }
+    if (code === 'ssh_command_exit_nonzero') return { state: 'failed', cause: 'rejected' }
+    if (code === 'ssh_command_exited') return { state: 'unconfirmed' }
+  }
+  if (op.write && (code === 'ssh_command_unknown' || code === 'TOOL_OUTCOME_UNKNOWN')) return { state: 'unknown', cause: 'transport' }
   if (op.kind === 'backup') {
     const digest = /\b(?:[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}|[a-f0-9]{128})\b/i.exec(text)
     return digest && !error && !/^(?:error:|fatal:|pg_dump: error|Traceback )|\[exit code: [1-9]|\[timed out/im.test(text)
@@ -129,6 +137,7 @@ export function operationReceipt(op: Operation, text: string, error: boolean, co
   }
   const body = record(parse(text))
   if (body?.ok === false) {
+    if (op.kind === 'ssh' && body.commandState === 'not_sent') return { state: 'failed', cause: 'transport' }
     if (op.kind === 'ssh' && typeof body.exitCode === 'number' && !body.timedOut && !body.cancelled) {
       return { state: 'failed', cause: 'rejected' }
     }

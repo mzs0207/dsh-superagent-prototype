@@ -19,7 +19,7 @@ import type { DatabaseSqlPlan, DatabaseSqlRequest } from './managed-types.ts'
 import { RemoteOps } from './runner.ts'
 import { registerRemoteHttp } from './http.ts'
 import { ManagedRemoteOps, type DatabaseWriteTarget } from './managed.ts'
-import { DATABASE_SQL_TOOL, requireSafeDatabaseContinuation } from './database-retry.ts'
+import { DATABASE_SQL_TOOL, requireSafeDatabaseContinuation, requireSafeSshContinuation } from './write-retry.ts'
 import { IM_WORDS, wordCount } from '../infra/text.ts'
 
 export const name = 'dsh-superagent-remote-ops'
@@ -244,6 +244,7 @@ async function productionSsh(agent: Agent, ctx: Context, config: RemoteOpsConfig
   const { mode, planId, ...request } = input
   const owner = (sourceId?: string) => productionRequest(agent, ctx, !!liveWorker, config, sourceId, 'ssh')
   const denied = () => new HarnessError('Production SSH requires the owner’s plan confirmation and six-digit Authenticator code in this conversation.', 'resource_not_allowed')
+  requireSafeSshContinuation(agent.session, request)
   if (mode === 'plan') {
     const source = owner()
     if (!source?.text.trim() || confirmationMessage.test(source.text.trim())) throw denied()
@@ -262,8 +263,20 @@ async function productionSsh(agent: Agent, ctx: Context, config: RemoteOpsConfig
 
   const plan = plans.ssh
   if (!plan || planId !== plan.id || !isDeepStrictEqual(request, plan.request)) throw denied()
-  const confirm = await reserveExecution(agent, ctx, plans, plan, inventory, owner, () => plans.ssh === plan, denied)
-  return inventory.exec(plan.request, signal, { environmentId: plan.environmentId, revision: plan.revision, confirm }, liveWorker)
+  const result = await inventory.exec(plan.request, signal, { environmentId: plan.environmentId, revision: plan.revision,
+    authorize: () => reserveExecution(agent, ctx, plans, plan, inventory, owner, () => plans.ssh === plan, denied) }, liveWorker)
+  // DSH replaces normal returns after cancellation with ABORTED; preserve the actual dispatch boundary.
+  if (result.commandState === 'unknown') {
+    throw new HarnessError('The SSH command may have run. Do not repeat it; verify remote state independently.', 'ssh_command_unknown')
+  }
+  if (result.cancelled || result.timedOut || signal.aborted) {
+    if (result.commandState === 'exited') {
+      const code = result.exitCode === null ? 'ssh_command_exited' : result.exitCode === 0 ? 'ssh_command_exit_zero' : 'ssh_command_exit_nonzero'
+      throw new HarnessError(`SSH command exited (status ${result.exitCode ?? 'unavailable'}); output interrupted. Do not repeat it; verify state independently.`, code)
+    }
+    throw new HarnessError('SSH command was not sent.', result.timedOut ? 'remote/timeout' : 'remote/cancelled')
+  }
+  return result
 }
 
 async function websiteWrite(agent: Agent, ctx: Context, config: RemoteOpsConfig, inventory: ManagedRemoteOps,
@@ -400,7 +413,8 @@ export function apply(ctx: Context, config: RemoteOpsConfig): void {
           ctx.logger.error('Environment vault lock was compromised; restart the plugin before using it again')
         } })
         if (config.browserExecutable && !isAbsolute(config.browserExecutable)) throw new Error('browserExecutable must be an absolute path')
-        const inventory = managed = new ManagedRemoteOps(config.stateDir, undefined, config.browserExecutable, () => ctx.get('llm'))
+        const inventory = managed = new ManagedRemoteOps(config.stateDir, undefined, config.browserExecutable, () => ctx.get('llm'),
+          line => ctx.logger?.info(line))
         const web = ctx.get('webServer')
         if (web?.host === '127.0.0.1') disposers.push(registerRemoteHttp(web, managed, stopped.signal, () => ctx.get('llm')))
         disposers.push(ctx.on('agent/disposed', ({ agent }) => { void inventory.releaseOwner(agent) }))
@@ -518,6 +532,10 @@ export function apply(ctx: Context, config: RemoteOpsConfig): void {
               if (request.mode === 'plan') return await stageProductionSql(agent, ctx, worker, config, inventory, request, plans, signal, liveWorker)
               const plan = plans.sql
               const result = await inventory.databaseSql(request, signal, authorizeDatabase(agent, ctx, worker, config, plans, inventory), config.productionSql, liveWorker)
+              if (signal.aborted && result.committed) {
+                throw new HarnessError('COMMIT was acknowledged before interruption. Do not execute it again.', 'database_commit_confirmed')
+              }
+              if (signal.aborted) throw new HarnessError('Preview interrupted; no COMMIT was sent.', 'remote/cancelled')
               if (request.mode !== 'preview' || !plan || plan.id !== request.planId || plans.sql !== plan || Date.now() >= plan.expires) return result
               const confirmation = offerConfirmation(agent, ctx, config, plans, plan, '提交', worker
                 ? `生产 SQL ${plan.id} 已预演并回滚：${result.database}，影响 ${result.rowCount} 行。核对原计划后，使用下一轮动态码确认实际提交。` : '')

@@ -73,6 +73,8 @@
 
 同一会话中已提交的相同 SQL 不会再次执行；同一库存在结果不明的提交时，先走只读渠道核对，不盲目重试。连接失败重试时，沿用原主机、数据库、SQL、验证语句和预期行数。
 
+中断或超时时，尚未发出 `COMMIT` 就不再提交；已发送但未收到回执时按 `database_commit_unknown` 处理，不能假定已回滚。已经收到提交确认的操作不会因为连接关闭缓慢而要求重新执行。
+
 生产 SQL 查询直接用 `mode: "read"`，仍需信任同环境 SSH 主机并选定已登记的库。生产 SQL **写入和预演**默认关闭；在私有 profile 的 `dsh-superagent-remote-ops` 设置 `productionSql: true` 后，可从 DSH 桌面或手机发起生产写入计划。飞书确认另需配置 `productionSqlFeishuOwner`（同一机器人应用下该用户的 `open_id`）；Worker 必须在明确的有效工单里，并获准使用该数据库。群聊、转发、历史回补、自动工单、旧手机网关及共享会话不能确认生产写入。
 
 1. 本人发出任务请求。Agent 用 `mode: "plan"` 准备生产计划，展示目标环境、库、完整 SQL、可选验证 SQL 和预期行数。SSH 主机的指纹必须已信任，否则不生成计划或发送确认通知。此步只读本机台账，不连接数据库。
@@ -151,7 +153,9 @@ OMS 限 `/api/oms/`、社区限 `/api/`（不含 OMS）、禅道限 `/api.php/v1
 }
 ```
 
-`host` 必须是该环境中的服务器 UUID，不对所有主机批量执行。命令可多行，最多 64 KiB；每次独立执行，无交互终端或后续输入，不使用 `-it`。限时 30 秒，标准输出与错误合计最多返回 64 KiB。检查 `exitCode`、`truncated`、`timedOut` 和 `cancelled`；断开连接不保证远端进程停止，写操作中断后先核对实际状态再决定是否重试。
+`host` 必须是该环境中的服务器 UUID，不对所有主机批量执行。命令可多行，最多 64 KiB；每次独立执行，无交互终端或后续输入，不使用 `-it`。托管 SSH 命令和 SQL 操作各自共用 30 秒期限，包含排队、连接和执行；手动中断后不等待远端确认关闭。标准输出与错误合计最多返回 64 KiB。
+
+除 `exitCode`、`truncated`、`timedOut` 和 `cancelled` 外，SSH 命令的 `commandState` 区分未发送（`not_sent`）、已收到退出状态（`exited`）和结果不明（`unknown`）。中断不保证远端进程停止。生产写命令结果不明，或已收到退出状态但输出被中断时，同一会话拒绝重放同一主机上的相同命令。退出码 0 不代表业务状态已核实，仍须通过只读查询确认。运行日志记录阶段耗时、取消或超时时间和退出状态，不记录命令、SQL、凭据或远程输出。
 
 ### 与旧台账的关系
 
@@ -247,7 +251,7 @@ Host bastion
     maxConcurrent: 2
 ```
 
-默认 `inventoryFile` 为空时，工具使用 `stateDir` 指定的台账；两者都为空时工具提示待配置，管理页面不挂载。保存配置本身不连接服务器。上述超时、输出、并发选项仅适用于旧文件/OpenSSH 模式：`timeoutSeconds` 1..120，`maxOutputBytes` 1KiB..1MiB，`maxConcurrent` 1..8。UI 管理的 SSH 固定每连接 30 秒、每机 64KiB 输出，指纹获取、测试和诊断共用 2 个并发连接槽。
+默认 `inventoryFile` 为空时，工具使用 `stateDir` 指定的台账；两者都为空时工具提示待配置，管理页面不挂载。保存配置本身不连接服务器。上述超时、输出、并发选项仅适用于旧文件/OpenSSH 模式：`timeoutSeconds` 1..120，`maxOutputBytes` 1KiB..1MiB，`maxConcurrent` 1..8。UI 管理的 SSH 固定每次调用 30 秒、每机 64KiB 输出，指纹获取、测试和诊断共用 2 个并发连接槽。多机诊断从读取台账开始计时，所有主机共用这 30 秒，排队也计入期限。
 
 独立使用时，在安装了同一包的 DSH profile 中仅插入 `name: dsh-superagent/remote-ops`，配置插件的 `stateDir`；无需安装工单主插件或配置仓库、飞书。普通 DSH 会话可调用工具；Superagent Worker 仍受白名单和工单存活 guard 约束。路由主 Session 不承担远程排障。
 

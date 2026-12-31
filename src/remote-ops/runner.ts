@@ -13,6 +13,7 @@ export interface ProcessResult {
   timedOut: boolean
   cancelled: boolean
   durationMs: number
+  commandState?: 'not_sent' | 'unknown' | 'exited'
   error?: string
 }
 export interface ProcessLimits { timeoutMs: number; maxOutputBytes: number }

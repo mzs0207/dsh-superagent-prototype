@@ -272,6 +272,16 @@ it('terminates timed-out commands and fully closes the connection', async () => 
   expect(value).toMatchObject({ ok: false, timedOut: true })
   expect(value.durationMs).toBeLessThan(2000)
 })
+it('cancels an already dispatched command without a remote exit or a second dispatch', async () => {
+  const local = await sshServer({ hang: true }), ctl = new AbortController()
+  const work = runManagedSsh(local, 'fixture-command', ctl.signal, limits)
+  await vi.waitFor(() => expect(local.commands).toEqual(['fixture-command']))
+  ctl.abort()
+  await expect(work).resolves.toMatchObject({ ok: false, commandState: 'unknown', cancelled: true, timedOut: false })
+  await vi.waitFor(() => expect(local.connections.size).toBe(0))
+  expect(local.commands).toEqual(['fixture-command'])
+})
+
 it('cancels an active SSH connection and refuses already cancelled work', async () => {
   const local = await sshServer({ hang: true }), controller = new AbortController()
   const work = runManagedSsh(local, 'fixture-only', controller.signal, limits)

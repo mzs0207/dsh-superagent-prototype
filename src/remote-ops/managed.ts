@@ -2,10 +2,10 @@
 import { randomUUID } from 'node:crypto'
 import { ManagedStore } from './managed-store.ts'
 import { InventorySchema, normalizeName, type Inventory } from './inventory.ts'
-import { diagnosticCommand, InspectSchema, planInspection } from './commands.ts'
+import { diagnosticCommand, InspectSchema, planInspection, type InspectRequest } from './commands.ts'
 import { productionQuery } from './query.ts'
-import { RemoteOps, type ProcessLimits } from './runner.ts'
-import { probeHostKey, runManagedSsh, withManagedSshForward, type ProbeAddress } from './managed-ssh.ts'
+import { RemoteOps } from './runner.ts'
+import { probeHostKey, runManagedSsh, withManagedSshForward } from './managed-ssh.ts'
 import type { WebsiteSystem } from './api.ts'
 import { checkResource, isWebsiteApiPath, isWebsiteReadPath, openWebsite, type WebsiteConnection, type WebsiteReadResult,
   type WebsiteWriteResult } from './resource-checks.ts'
@@ -15,9 +15,10 @@ import { DatabaseSqlSchema, RemoteManagementError, ProbeSchema, TrustSchema, Res
   type WebsiteMode } from './managed-types.ts'
 import { ProjectRefresh, type SummaryRuntime } from './project-refresh.ts'
 import { assertDatabaseStatement, executeTunneledSql } from './database-sql.ts'
+import { RemoteCall, interruption, type RemoteKind, type RemoteLog } from './remote-call.ts'
 
 interface ManagedSshTransport {
-  probe(address: ProbeAddress, signal: AbortSignal, limits: ProcessLimits): Promise<string>
+  probe: typeof probeHostKey
   run: typeof runManagedSsh
 }
 interface Challenge { environment: string; host: string; address: string; port: number; revision: number; fingerprint: string; expires: number }
@@ -116,11 +117,29 @@ export class ManagedRemoteOps {
   private readonly stopped = new AbortController()
   constructor(directory: string,
     private readonly ssh: ManagedSshTransport = { probe: probeHostKey, run: runManagedSsh },
-    private readonly browserExecutable = '', llm: () => SummaryRuntime | undefined = () => undefined) {
+    private readonly browserExecutable = '', llm: () => SummaryRuntime | undefined = () => undefined,
+    private readonly log?: RemoteLog) {
     this.store = new ManagedStore(directory)
     this.projects = new ProjectRefresh(this.store, llm)
   }
   private signal(signal: AbortSignal): AbortSignal { return AbortSignal.any([signal, this.stopped.signal]) }
+  private async bounded<T>(kind: RemoteKind, signal: AbortSignal, run: (call: RemoteCall) => Promise<T>) {
+    const call = new RemoteCall(this.signal(signal), LIMITS.timeoutMs, kind, this.log)
+    try {
+      const result = await run(call)
+      call.finish('ok')
+      return result
+    } catch (error) {
+      call.finish('failed')
+      if (call.signal.aborted && (error === call.signal.reason ||
+        (error instanceof RemoteManagementError && (error.code === 'remote/cancelled' || error.code === 'remote/timeout')))) {
+        const stopped = interruption(call.signal)
+        const status = kind === 'sql' ? ' No COMMIT was sent.' : kind === 'ssh' ? ' No SSH command was sent.' : ''
+        throw new RemoteManagementError(400, stopped.code, stopped.message + status)
+      }
+      throw error
+    }
+  }
   private async target(environment: string, host: string, revision: number): Promise<ManagedHost> {
     const view = await this.store.view()
     if (view.revision !== revision) throw new RemoteManagementError(409, 'remote/conflict', 'Remote configuration changed; reload before continuing')
@@ -132,13 +151,16 @@ export class ManagedRemoteOps {
     const { revision } = ProbeSchema.parse(input), linked = this.signal(signal)
     for (const [token, value] of this.challenges) if (value.expires <= Date.now()) this.challenges.delete(token)
     if (this.challenges.size >= 100) throw new RemoteManagementError(400, 'remote/busy', 'Too many pending fingerprint checks; wait and retry')
-    const target = await this.target(environment, host, revision)
-    const fingerprint = await this.runner.withSlot(linked, async active => {
-      await this.target(environment, host, revision)
-      return this.ssh.probe({ host: target.host, port: target.port }, active, LIMITS)
+    const { target, fingerprint } = await this.bounded('probe', linked, async call => {
+      call.phase = 'queue'
+      const result = await this.runner.withSlot(call.signal, async active => {
+        const target = await call.wait('credentials', () => this.target(environment, host, revision))
+        const fingerprint = await this.ssh.probe({ host: target.host, port: target.port }, active, LIMITS, call)
+        return { target, fingerprint }
+      })
+      await call.wait('authorize', () => this.target(environment, host, revision))
+      return result
     })
-    linked.throwIfAborted()
-    await this.target(environment, host, revision)
     const token = randomUUID(), expires = Date.now() + 5 * 60 * 1000
     this.challenges.set(token, { environment, host, address: target.host, port: target.port, revision, fingerprint, expires })
     return { fingerprint, token, expiresAt: new Date(expires).toISOString() }
@@ -156,13 +178,16 @@ export class ManagedRemoteOps {
   }
   async test(environment: string, host: string, input: unknown, signal: AbortSignal): Promise<ConnectionTest> {
     const { revision } = ProbeSchema.parse(input), linked = this.signal(signal)
-    const target = await this.target(environment, host, revision)
-    if (!target.hostKeyFingerprint) throw new RemoteManagementError(400, 'remote/untrusted', 'Verify and trust the SSH host fingerprint before authenticating')
-    const result = await this.runner.withSlot(linked, async active => {
-      const { host: target, revision: _, ...secret } = await this.store.credentials(environment, host, revision)
-      if (!target.hostKeyFingerprint) throw new RemoteManagementError(400, 'remote/untrusted', 'SSH host fingerprint is not trusted')
-      return this.ssh.run({ host: target.host, port: target.port, username: target.username,
-        ...secret, fingerprint: target.hostKeyFingerprint }, undefined, active, LIMITS)
+    const result = await this.bounded('ssh', linked, async call => {
+      const target = await call.wait('prepare', () => this.target(environment, host, revision))
+      if (!target.hostKeyFingerprint) throw new RemoteManagementError(400, 'remote/untrusted', 'Verify and trust the SSH host fingerprint before authenticating')
+      call.phase = 'queue'
+      return this.runner.withSlot(call.signal, async active => {
+        const { host: target, revision: _, ...secret } = await call.wait('credentials', () => this.store.credentials(environment, host, revision))
+        if (!target.hostKeyFingerprint) throw new RemoteManagementError(400, 'remote/untrusted', 'SSH host fingerprint is not trusted')
+        return this.ssh.run({ host: target.host, port: target.port, username: target.username,
+          ...secret, fingerprint: target.hostKeyFingerprint }, undefined, active, LIMITS, undefined, call)
+      })
     })
     return { ok: result.ok, message: result.ok ? 'SSH authentication succeeded; no remote command was executed'
       : result.error ?? 'SSH connection test failed', durationMs: result.durationMs }
@@ -191,32 +216,37 @@ export class ManagedRemoteOps {
       revision: view.revision, fingerprint: requireTrustedFingerprint(target) }
   }
 
-  async exec(input: unknown, signal: AbortSignal, mode: 'exec' | 'query' | { environmentId: string; revision: number; confirm: () => void },
+  async exec(input: unknown, signal: AbortSignal, mode: 'exec' | 'query' | { environmentId: string; revision: number; authorize: () => Promise<() => void> },
     liveWorker?: () => boolean) {
     const request = ResourceExecSchema.parse(input)
-    const requireAccess = () => {
-      if (liveWorker && !liveWorker()) throw new RemoteManagementError(400, 'resource_not_allowed', 'SSH commands require an open Worker ticket.')
-      if (typeof mode === 'object') mode.confirm()
-    }
-    requireAccess()
-    const readOnly = mode === 'query'
-    const command = readOnly ? productionQuery(request.command) : request.command
-    const route = await this.sshTarget(request, mode !== 'exec')
-    if (typeof mode === 'object' && (route.revision !== mode.revision || route.environmentId !== mode.environmentId)) {
-      throw new RemoteManagementError(409, 'remote/conflict', 'SSH target changed; prepare a new plan.')
-    }
-    return this.runner.withSlot(this.signal(signal), async active => {
-      const { host, revision: _, ...secret } = await this.store.credentials(route.environmentId, route.hostId, route.revision)
+    return this.bounded('ssh', signal, async call => {
+      const confirm = typeof mode === 'object' ? await call.wait('authorize', mode.authorize) : undefined
+      const requireAccess = () => {
+        if (liveWorker && !liveWorker()) throw new RemoteManagementError(400, 'resource_not_allowed', 'SSH commands require an open Worker ticket.')
+        confirm?.()
+      }
       requireAccess()
-      const result = await this.ssh.run({ host: host.host, port: host.port, username: host.username, ...secret, fingerprint: route.fingerprint },
-        command, active, LIMITS, async () => {
-          // Authentication can outlive a confirmation, an open ticket, or a production cutover.
-          if ((await this.store.view()).revision !== route.revision) {
-            throw new RemoteManagementError(409, 'remote/conflict', 'Environment resources changed; the SSH command was not sent.')
-          }
-          requireAccess()
-        })
-      return { environment: route.environmentId, host: host.id, readOnly, ...result }
+      const readOnly = mode === 'query'
+      const command = readOnly ? productionQuery(request.command) : request.command
+      const route = await call.wait('prepare', () => this.sshTarget(request, mode !== 'exec'))
+      if (typeof mode === 'object' && (route.revision !== mode.revision || route.environmentId !== mode.environmentId)) {
+        throw new RemoteManagementError(409, 'remote/conflict', 'SSH target changed; prepare a new plan.')
+      }
+      call.phase = 'queue'
+      return this.runner.withSlot(call.signal, async active => {
+        const { host, revision: _, ...secret } = await call.wait('credentials',
+          () => this.store.credentials(route.environmentId, route.hostId, route.revision))
+        requireAccess()
+        const result = await this.ssh.run({ host: host.host, port: host.port, username: host.username, ...secret, fingerprint: route.fingerprint },
+          command, active, LIMITS, async () => {
+            // Authentication can outlive a confirmation, an open ticket, or a production cutover.
+            if ((await this.store.view()).revision !== route.revision) {
+              throw new RemoteManagementError(409, 'remote/conflict', 'Environment resources changed; the SSH command was not sent.')
+            }
+            requireAccess()
+          }, call)
+        return { environment: route.environmentId, host: host.id, readOnly, ...result }
+      })
     })
   }
   async findResources(input: unknown) {
@@ -324,7 +354,13 @@ export class ManagedRemoteOps {
   async databaseSql(input: unknown, signal: AbortSignal, authorizeWrite: (target: DatabaseWriteTarget) => boolean | Promise<boolean>,
     productionSql: boolean, liveWorker?: () => boolean) {
     const request = DatabaseSqlSchema.parse(input)
-    const { environment, database, databaseName, host, revision, requireWorker } = await this.databaseRoute(request, productionSql, liveWorker)
+    return this.bounded('sql', signal, call => this.runDatabase(request, call, authorizeWrite, productionSql, liveWorker))
+  }
+
+  private async runDatabase(request: DatabaseSqlRequest, call: RemoteCall, authorizeWrite: (target: DatabaseWriteTarget) => boolean | Promise<boolean>,
+    productionSql: boolean, liveWorker?: () => boolean) {
+    const { environment, database, databaseName, host, revision, requireWorker } = await call.wait('prepare',
+      () => this.databaseRoute(request, productionSql, liveWorker))
     const requireAccess = async () => {
       requireWorker()
       if (request.mode !== 'read' && !await authorizeWrite({ environment, database, request, revision })) {
@@ -333,12 +369,14 @@ export class ManagedRemoteOps {
           : 'A production SQL plan ID cannot be used with a non-production database.')
       }
     }
-    await requireAccess()
+    await call.wait('authorize', requireAccess)
     const fingerprint = requireTrustedFingerprint(host)
-    const linked = AbortSignal.any([this.signal(signal), AbortSignal.timeout(LIMITS.timeoutMs)])
-    return this.runner.withSlot(linked, async active => {
-      const { host: verified, revision: _, ...sshSecret } = await this.store.credentials(environment.id, host.id, revision)
-      const { password } = await this.store.resourceCredentials(environment.id, database.id, revision, liveWorker !== undefined, 'postgresql')
+    call.phase = 'queue'
+    return this.runner.withSlot(call.signal, async active => {
+      const { host: verified, revision: _, ...sshSecret } = await call.wait('credentials',
+        () => this.store.credentials(environment.id, host.id, revision))
+      const { password } = await call.wait('credentials',
+        () => this.store.resourceCredentials(environment.id, database.id, revision, liveWorker !== undefined, 'postgresql'))
       const beforeOperation = async () => {
         if ((await this.store.view()).revision !== revision) throw new RemoteManagementError(409, 'remote/conflict', 'Configuration changed; SQL was not committed.')
         await requireAccess()
@@ -346,9 +384,9 @@ export class ManagedRemoteOps {
       const connection = database.database === databaseName ? database : { ...database, database: databaseName }
       return withManagedSshForward({ host: verified.host, port: verified.port, username: verified.username,
         ...sshSecret, fingerprint }, connection, active, LIMITS, async channel => {
-        await beforeOperation()
-        return executeTunneledSql(channel, connection, password, request, active, beforeOperation)
-      })
+        await call.wait('authorize', beforeOperation)
+        return executeTunneledSql(channel, connection, password, request, active, beforeOperation, call)
+      }, call)
     })
   }
 
@@ -501,8 +539,12 @@ export class ManagedRemoteOps {
   }
 
   async inspect(input: unknown, signal: AbortSignal): Promise<unknown> {
-    const linked = this.signal(signal), request = InspectSchema.parse(input), view = await this.store.view()
-    linked.throwIfAborted()
+    const request = InspectSchema.parse(input)
+    return this.bounded('inspect', signal, call => this.inspectHosts(request, call))
+  }
+
+  private async inspectHosts(request: InspectRequest, batch: RemoteCall) {
+    const view = await batch.wait('prepare', () => this.store.view())
     const environment = selectEnvironment(view, request.environment)
     if (!environment.hosts.length) throw new RemoteManagementError(400, 'remote/empty', 'This environment has no hosts')
     const inventory: Inventory = InventorySchema.parse({ version: 1, environments: [{ id: environment.id, label: environment.name,
@@ -515,13 +557,21 @@ export class ManagedRemoteOps {
       if (!host.hostKeyFingerprint) throw new RemoteManagementError(400, 'remote/untrusted', 'Every selected host needs a verified SSH fingerprint')
       diagnosticCommand(target, request)
     }
-    return this.runner.inspectInventory(request, inventory, linked, async (target, planned, active, limits) => {
-      const { host, revision: _, ...secret } = await this.store.credentials(target.environment.id, target.server.id, view.revision)
-      const fingerprint = host.hostKeyFingerprint
-      if (!fingerprint) throw new RemoteManagementError(400, 'remote/untrusted', 'SSH host fingerprint is not trusted')
-      return this.ssh.run({ host: host.host, port: host.port, username: host.username,
-        ...secret, fingerprint }, diagnosticCommand(target, planned), active, limits)
-    })
+    // The batch deadline is already running before the runner waits for a slot. Each
+    // host inherits it, so an earlier slow server cannot grant later hosts extra time.
+    return batch.wait('queue', () => this.runner.inspectInventory(request, inventory, batch.signal, async (target, planned, active, limits) => {
+      batch.phase = 'command'
+      try {
+        return await this.bounded('ssh', active, async call => {
+          const { host, revision: _, ...secret } = await call.wait('credentials',
+            () => this.store.credentials(target.environment.id, target.server.id, view.revision))
+          const fingerprint = host.hostKeyFingerprint
+          if (!fingerprint) throw new RemoteManagementError(400, 'remote/untrusted', 'SSH host fingerprint is not trusted')
+          return this.ssh.run({ host: host.host, port: host.port, username: host.username,
+            ...secret, fingerprint }, diagnosticCommand(target, planned), active, limits, undefined, call)
+        })
+      } finally { if (!batch.signal.aborted) batch.phase = 'queue' }
+    }))
   }
   async stop(): Promise<void> {
     this.stopped.abort(); this.challenges.clear()
