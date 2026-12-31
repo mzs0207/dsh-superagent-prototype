@@ -8,6 +8,7 @@ and 3 when it runs and waits for setup. `recover` only repairs case 1, and alway
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -130,7 +131,30 @@ def status(args):
     return report_status(args, pids, current)
 
 
+def check_codex_patch(profile, current):
+    """Only profiles with an independently verified backend record opt in."""
+    root = Path(os.environ.get('DSH_HOME') or Path.home() / '.dsh').expanduser() / 'profiles' / profile
+    receipt = root / 'state' / 'codex-subscription' / 'ip-denial.sha256'
+    try:
+        expected = receipt.read_bytes().strip()
+    except FileNotFoundError:
+        return
+    except OSError:
+        expected = None
+    entry = root / 'node_modules' / 'dsh-codex-subscription' / 'lib' / 'index.js'
+    try:
+        with entry.open('rb') as backend:
+            verified = hashlib.file_digest(backend, 'sha256').hexdigest().encode() == expected
+    except OSError:
+        verified = False
+    current['health']['codexIpPatch'] = 'ready' if verified else 'error'
+    if not verified:
+        current['errors']['codexIpPatch'] = 'Revalidate the Codex IP-denial patch: installed backend missing or changed.'
+
+
 def report_status(args, pids, current):
+    if current is not None:
+        check_codex_patch(args.profile, current)
     print(json.dumps({'pids': pids, 'cwd': str(ROOT), 'url': args.url,
                       'manually_stopped': stopped(args.profile), 'health': current and current['health'],
                       'errors': current and current['errors'], 'setup': current and current['setup'],

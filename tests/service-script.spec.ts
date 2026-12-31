@@ -2,6 +2,7 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync }
   from 'node:fs'
+import { createHash } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -53,7 +54,7 @@ afterEach(() => {
 })
 function run(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise(resolve => execFile('python3', [join(root, 'scripts', 'dsh-superagent'), ...args],
-    { env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, DSH_SUPERAGENT_PROFILE: '', DSH_SUPERAGENT_URL: '' },
+    { env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, DSH_HOME: join(root, 'home'), DSH_SUPERAGENT_PROFILE: '', DSH_SUPERAGENT_URL: '' },
       timeout: 20_000 },
     (error, stdout, stderr) => resolve({ code: typeof error?.code === 'number' ? error.code : 0, stdout, stderr })))
 }
@@ -229,6 +230,33 @@ it('reports a service whose Feishu bot setup could not check as running, and rea
   server!.close()
   expect(await run('status', '--url', await answering({ health: { runtime: { state: 'error' } } }, true))).toMatchObject({ code: 1 })
 })
+it('flags a replaced or missing verified Codex backend without restarting a healthy service', async () => {
+  const pid = sleeper()
+  processes(service(pid))
+  const url = await answering(READY, true)
+  const profile = join(root, 'home', 'profiles', 'superagent')
+  const state = join(profile, 'state', 'codex-subscription')
+  const lib = join(profile, 'node_modules', 'dsh-codex-subscription', 'lib')
+  mkdirSync(state, { recursive: true })
+  mkdirSync(lib, { recursive: true })
+  const entry = join(lib, 'index.js')
+  writeFileSync(entry, 'original')
+  expect((await run('status', '--url', url)).code).toBe(0) // profiles without the optional patch
+  writeFileSync(join(state, 'ip-denial.sha256'), createHash('sha256').update('verified').digest('hex') + '\n')
+  writeFileSync(entry, 'verified')
+  expect(JSON.parse((await run('status', '--url', url)).stdout).health.codexIpPatch).toBe('ready')
+  writeFileSync(entry, 'upgraded')
+  for (const action of ['status', 'recover', 'start']) {
+    const checked = await run(action, '--url', url)
+    expect(checked.code).toBe(2)
+    expect(checked.stdout).toContain('Revalidate the Codex IP-denial patch')
+  }
+  rmSync(entry)
+  expect((await run('recover', '--url', url)).code).toBe(2)
+  expect(sleepers[0]?.signalCode).toBeNull()
+  expect(existsSync(join(root, 'tmux.log'))).toBe(false)
+})
+
 it('exits 2 while a part such as a Source reports an error, which a restart does not fix, and prints what it reports', async () => {
   processes(service(sleeper()))
   const github = { health: { runtime: { state: 'ready', detail: '' }, github: { state: 'error', detail: 'bad token' } }, setup: {} }
