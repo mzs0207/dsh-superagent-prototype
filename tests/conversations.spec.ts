@@ -1,4 +1,6 @@
 import { join } from 'node:path'
+import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { createAssistantMessage, createToolResultMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { KV } from '../src/kv.ts'
@@ -183,6 +185,43 @@ it('resumes only the exact idle checkpoint and fences interrupted writes during 
   expect(guard({ name: 'edit', arguments: {} })).toBeTruthy()
   expect(guard({ name: 'bash', arguments: { command: 'git push' } })).toBeTruthy()
   expect(JSON.stringify(h.deliveries.mock.calls)).not.toContain('UPDATE business')
+})
+
+it('finishes a native continuation and releases its guard when SQLite refuses activity writes', async () => {
+  const id = 'activity-failure'
+  await h.controller.create({ sessionId: id })
+  const agent = h.agents.get(id)!, session = new SessionStore(h.ctx).create(SessionId(id))
+  Object.assign(agent, { session })
+  let guarded = false
+  Object.assign(agent.ctx.tools, { guard: () => { guarded = true; return () => { guarded = false } } })
+  session.append('turn/start', { turn: 1 })
+  session.append('turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'UNKNOWN', message: 'offline' } } })
+  const { store } = h.runtime
+  const start = store.get(KV.sessions.activity(id))!.start
+  expect((await h.api('POST', `conversations/${id}/checkpoint`, { turn: 1, start, action: 'continue' })).body.accepted).toBe(true)
+  expect(guarded).toBe(true)
+  store.db.exec(`CREATE TEMP TRIGGER fail_activity BEFORE INSERT ON kv
+    WHEN NEW.key = '${KV.sessions.activity(id)}' BEGIN SELECT RAISE(ABORT, 'activity storage unavailable'); END`)
+  const callId = ToolCallId('inspect'), step = { turn: 2, step: 1 }
+  session.append('turn/start', { turn: 2 })
+  session.append('step/start', step)
+  session.append('assistant/message', { ...step, stream: [], message: createAssistantMessage({
+    content: [{ type: 'tool-call', id: callId, name: 'edit', arguments: '{}' }], source: { provider: 'local', model: 'offline' },
+  }) }, { surfaceOp: 'append' })
+  session.append('tool/call', { ...step, callId, name: 'edit', arguments: '{}' })
+  session.append('tool/result', { ...step, message: createToolResultMessage({
+    callId, content: [{ type: 'text', text: 'done' }], isError: false,
+  }) }, { surfaceOp: 'append' })
+  expect((await h.api('GET', `conversations/${id}/activity`)).body).toMatchObject({ turn: 2, edits: 1 })
+  session.append('step/end', step)
+  const { seq } = session.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  expect(guarded).toBe(false)
+  expect(store.get(KV.sessions.result(id))).toMatchObject({ seq, outcome: 'completed', unread: true })
+  expect((await h.api('GET', `conversations/${id}/activity`)).body).toBeNull()
+  store.db.exec('DROP TRIGGER fail_activity')
+  session.append('turn/start', { turn: 3 })
+  session.append('turn/end', { turn: 3, reason: { kind: 'completed' } })
+  expect((await h.api('GET', `conversations/${id}/activity`)).body).toMatchObject({ turn: 3, phase: 'completed' })
 })
 
 it('dismisses an interrupted checkpoint without waking the original agent or clearing its result', async () => {

@@ -50,6 +50,7 @@ export interface FeishuSessionTask {
 /** Project live events without waking idle sessions or exposing raw journal content. */
 export class Conversations {
   private readonly active = new Map<string, TurnActivity>()
+  private readonly stale = new Set<string>()
   private readonly resuming = new Map<string, () => void>()
   constructor(private readonly ctx: Context, private readonly host: Pick<HttpHost, 'store' | 'masterId'>) {}
   trackResults(): () => void {
@@ -65,6 +66,7 @@ export class Conversations {
     const events = this.ctx.on('session/event', (session, event) => {
       if (session.header.origin === 'subagent') return
       const id = session.id
+      if (event.type === 'turn/end') release(id)
       if (event.type === 'turn/start') this.active.set(id, new TurnActivity(event.data.turn, event.time))
       const current = this.active.get(id)
       if (current) {
@@ -73,11 +75,17 @@ export class Conversations {
         if (end || event.type === 'turn/start' || current.checkpoint) {
           if (end) this.active.delete(id)
           const snapshot = current.view(this.ctx.agents.get(id), event.time, end)
-          this.host.store.set(KV.sessions.activity(id), snapshot)
+          // A failed projection must not mask the unread result or offer an older checkpoint.
+          try {
+            this.host.store.set(KV.sessions.activity(id), snapshot)
+            this.stale.delete(id)
+          } catch {
+            if (!this.stale.has(id)) this.ctx.logger.warn('Conversation progress could not be saved. Hiding the stale checkpoint.')
+            this.stale.add(id)
+          }
         }
       }
       if (event.type !== 'turn/end') return
-      release(id)
       const reason = event.data.reason
       const outcome = reason.kind === 'completed' ? 'completed' : reason.kind === 'error' || reason.kind === 'max-tokens' ? 'failed'
         : reason.kind === 'blocked' ? 'blocked' : undefined
@@ -90,6 +98,7 @@ export class Conversations {
   }
   activity(id: string): Activity | null {
     const run = this.active.get(identity.parse(id))
+    if (!run && this.stale.has(id)) return null
     const agent = this.ctx.agents.get(id as SessionId)
     const last = run ? run.view(agent, Date.now()) : this.host.store.get(KV.sessions.activity(id))
     if (!last) return null
