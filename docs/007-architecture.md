@@ -388,6 +388,8 @@ The independent remote-ops tool plugin preserves legacy inventoryFile/OpenSSH mo
 | `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
 | `src/app/conversations.ts` | Cross-workspace desktop session list and persisted result acknowledgements, plus read-only Feishu task context |
+| `src/app/activity.ts`, `src/client/activity.tsx` | Turn progress, waiting intervals, bounded receipts and advisor coverage |
+| `src/remote-ops/inspections.ts`, `frequency.ts`, `checks-page.tsx` | Fixed checks, comparison and opt-in schedules |
 | `src/app/views/text.ts` | The two forms of a view's text: `preview`, plain text on one line, and `markdown` without HTML; `plain` and `readable` |
 | `src/app/views/records.ts` | The rows the views share: Triggers, Tickets, Threads, Decisions and Channel links, and `ownersOf`, the owners of follow-ups as one request reads them |
 | `src/app/views/tickets.ts` | The Ticket lists by stage, a Ticket's page, the Mandate basis facts and the Executor's load |
@@ -513,6 +515,7 @@ The Source entries under `src/sources` are built by `tsdown.config.ts` and expor
 | `tests/remote-ops-repository.spec.ts` | Real Git fixtures for full scans, commit-diff updates and reusable unchanged layers |
 | `tests/panel-remote.spec.tsx` | Environment and host CRUD, password clearing/non-persistence, CAS conflict, fingerprint confirmation, actual connection status and response isolation |
 | `tests/conversations.spec.ts` | Desktop conversation status, result acknowledgements and Feishu task context, retired gateway route rejection, and ticket-engine stopping |
+| `tests/inspections.spec.ts` | Bounded diagnostics, template binding, difference and alert semantics |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |

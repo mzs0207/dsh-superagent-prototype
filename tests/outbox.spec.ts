@@ -14,6 +14,25 @@ async function at(ms: number) {
   try { await h.runtime.pump(); await h.runtime.sendReplies() } finally { vi.useRealTimers() }
 }
 
+it('pins a scheduled inspection notice to its authorized Feishu recipient, even while paused', async () => {
+  const configure = (notificationOpenId: string) => {
+    const store = h.runtime.store, settings = store.settings(), source = settings.sources.feishu!
+    store.saveSettings({ ...settings, sources: { ...settings.sources, feishu: { ...source, config: { ...source.config, notificationOpenId } } } })
+  }
+  const lark = vi.mocked(Commands.prototype.lark)
+  configure('ou_Operator')
+  await h.runtime.settings.pause(true, 'panel')
+  lark.mockClear()
+  const channel = h.runtime.inspectionChannel()!
+  channel.send('id1', 'inspection warning')
+  configure('ou_New')
+  await h.runtime.settings.pause(false, 'panel')
+  await h.runtime.pump(); await h.runtime.sendReplies()
+  expect(JSON.stringify(lark.mock.calls)).not.toContain('inspection warning')
+  h.runtime.inspectionChannel()!.send('id2', 'new warning')
+  await h.runtime.pump(); await h.runtime.sendReplies()
+  expect(lark.mock.calls.some(([args]) => args.includes('ou_New') && args.includes('new warning'))).toBe(true)
+})
 it('holds every message while processing is paused, and sends it once processing resumes', async () => {
   const lark = vi.mocked(Commands.prototype.lark)
   await h.runtime.settings.pause(true, 'panel')

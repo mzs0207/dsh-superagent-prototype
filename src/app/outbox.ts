@@ -50,6 +50,17 @@ export class Outbox implements OutboxPort {
     // Hold later messages for the same ticket and conversation behind an earlier pending message until it exceeds the failure threshold.
     if (store.receipts.behind(id, FAILURES_BEFORE_ERROR)) throw new Later('An earlier message of this ticket to this conversation waits')
     if (!sources.channelAllowed(receipt.channel)) { store.receipts.settle(receipt, 'channelIgnored'); return }
+    if (receipt.channel.source === 'feishu' && receipt.kind === 'notice' && receipt.channel.address.inspection) {
+      const recipient = sources.instance<FeishuConfig>('feishu')?.config.notificationOpenId
+      const app = commands.deployment.feishu?.appId
+      if (!app) throw new Later('Waiting for the Feishu bot')
+      if (!recipient || key(app, recipient) !== receipt.channel.address.inspection) {
+        store.receipts.settle(receipt, 'channelIgnored'); return
+      }
+      await commands.lark(['im', '+messages-send', '--user-id', recipient, '--text', receipt.text, '--idempotency-key', receipt.id])
+      store.receipts.settle(receipt, 'sent')
+      return
+    }
     // Choose at delivery time so already queued ZenTao notes also respect the operator's notification setting.
     const feishu = receipt.channel.source === 'zentao' ? sources.instance<FeishuConfig>('feishu') : undefined
     if (feishu?.enabled && feishu.config.notificationOpenId) {

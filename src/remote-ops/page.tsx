@@ -12,6 +12,7 @@ import { isWebsiteAddress, MAX_DATABASE_NAME_LENGTH, MAX_DATABASES, MAX_PRIVATE_
 import type { CatalogResource, CatalogWrite } from './catalog-types.ts'
 import type { ProjectSummaryView } from './project-refresh.ts'
 import type { ImportPreview } from './portable.ts'
+import { ChecksPage } from './checks-page.tsx'
 
 /** HTTP status only: never read or relay untrusted error bodies from a credential-submitting request. */
 class RemoteRequestError extends Error { constructor(readonly status: number) { super('Environment management request failed') } }
@@ -621,6 +622,38 @@ function RepositorySummary({ environment, resource, disabled }: { environment: s
   </Section>
 }
 
+function RelatedCode({ environment, resource }: { environment: string; resource: string }) {
+  const t = useContext(Language)
+  const [text, setText] = useState('')
+  const [result, setResult] = useState<RemoteApi['POST remote/environments/:environment/projects/:resource/trace']['response']>()
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const search = async (event: FormEvent) => {
+    event.preventDefault()
+    setBusy(true); setError(''); setResult(undefined)
+    try { setResult(await call('POST remote/environments/:environment/projects/:resource/trace', { environment, resource, body: { query: text } })) }
+    catch (err) { setError(failureText(t, err)) } finally { setBusy(false) }
+  }
+  return <details><summary>{t('traceTitle')}</summary>
+    <form className="dt-actions" onSubmit={search}>
+      <Input aria-label={t('traceQuery')} placeholder={t('traceQuery')} value={text} minLength={2} maxLength={120} required disabled={busy}
+        onChange={e => { setText(e.target.value); setResult(undefined) }} />
+      <Button type="submit" size="sm" disabled={busy}>{t('traceTitle')}</Button>
+    </form>
+    {error && <p role="alert">{error}</p>}
+    {result && <>
+      {result.links.map((link, i) => <Hint key={i}>{result.projects.find(p => p.id === link.source)?.name} → {result.projects.find(p => p.id === link.target)?.name} · {link.description}</Hint>)}
+      {result.projects.map(project => <div className="dt-card" key={project.id}>
+        <strong>{project.environment} / {project.name} · {project.commit?.slice(0, 12) ?? t('traceUnavailable')}</strong>
+        {project.commit && <p className="dt-mono">{project.files.join(' · ') || t('traceEmpty')}</p>}
+        {project.truncated && <Hint>{t('traceLimit')}</Hint>}
+        {project.overview && <details><summary>{t('remoteSummary')}</summary><pre>{project.overview}</pre></details>}
+      </div>)}
+      {result.truncated && <Hint>{t('traceLimit')}</Hint>}
+    </>}
+  </details>
+}
+
 function CatalogCard({ item, environment, revision, projects, actions, onEdit, onTransfer }: CardActions & {
   item: CatalogResource; environment: string; revision: number; projects: ProjectChoice[]; actions: Actions
 }) {
@@ -637,6 +670,7 @@ function CatalogCard({ item, environment, revision, projects, actions, onEdit, o
       </div>
     </div>
     {item.type === 'project' && <><div className="dt-mono">{item.localPath}</div><p className="dt-mono">{item.repository}</p>
+      <RelatedCode environment={environment} resource={item.id} />
       {summary && <RepositorySummary environment={environment} resource={item.id} disabled={actions.disabled} />}</>}
     {item.type === 'project-relationship' && <><div>{projects.find(project => project.id === item.source)?.label ?? item.source} → {projects.find(project => project.id === item.target)?.label ?? item.target}</div><p>{item.description}</p></>}
     {item.type === 'person' && <><div>{item.position}</div><p>{item.responsibility}</p></>}
@@ -790,6 +824,7 @@ function EnvironmentPanel({ environment, revision, environments, actions }: {
       {!!environment.aliases.length && <Hint>{t('remoteAliases')}: {environment.aliases.join(' · ')}</Hint>}
       {environment.shared && <Hint>{t('remoteSharedHint')}</Hint>}
     </Section>}
+    {!editing && !environment.shared && <ChecksPage t={t} view={{ revision, environments }} env={environment} call={call} errorText={failureText} />}
     {editor !== 'environment' && <Section title={t('remoteResources')} count={environment.hosts.length + resources.length + catalog.length}
       action={<div className="dt-actions">
         <Button size="sm" icon={<Icon name="plus" />} disabled={actions.disabled || editing}

@@ -51,7 +51,7 @@ async function setup(efforts = ['low', 'medium', 'high', 'max'], supervise?: (re
     const model = new AgentModel(() => session.snapshotEvents().reduce(projection.apply, projection.init(session.header, session.inheritedEventCount)), session, initial)
     const previous = host.agents.get(id)
     if (previous) restoreAgents.push(() => { host.agents.set(id, previous) })
-    const agent = { session, id: session.id, model, status: 'running' } as unknown as Agent
+    const agent = { session, id: session.id, model, status: 'running', inbox: { nextStep: [], nextTurn: [] } } as unknown as Agent
     host.agents.set(id, agent as never)
     // Keep the full simulated turn inside the real ledger's default window ending at now.
     let turn = 0, step = 0, serial = 0, now = Date.now() - 300_000

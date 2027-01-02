@@ -6,6 +6,7 @@ import { Secret as TotpSecret, TOTP } from 'otpauth'
 import ssh2 from 'ssh2'
 import { z } from 'zod'
 import { normalizeName } from './inventory.ts'
+import { CheckFile, type SavedCheck } from './inspections.ts'
 import {
   EnvironmentUpdateSchema, EnvironmentWriteSchema, FingerprintSchema, HostAuthSchema, HostWriteSchema, PostgresResourceSchema,
   PrivateKeySecretSchema, RemoteManagementError, ResourceWriteSchema, RevisionSchema, WebsiteResourceSchema, type EnvironmentWrite,
@@ -234,6 +235,38 @@ export class ManagedStore {
   constructor(directory: string) { this.#directory = resolve(directory) }
 
   view(): Promise<ManagedView> { return this.#execute(async state => viewOf(state)) }
+
+  /** Keep check mutations, durable handoff and acknowledgement serialized under the vault writer. */
+  checks(change?: (items: SavedCheck[]) => void, deliver?: (id: string, active?: SavedCheck) => boolean): Promise<SavedCheck[]> {
+    return this.#execute(async () => {
+      const file = 'inspections.json', limit = 1024 * 1024, raw = await this.#readSecure(file, limit)
+      const { items, pending } = raw ? CheckFile.parse(JSON.parse(raw.toString())) : { items: [], pending: [] }
+      if (!change && (!deliver || !pending.length)) return items
+      const commit = async (ids: string[], create: boolean) => {
+        const encoded = Buffer.from(JSON.stringify(CheckFile.parse({ items, pending: ids })))
+        if (encoded.length > limit) throw invalid()
+        await this.#atomicWrite(file, encoded, create)
+      }
+      const outstanding = new Set(pending)
+      if (change) {
+        const previous = new Set(items.flatMap(item => item.schedule?.incident ? [item.schedule.incident] : []))
+        change(items)
+        // IDs absent from the new snapshot are withdrawals, even when the whole template was deleted.
+        for (const item of items) {
+          const id = item.schedule?.incident
+          if (id && !previous.delete(id)) outstanding.add(id)
+        }
+        for (const id of previous) outstanding.add(id)
+        await commit([...outstanding], !raw)
+      }
+      if (deliver && outstanding.size) {
+        const remaining = [...outstanding].filter(id => !deliver(id, items.find(item => item.schedule?.incident === id)))
+        // A crash before this write repeats the same SQLite INSERT OR IGNORE or pending-only withdrawal.
+        if (remaining.length !== outstanding.size) await commit(remaining, false)
+      }
+      return items
+    })
+  }
 
   /** Only the local setup form receives a new provisioning URI. Never expose an enrolled seed. */
   beginProductionTotp(revision: number) {

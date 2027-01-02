@@ -462,7 +462,9 @@ const ROUTES: { [K in keyof SuperagentApi]: Route<K> } & { [K in keyof RemoteApi
   'GET optimization/records': { query: ['since', 'until', 'offset', 'limit'], answer: () => refuse(404, 'No optimization runtime') },
   'GET optimization/lessons': { query: ['since', 'until', 'offset', 'limit'], answer: () => refuse(404, 'No optimization runtime') },
   'POST optimization/lessons': { body: true, answer: () => refuse(404, 'No optimization runtime') },
-  'GET conversations': { query: ['offset', 'filter'], answer: ({ query }) => {
+  'GET conversations/:id/activity': { answer: ({ params }) => server.conversations.find(row => row.id === params.id)?.activity ?? null },
+  'POST conversations/:id/checkpoint': { body: true, answer: () => ({ accepted: false }) },
+  'GET conversations': { query: ['offset', 'filter', 'order'], answer: ({ query }) => {
     const items = server.conversations.filter(row => !query.filter || query.filter === 'all'
       || query.filter === (row.needsAttention ? 'attention' : row.running ? 'running' : row.result?.unread ? 'unread' : undefined))
     return page(items)
@@ -474,6 +476,7 @@ const ROUTES: { [K in keyof SuperagentApi]: Route<K> } & { [K in keyof RemoteApi
     result.unread = false
     return { read: true }
   } },
+  'POST repairs/search': { body: true, answer: () => [] },
   'GET state': { answer: stateView },
   'GET overview': { answer: overviewView },
   'GET search': { query: ['q'], answer: async ({ query }) => {

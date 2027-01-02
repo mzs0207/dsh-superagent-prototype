@@ -21,7 +21,7 @@ const SinceSchema = z.union([DurationSchema, TimestampSchema])
 export const InspectSchema = z.object({
   environment: SelectorSchema,
   server: SelectorSchema.optional(),
-  action: z.enum(['status', 'logs', 'images', 'top', 'containers', 'resources', 'docker_version', 'file_sha256']),
+  action: z.enum(['status', 'logs', 'images', 'top', 'containers', 'resources', 'docker_version', 'file_sha256', 'release']),
   container: ContainerSchema.optional(),
   path: FilePathSchema.optional(),
   // Apply 100 only when building logs; a schema-wide default would invalidate other actions.
@@ -34,10 +34,10 @@ export const InspectSchema = z.object({
     }
   }
   const fileCheck = request.action === 'file_sha256'
-  const needsContainer = request.action === 'logs' || request.action === 'top' || fileCheck
+  const needsContainer = request.action === 'logs' || request.action === 'top' || request.action === 'release' || fileCheck
   if (needsContainer !== (request.container !== undefined)) {
     ctx.addIssue({ code: 'custom', path: ['container'],
-      message: needsContainer ? 'A container name or ID is required' : 'container is only allowed for logs, top or file_sha256' })
+      message: needsContainer ? 'A container name or ID is required' : 'container is only allowed for logs, top, release or file_sha256' })
   }
   if (fileCheck && request.server === undefined) {
     ctx.addIssue({ code: 'custom', path: ['server'], message: 'Select one server for a container file checksum' })
@@ -96,6 +96,8 @@ function remoteCommand(target: InspectionTarget, request: InspectRequest): strin
     case 'images': return command([...prefix, 'image', 'ls'])
     case 'docker_version': return command([...prefix, 'version'])
     case 'top': return command([...prefix, 'top', request.container!])
+    case 'release': return command([...prefix, 'inspect', '--type', 'container', '--format',
+      '{{.RestartCount}} {{with index .Config.Labels "org.opencontainers.image.revision"}}{{.}}{{else}}-{{end}}', request.container!])
     // The script is fixed. Pass the filename as data and bound runtime even if the SSH session disconnects.
     case 'file_sha256': return command([...prefix, 'exec', request.container!, 'timeout', '-k', '2s', '10s', 'sh', '-c',
       '[ -f "$1" ] || { printf "%s\\n" "Not a regular file or not accessible" >&2; exit 1; }; exec sha256sum < "$1"',

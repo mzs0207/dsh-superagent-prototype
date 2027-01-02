@@ -1,6 +1,9 @@
 /** Shared management service: UI-only vault edits and scoped diagnostic and website operations. */
 import { randomUUID } from 'node:crypto'
 import { ManagedStore } from './managed-store.ts'
+import { Inspections } from './inspections.ts'
+import { matchingFiles } from './repository.ts'
+import { TraceSchema, type ProjectTrace } from './managed-types.ts'
 import { InventorySchema, normalizeName, type Inventory } from './inventory.ts'
 import { diagnosticCommand, InspectSchema, planInspection, type InspectRequest } from './commands.ts'
 import { productionQuery } from './query.ts'
@@ -109,6 +112,7 @@ function temporaryWebsite(view: ManagedView, environment: ManagedEnvironment, { 
 export class ManagedRemoteOps {
   readonly store: ManagedStore
   readonly projects: ProjectRefresh
+  readonly inspections = new Inspections(this)
   private readonly runner = new RemoteOps({ inventoryFile: '', maxConcurrent: 2, ...LIMITS })
   private readonly challenges = new Map<string, Challenge>()
   private readonly opening = new Set<WebsiteOpening>()
@@ -249,6 +253,44 @@ export class ManagedRemoteOps {
       })
     })
   }
+  /** Search a bounded connected component. Never use credential resources or enable scans on imported records. */
+  async trace(input: unknown, parent: AbortSignal): Promise<ProjectTrace> {
+    const { environment, resource, query } = TraceSchema.parse(input), view = await this.store.view()
+    const root = selectEnvironment(view, environment)
+    const entries = view.environments.flatMap(env => (env.catalog ?? []).map(item => ({ env, item })))
+    if (!entries.some(({ env, item }) => (env.shared || env.id === root.id) && item.type === 'project' && item.id === resource)) {
+      throw new RemoteManagementError(404, 'project_not_found', 'Select a project in this environment.')
+    }
+    const links = entries.flatMap(({ item }) => item.type === 'project-relationship' ? [item] : [])
+    const selected = new Set([resource])
+    let truncated = false
+    for (const id of selected) for (const { source, target } of links) {
+      const neighbor = source === id ? target : target === id ? source : undefined
+      if (!neighbor || selected.has(neighbor)) continue
+      if (selected.size === 6) { truncated = true; continue }
+      selected.add(neighbor)
+    }
+    const signal = AbortSignal.any([this.signal(parent), AbortSignal.timeout(20_000)])
+    const projects: ProjectTrace['projects'] = []
+    for (const id of selected) {
+      signal.throwIfAborted()
+      const { item, env } = entries.find(entry => entry.item.id === id)!
+      if (item.type !== 'project') continue
+      const info = { name: item.name, id, environment: env.name }
+      if (!item.scanEnabled) { projects.push({ ...info, files: [] }); continue }
+      try {
+        const result = await matchingFiles(item.localPath, query, signal)
+        const summary = item.commit === result.commit ? await this.store.projectSummary(env.id, id) : null
+        projects.push({ ...info, ...result, overview: summary?.commit === result.commit ? summary.overview.slice(0, 900) : undefined })
+      } catch {
+        signal.throwIfAborted()
+        projects.push({ ...info, files: [] })
+      }
+    }
+    const related = links.filter(link => selected.has(link.source) && selected.has(link.target))
+    return { projects, truncated: truncated || related.length > 24,
+      links: related.slice(0, 24).map(({ source, target, description }) => ({ source, target, description: description.slice(0, 200) })) }
+  }
   async findResources(input: unknown) {
     const request = ResourceSearchSchema.parse(input), view = await this.store.view()
     const environment = selectEnvironment(view, request.environment)
@@ -352,15 +394,16 @@ export class ManagedRemoteOps {
   }
 
   async databaseSql(input: unknown, signal: AbortSignal, authorizeWrite: (target: DatabaseWriteTarget) => boolean | Promise<boolean>,
-    productionSql: boolean, liveWorker?: () => boolean) {
+    productionSql: boolean, liveWorker?: () => boolean, expectedRevision?: number) {
     const request = DatabaseSqlSchema.parse(input)
-    return this.bounded('sql', signal, call => this.runDatabase(request, call, authorizeWrite, productionSql, liveWorker))
+    return this.bounded('sql', signal, call => this.runDatabase(request, call, authorizeWrite, productionSql, liveWorker, expectedRevision))
   }
 
   private async runDatabase(request: DatabaseSqlRequest, call: RemoteCall, authorizeWrite: (target: DatabaseWriteTarget) => boolean | Promise<boolean>,
-    productionSql: boolean, liveWorker?: () => boolean) {
+    productionSql: boolean, liveWorker?: () => boolean, expectedRevision?: number) {
     const { environment, database, databaseName, host, revision, requireWorker } = await call.wait('prepare',
       () => this.databaseRoute(request, productionSql, liveWorker))
+    if (expectedRevision !== undefined && expectedRevision !== revision) throw new RemoteManagementError(409, 'remote/conflict', 'Database target changed.')
     const requireAccess = async () => {
       requireWorker()
       if (request.mode !== 'read' && !await authorizeWrite({ environment, database, request, revision })) {
@@ -538,13 +581,14 @@ export class ManagedRemoteOps {
     try { await work } finally { this.closingLogins.delete(work) }
   }
 
-  async inspect(input: unknown, signal: AbortSignal): Promise<unknown> {
+  async inspect(input: unknown, signal: AbortSignal, expectedRevision?: number): Promise<unknown> {
     const request = InspectSchema.parse(input)
-    return this.bounded('inspect', signal, call => this.inspectHosts(request, call))
+    return this.bounded('inspect', signal, call => this.inspectHosts(request, call, expectedRevision))
   }
 
-  private async inspectHosts(request: InspectRequest, batch: RemoteCall) {
+  private async inspectHosts(request: InspectRequest, batch: RemoteCall, expectedRevision?: number) {
     const view = await batch.wait('prepare', () => this.store.view())
+    if (expectedRevision !== undefined && expectedRevision !== view.revision) throw new RemoteManagementError(409, 'remote/conflict', 'Inspection target changed.')
     const environment = selectEnvironment(view, request.environment)
     if (!environment.hosts.length) throw new RemoteManagementError(400, 'remote/empty', 'This environment has no hosts')
     const inventory: Inventory = InventorySchema.parse({ version: 1, environments: [{ id: environment.id, label: environment.name,
@@ -576,7 +620,7 @@ export class ManagedRemoteOps {
   async stop(): Promise<void> {
     this.stopped.abort(); this.challenges.clear()
     const closing = [...this.logins].map(login => this.closeLogin(login))
-    await this.projects.stop()
+    await Promise.allSettled([this.projects.stop(), this.inspections.stop()])
     await Promise.all([this.runner.stop(), this.store.close(), ...closing, ...this.closingLogins])
   }
 }

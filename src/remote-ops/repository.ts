@@ -25,9 +25,7 @@ const nameOf = (path: string) => path.slice(path.lastIndexOf('/') + 1)
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0
 
 /** Reads one immutable local Git tree; no checkout, hooks, filters, remotes or untracked files. */
-export async function scanRepository(directory: string, previous: RepositorySnapshot | undefined, summarize: SummarizeLayer | undefined,
-  parent: AbortSignal, beforeScan?: (commit: string) => void): Promise<RepositorySnapshot> {
-  const signal = AbortSignal.any([parent, AbortSignal.timeout(120_000)])
+async function openTree(directory: string, signal: AbortSignal) {
   if (!isAbsolute(directory)) throw new Error('Select an absolute local repository directory')
   const cwd = await realpath(directory)
   const git = async (args: string[], maxBuffer = 8 * 1024 * 1024) => {
@@ -40,6 +38,27 @@ export async function scanRepository(directory: string, previous: RepositorySnap
   const root = await git(['rev-parse', '--show-prefix'])
   if (root !== '\n') throw new Error('Select the repository root, not a subdirectory')
   const commit = Commit.parse((await git(['rev-parse', '--verify', 'HEAD^{commit}'])).trim())
+  return { git, commit }
+}
+
+export async function matchingFiles(directory: string, query: string, signal: AbortSignal) {
+  const { git, commit } = await openTree(directory, signal)
+  let output: string
+  try {
+    output = await git(['grep', '--no-textconv', '--no-recurse-submodules', '--threads=1', '-I', '-F', '-l', '-z', '-e', query, commit, '--'], 512 * 1024)
+  } catch (error) {
+    if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 1) throw error
+    output = ''
+  }
+  const files = output.split('\0').filter(path => path.startsWith(`${commit}:`)).map(path => path.slice(commit.length + 1))
+    .filter(path => Source.test(path) && !Sensitive.test(path) && !/[\p{C}]/u.test(path) && path.length <= 300)
+  return { commit, files: files.slice(0, 12), truncated: files.length > 12 }
+}
+
+export async function scanRepository(directory: string, previous: RepositorySnapshot | undefined, summarize: SummarizeLayer | undefined,
+  parent: AbortSignal, beforeScan?: (commit: string) => void): Promise<RepositorySnapshot> {
+  const signal = AbortSignal.any([parent, AbortSignal.timeout(120_000)])
+  const { git, commit } = await openTree(directory, signal)
   beforeScan?.(commit)
   if (previous?.commit === commit) return previous
 

@@ -46,6 +46,39 @@ it('updates only affected repository layers from committed Git content', async (
   expect(removed.layers.map(layer => layer.path)).toEqual(['.', 'server'])
 })
 
+it('traces a literal through related committed trees once without untracked files, secrets or unrelated repositories', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-trace-'))
+  directories.push(dir)
+  const remote = new ManagedRemoteOps(join(dir, 'vault'))
+  try {
+    let view = await remote.store.view()
+    const env = view.environments[0]!.id
+    const ids: string[] = []
+    for (const name of ['client', 'api', 'indexer', 'other']) {
+      const cwd = join(dir, name)
+      await mkdir(cwd)
+      const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd })
+      git('init', '-q')
+      await writeFile(join(cwd, `${name}.ts`), 'const marker = \"item.published\"')
+      await writeFile(join(cwd, 'secret.ts'), 'item.published')
+      git('add', '.'); git('commit', '-qm', 'repo')
+      await writeFile(join(cwd, 'dirty.ts'), 'item.published')
+      view = await remote.store.saveCatalog(env, undefined, { type: 'project', revision: view.revision, name, localPath: cwd,
+        repository: `https://example.invalid/${name}.git` })
+      ids.push(view.environments[0]!.catalog!.at(-1)!.id)
+    }
+    for (const [a, b] of [[0, 1], [1, 2], [2, 0]] as const) {
+      view = await remote.store.saveCatalog(env, undefined, { revision: view.revision, name: 'sync', type: 'project-relationship',
+        source: ids[a]!, target: ids[b]!, description: 'Publish event' })
+    }
+    const value = await remote.trace({ environment: env, resource: ids[0]!, query: 'item.published' }, new AbortController().signal)
+    expect(value.projects.flatMap(p => p.files).sort()).toEqual(['api.ts', 'client.ts', 'indexer.ts'])
+    expect(value.projects.every(p => p.commit?.length === 40)).toBe(true)
+    expect(JSON.stringify(value)).not.toMatch(/dirty|secret|other|const marker/)
+    expect((await remote.trace({ environment: env, resource: ids[0]!, query: 'item.*' }, new AbortController().signal))
+      .projects.map(p => p.files)).toEqual([[], [], []])
+  } finally { await remote.stop() }
+})
 it('automatically summarizes opted-in commits without tools and retains the last good commit on model failure', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-model-summary-'))
   directories.push(directory)

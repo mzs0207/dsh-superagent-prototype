@@ -56,6 +56,27 @@ async function host() {
   return { remote, call, create, probe, run, dir, dispatch: handler }
 }
 
+it('keeps scheduling behind local management and rejects executable input or an unbound notification route', async () => {
+  const h = await host(), { environment, id } = await h.create()
+  await h.remote.store.trustHost(environment, id, 2, fingerprint)
+  const plan = { environment, server: id }
+  const request = { revision: 3, name: 'Application', plan }
+  expect((await h.call('POST', 'checks', request, { origin: 'https://elsewhere.invalid' })).status).toBe(403)
+  expect((await h.call('POST', 'checks', { ...request, plan: { ...plan, sql: 'SELECT 1' } })).status).toBe(400)
+  expect(h.run).not.toHaveBeenCalled()
+  h.run.mockResolvedValue(processResult({ stdout: JSON.stringify({ Names: 'api', Image: 'api:v1', State: 'running', Status: 'Up' }) }))
+  const saved = await h.call('POST', 'checks', request)
+  expect(saved.status).toBe(200)
+  const item = (await h.remote.inspections.list())[0]!
+  const path = `checks/${item.id}/schedule`
+  expect((await h.call('PUT', path, { frequency: '30m', feishu: true })).status).toBe(400)
+  expect((await h.call('PUT', path, { frequency: '0m', feishu: false })).status).toBe(400)
+  expect((await h.call('PUT', path, { frequency: '09:00', feishu: false })).status).toBe(200)
+  expect((await h.call('GET', 'checks')).body).toMatchObject({ items: [{ schedule: { frequency: '09:00' } }] })
+  expect((await h.call('PUT', path, null)).status).toBe(200)
+  expect((await h.call('DELETE', `checks/${item.id}`)).body).toEqual([])
+  expect(JSON.stringify(saved.body)).not.toContain(secret)
+})
 it('manages empty environments and password hosts through same-origin API without ever returning secrets', async () => {
   const h = await host()
   expect(await h.call('GET')).toMatchObject({ status: 200, body: { revision: 0, environments: [shared] } })

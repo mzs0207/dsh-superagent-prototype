@@ -190,7 +190,7 @@ beforeEach(async () => {
       const preset = {}
       const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
         'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit',
-        ...(remoteToolsInstalled ? ['remote_ops_inventory', 'remote_ops_inspect', 'remote_ops_resources', 'remote_ops_resource_check',
+        ...(remoteToolsInstalled ? ['remote_ops_inventory', 'remote_ops_inspect', 'remote_ops_checks', 'remote_ops_trace', 'remote_ops_resources', 'remote_ops_resource_check',
           'remote_ops_resource_login', 'remote_ops_resource_read', 'remote_ops_resource_write', 'remote_ops_resource_sql', 'remote_ops_resource_exec',
           'remote_ops_resource_query', 'remote_ops_resource_ssh_write'] : [])]
       const sessionTools = new Map<string, RegisteredTool>()
@@ -1621,7 +1621,7 @@ it('grants installed environment resource tools to active workers but not the ro
     { mentions: [{ id: 'ou_bot', key: '@_user_1', name: 'Test Bot' }] }))
   const rules = restricts.get(sessionId) as { allow: string[] }[]
   expect(rules[0]!.allow).toEqual(expect.arrayContaining([
-    'remote_ops_inventory', 'remote_ops_inspect', 'remote_ops_resources', 'remote_ops_resource_check', 'remote_ops_resource_login', 'remote_ops_resource_read',
+    'remote_ops_inventory', 'remote_ops_inspect', 'remote_ops_checks', 'remote_ops_trace', 'remote_ops_resources', 'remote_ops_resource_check', 'remote_ops_resource_login', 'remote_ops_resource_read',
     'remote_ops_resource_write', 'remote_ops_resource_sql', 'remote_ops_resource_exec', 'remote_ops_resource_query', 'remote_ops_resource_ssh_write',
   ]))
   const router = restricts.get(runtime.masterId) as { allow: string[] }[]

@@ -9,6 +9,8 @@ import type { SourceStatusView } from './views/sources.ts'
 import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } from './views/threads.ts'
 import type { TicketListView } from './views/tickets.ts'
 import type { ConversationList, FeishuSessionTask } from './conversations.ts'
+import type { Activity } from './activity.ts'
+import type { RepairReference } from './memory.ts'
 import type { PersonalView } from './feishu-personal.ts'
 import type { LessonInput, OptimizationLesson, OptimizationPage, OptimizationQuery, OptimizationRecord, OptimizationReport } from './optimization.ts'
 
@@ -27,9 +29,12 @@ export interface Api {
   'GET optimization/records': { query?: OptimizationQuery; response: OptimizationPage<OptimizationRecord> }
   'GET optimization/lessons': { query?: OptimizationQuery; response: OptimizationPage<OptimizationLesson> }
   'POST optimization/lessons': { body: LessonInput; response: OptimizationLesson }
-  'GET conversations': { query?: { offset?: number; filter?: ConversationFilter }; response: ConversationList }
+  'GET conversations': { query?: { offset?: number; filter?: ConversationFilter; order?: 'recent' | 'duration' | 'tokens' | 'repeats' }; response: ConversationList }
+  'GET conversations/:id/activity': { response: Activity | null }
+  'POST conversations/:id/checkpoint': { body: { turn: number; start: number; action: 'continue' | 'dismiss' }; response: { accepted: boolean } }
   'GET conversations/:id/feishu-task': { response: FeishuSessionTask | null }
   'POST conversations/:id/read': { body: { seq: number; at: number }; response: { read: boolean } }
+  'POST repairs/search': { body: { query: string }; response: RepairReference[] }
   'GET state': { response: StateView }
   'GET overview': { response: OverviewView }
   'GET search': { query: { q: string }; response: SearchView }

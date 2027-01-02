@@ -28,6 +28,7 @@ import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 import { Conversations } from './conversations.ts'
+import { relatedRepairs } from './memory.ts'
 import type { FeishuPersonal } from './feishu-personal.ts'
 import type { OptimizationLedger } from './optimization.ts'
 
@@ -140,8 +141,14 @@ function routes(runtime: HttpHost, conversations: Conversations): Routes {
     'GET optimization/lessons': ({ query }) => runtime.optimization.lessons(query),
     'POST optimization/lessons': async ({ body }) => runtime.optimization.saveLesson(await body()),
     'GET conversations': ({ query }) => conversations.list(query),
+    'GET conversations/:id/activity': ({ params }) => conversations.activity(params.id),
+    'POST conversations/:id/checkpoint': async ({ params, body }) => conversations.checkpoint(params.id, await body(1024)),
     'GET conversations/:id/feishu-task': ({ params }) => conversations.feishuTask(params.id),
     'POST conversations/:id/read': async ({ params, body }) => conversations.read(params.id, await body(1024)),
+    'POST repairs/search': async ({ body }) => {
+      const { query } = z.object({ query: z.string().trim().min(1).max(1000) }).strict().parse(await body(8192))
+      return runtime.configured() ? relatedRepairs(store, runtime.deployment.webUrl, query) : []
+    },
     'GET state': () => stateView(runtime),
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? runtime.feishuProblem),

@@ -10,6 +10,7 @@ import { DeleteSchema, EnvironmentUpdateSchema, EnvironmentWriteSchema, HostWrit
   ResourceWriteSchema, RecordTransferSchema, RevisionSchema, TotpBindingSchema } from './managed-types.ts'
 import { CatalogWriteSchema } from './catalog-types.ts'
 import { MAX_IMPORT_BYTES } from './portable.ts'
+import { compare, RunCheck, SaveCheck, ScheduleInput } from './inspections.ts'
 
 const clientPath = `${REMOTE_PAGE}/client.js`
 const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Environments &amp; hosts</title><script defer src="${clientPath}"></script></head><body><div id="environment-resources"></div></body></html>`
@@ -25,6 +26,18 @@ export function registerRemoteHttp(web: Context['webServer'], remote: ManagedRem
   const { store } = remote
   const routes: Routes = {
     'GET remote': () => store.view(),
+    'GET remote/checks': async () => ({ items: await remote.inspections.list(), recent: remote.inspections.recent((await store.view()).revision) }),
+    'POST remote/checks': async ({ body, signal }) => remote.inspections.save(SaveCheck.parse(await body()), signal),
+    'POST remote/checks/run': async ({ body, signal }) => {
+      const { plan, against, revision } = RunCheck.parse(await body())
+      const left = await remote.inspections.run(plan, signal, { revision })
+      if (!against) return { left }
+      const right = await remote.inspections.run(against, signal, { revision })
+      return { left, right, comparison: compare(left, right) }
+    },
+    'POST remote/checks/:id/run': ({ params, signal }) => remote.inspections.repeat(z.uuid().parse(params.id), signal),
+    'DELETE remote/checks/:id': ({ params }) => remote.inspections.schedule(z.uuid().parse(params.id), null, Date.now(), true),
+    'PUT remote/checks/:id/schedule': async ({ params, body }) => remote.inspections.schedule(z.uuid().parse(params.id), ScheduleInput.parse(await body())),
     'POST remote/authenticator/start': async ({ body }) => store.beginProductionTotp(z.object({ revision: RevisionSchema }).strict().parse(await body()).revision),
     'POST remote/authenticator/confirm': async ({ body }) => store.bindProductionTotp(TotpBindingSchema.parse(await body())),
     'GET remote/models': async () => {
@@ -90,6 +103,8 @@ export function registerRemoteHttp(web: Context['webServer'], remote: ManagedRem
       }
       return view
     },
+    'POST remote/environments/:environment/projects/:resource/trace': async ({ params, body, signal }) =>
+      remote.trace({ ...params, ...z.object({ query: z.string() }).strict().parse(await body()) }, signal),
     'GET remote/environments/:environment/projects/:resource/summary': ({ params }) => remote.projects.view(params.environment, params.resource),
     'POST remote/environments/:environment/projects/:resource/summary': async ({ params }) => {
       await remote.projects.run(params.environment, params.resource)

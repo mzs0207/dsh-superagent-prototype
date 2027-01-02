@@ -113,7 +113,7 @@ it('shows the Feishu request and recorded report directly in its conversation, n
   const normal = await open('ordinary')
   try {
     expect(normal.container.textContent).toBe('')
-    expect(fetch).not.toHaveBeenCalled()
+    expect(fetch.mock.calls.every(([url]) => url.endsWith('/ordinary/activity'))).toBe(true)
   } finally { normal.dispose() }
   const worker = await open('worker-feishu')
   try {

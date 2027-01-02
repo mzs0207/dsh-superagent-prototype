@@ -1,7 +1,9 @@
 import type { ManagedView, EnvironmentWrite, HostWrite, HostKeyProbe, ConnectionTest, PrivateKeySecret, RecordTransfer, ResourceCheck, ResourceWrite } from './managed-types.ts'
 import type { CatalogWrite } from './catalog-types.ts'
+import type { ProjectTrace } from './managed-types.ts'
 import type { ProjectSummaryView } from './project-refresh.ts'
 import type { ImportPreview, PortableBundle } from './portable.ts'
+import type { Inspection, SavedCheck, Report, Difference } from './inspections.ts'
 
 export const REMOTE_PAGE = '/environment-resources'
 export const REMOTE_API = `${REMOTE_PAGE}/api/`
@@ -47,6 +49,13 @@ type ModelOption = { id: string; name: string }
 
 export interface RemoteApi {
   'GET remote': { response: ManagedView }
+  'GET remote/checks': { response: { items: SavedCheck[]; recent: Inspection[] } }
+  'POST remote/checks': { body: { name: string; revision: number; plan: Inspection }; response: SavedCheck }
+  'POST remote/checks/run': { body: { revision: number; plan: Inspection; against?: Inspection }
+    response: { left: Report; right?: Report; comparison?: Difference[] } }
+  'POST remote/checks/:id/run': { response: Report }
+  'DELETE remote/checks/:id': { response: SavedCheck[] }
+  'PUT remote/checks/:id/schedule': { body: { frequency: string; feishu: boolean } | null; response: SavedCheck[] }
   'POST remote/authenticator/start': { body: { revision: number }; response: { token: string; uri: string; expires: number } }
   'POST remote/authenticator/confirm': { body: { revision: number; token: string; code: string }; response: ManagedView }
   'GET remote/models': { response: (ModelOption & { models: ModelOption[] })[] }
@@ -69,6 +78,7 @@ export interface RemoteApi {
   'PUT remote/environments/:environment/catalog/:resource': { body: CatalogWrite; response: ManagedView }
   'DELETE remote/environments/:environment/catalog/:resource': { body: { revision: number }; response: ManagedView }
   'POST remote/environments/:environment/records/:resource/transfer': { body: RecordTransfer; response: ManagedView }
+  'POST remote/environments/:environment/projects/:resource/trace': { body: { query: string }; response: ProjectTrace }
   'GET remote/environments/:environment/projects/:resource/summary': { response: ProjectSummaryView }
   'POST remote/environments/:environment/projects/:resource/summary': { response: ProjectSummaryView }
   'GET remote/export': { response: PortableBundle }

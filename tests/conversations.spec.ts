@@ -84,6 +84,117 @@ it('finds running and unread results across workspaces before paging, and never 
   finally { reopened.close() }
 })
 
+it('accounts for overlapping waits once, returns to the active tool and never publishes tool arguments', async () => {
+  const id = 'overlap'
+  await h.controller.create({ sessionId: id })
+  const session = h.agents.get(id)!.session
+  const send = (type: string, time: number, data: object) => h.ctx.emit('session/event', session as never,
+    { type, time, seq: time, data: { turn: 1, ...data } } as never)
+  const progress = async () => (await h.api('GET', `conversations/${id}/activity`)).body
+  send('turn/start', 100, {})
+  send('step/start', 110, { step: 1 })
+  send('tool/call', 200, { name: 'bash', callId: 'cmd', arguments: '{"command":"pytest private.py"}' })
+  send('tool/call', 240, { name: 'ask_user_question', callId: 'q', arguments: '{"question":"private"}' })
+  send('approval/asked', 250, { id: 'a' })
+  expect(await progress()).toMatchObject({ phase: 'approval', step: 1 })
+  send('approval/decided', 270, { id: 'a' })
+  expect(await progress()).toMatchObject({ phase: 'question' })
+  send('tool/result', 280, { message: { toolCallId: 'q', content: [] } })
+  expect(await progress()).toMatchObject({ phase: 'test' })
+  send('tool/result', 310, { message: { toolCallId: 'cmd', content: [{ type: 'text', text: '1 passed private' }] } })
+  send('turn/end', 320, { reason: { kind: 'completed' } })
+  const result = await progress()
+  expect(result).toMatchObject({ phase: 'completed', duration: 220, elapsed: { waiting: 40, tools: 70 }, checks: 'passed' })
+  expect(JSON.stringify(result)).not.toContain('private')
+})
+
+it('separates repeated lookups from distinct reads, model retries and blocking job waits', async () => {
+  const id = 'activity'
+  await h.controller.create({ sessionId: id })
+  const session = h.agents.get(id)!.session
+  let seq = 0
+  const send = (type: string, data: object) => h.ctx.emit('session/event', session as never,
+    { type, seq: ++seq, time: Date.now(), data: { turn: 1, ...data } } as never)
+  const progress = async () => (await h.api('GET', `conversations/${id}/activity`)).body
+  send('turn/start', {})
+  const read = (file: string) => {
+    send('tool/call', { name: 'read', arguments: JSON.stringify({ file_path: file }), callId: file })
+    send('tool/result', { message: { toolCallId: file, content: [] } })
+  }
+  read('a'); read('b'); read('c')
+  expect((await progress()).diagnosis).toBeUndefined()
+  read('c'); read('c')
+  expect(await progress()).toMatchObject({ diagnosis: 'repeat' })
+  send('llm/retry', {})
+  expect(await progress()).toMatchObject({ phase: 'retry' })
+  send('tool/call', { name: 'job_output', arguments: '{"wait":true}', callId: 'job' })
+  const waiting = await progress()
+  expect(waiting.phase).toBe('job')
+  expect(waiting.diagnosis).toBeUndefined()
+  send('turn/end', { reason: { kind: 'aborted' } })
+  expect(await progress()).toMatchObject({ phase: 'interrupted' })
+  send('turn/start', { turn: 2 })
+  expect(await progress()).toMatchObject({ phase: 'preparing', step: 0, history: [] })
+})
+it('sorts by actual reported usage and isolates long model phases from human and job waits', async () => {
+  const sessions = ['large', 'newer']
+  Object.assign(h.controller, { list: async () => ({ items: sessions.map((sessionId, i) => ({ sessionId, updatedAt: 100 + i, running: true })) }) })
+  for (const id of sessions) {
+    await h.controller.create({ sessionId: id })
+    const agent = h.agents.get(id)!
+    const send = (type: string, data: object) => h.ctx.emit('session/event', agent.session as never,
+      { type, time: Date.now() - 200_000, data: { turn: 1, ...data } } as never)
+    send('turn/start', {})
+    send('assistant/message', { usage: { totalTokens: id === 'large' ? 1000 : 12 } })
+    send('step/start', { step: 2 })
+    if (id === 'large') {
+      send('todo/write', { todos: [{ status: 'completed' }, { status: 'pending' }] })
+      h.ctx.emit('dsh-superagent/advisor-call', id, 1)
+      send('approval/asked', { id: 'owner' })
+    }
+  }
+  const rows = (await h.api('GET', 'conversations?order=tokens')).body.items
+  expect(rows).toMatchObject([{ id: 'large', activity: { tokens: 1000, phase: 'approval', consultations: 1, tasks: { done: 1, total: 2 } } },
+    { id: 'newer', activity: { diagnosis: 'slowModel' } }])
+  expect((rows as { activity: object }[])[0]!.activity).not.toHaveProperty('diagnosis')
+})
+it('resumes only the exact idle checkpoint and fences interrupted writes during verification', async () => {
+  const id = 'interrupted', start = Date.now()
+  await h.controller.create({ sessionId: id })
+  const agent = h.agents.get(id)!
+  const journal = [
+    { type: 'turn/start', seq: 1, time: start, data: { turn: 3 } },
+    { type: 'tool/call', seq: 2, time: start + 10, data: { turn: 3, callId: 'db', name: 'remote_ops_resource_sql',
+      arguments: JSON.stringify({ mode: 'write', sql: 'UPDATE business SET flag=true' }) } },
+    { type: 'turn/end', seq: 3, time: start + 20, data: { turn: 3, reason: { kind: 'aborted' } } },
+  ]
+  Object.assign(agent.session, { snapshotEvents: () => journal })
+  let guard!: (execution: { name: string; arguments: object }) => string | undefined
+  Object.assign(agent.ctx.tools, { guard: (fn: typeof guard) => { guard = fn; return () => {} } })
+  for (const event of journal) h.ctx.emit('session/event', agent.session as never, event as never)
+  const resume = (turn: number) => h.api('POST', `conversations/${id}/checkpoint`, { turn, start, action: 'continue' })
+  expect((await resume(2)).body).toEqual({ accepted: false })
+  expect(agent.followup).not.toHaveBeenCalled()
+  const responses = await Promise.all([resume(3), resume(3)])
+  expect(responses.filter(item => item.body.accepted)).toHaveLength(1)
+  expect(agent.followup).toHaveBeenCalledTimes(1)
+  expect(guard({ name: 'remote_ops_resource_sql', arguments: { mode: 'write' } })).toBeTruthy()
+  expect(guard({ name: 'remote_ops_resource_sql', arguments: { mode: 'read' } })).toBeUndefined()
+  expect(guard({ name: 'edit', arguments: {} })).toBeTruthy()
+  expect(guard({ name: 'bash', arguments: { command: 'git push' } })).toBeTruthy()
+  expect(JSON.stringify(h.deliveries.mock.calls)).not.toContain('UPDATE business')
+})
+
+it('dismisses an interrupted checkpoint without waking the original agent or clearing its result', async () => {
+  const id = 'abandoned'
+  await h.controller.create({ sessionId: id })
+  const session = h.agents.get(id)!.session
+  h.ctx.emit('session/event', session as never, { type: 'turn/start', seq: 2, time: 10, data: { turn: 1 } } as never)
+  h.ctx.emit('session/event', session as never, { type: 'turn/end', seq: 3, time: 20, data: { turn: 1, reason: { kind: 'error' } } } as never)
+  expect(await h.api('POST', `conversations/${id}/checkpoint`, { turn: 1, start: 10, action: 'dismiss' })).toMatchObject({ body: { accepted: true } })
+  expect(h.runtime.store.get(KV.sessions.result(id))?.outcome).toBe('failed')
+  expect(h.agents.get(id)!.followup).not.toHaveBeenCalled()
+})
 it('keeps a Worker requiring a person out of the execution filter', async () => {
   const { sessionId } = await h.acceptedTicket(feishu('needs-review', 'Fix the regression'))
   Object.assign(h.controller, { list: async () => ({ items: [{ sessionId, running: true, updatedAt: 10 }] }) })

@@ -26,6 +26,14 @@ The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, *
 
 **Conversations** gives priority to unanswered questions and Workers that need a person, then shows running sessions and unread results. Opening a result from the panel marks that result read, not any later result. Read state survives refreshes and restarts. Turns completed before tracking started are not marked unread.
 
+### Progress, efficiency and continuation
+
+**Conversations** shows each session's latest observed turn. Open the progress line for step count, model phase, tool and waiting time, reported tokens and the last eight tool receipts. Concurrent waits count once. Three identical consecutive lookups or a model/tool phase longer than three minutes are diagnostic hints, not proof of a hang. The native conversation also shows current progress, queued messages and active background jobs. No model is called to refresh these views.
+
+Sort by latest turn duration, token use or repeated lookups. **Model efficiency** shows the last seven days of advisor coverage. Missing usage and unknown check results are not zero-cost calls or successful tests. **Find past fixes** searches up to 200 recent resolved ZenTao repairs in the active repository. Up to three matching verified repairs also accompany new Worker assignments, even without Hindsight. Follow the original ticket to check its reproduction, tests and deployed revision. Historical evidence is not current state or permission.
+
+For an interrupted or failed ordinary conversation, **Check and continue** checks the journal, idle state, pending input and background jobs before resuming in place. The continuation cannot execute shell commands, deploy or submit remote changes. After an observed or uncertain write it is read-only; otherwise it can continue already authorized edits after rereading the target. **Dismiss checkpoint** removes the offer, not the session or unread result. Use the existing ticket controls for Workers.
+
 ### Reading individual records
 
 A dropped message links to its Ticket, or to its Thread when it has no Ticket. The Source page explains whether its conversation disappeared or the Source stopped listening to it.

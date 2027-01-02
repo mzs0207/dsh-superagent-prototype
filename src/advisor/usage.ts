@@ -28,6 +28,7 @@ export interface AdvisorObservation {
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
+    'dsh-superagent/advisor-call'(sessionId: string, turn: number): void
     'dsh-superagent/advisor-turn'(observation: AdvisorObservation): void
   }
 }

@@ -56,7 +56,7 @@ import { HindsightMemory } from './memory.ts'
 import { OptimizationLedger } from './optimization.ts'
 
 // Sources use SourceHost; environment resources also verify live Worker identity here.
-declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & Pick<Runtime, 'masterId' | 'reviewModel' | 'allowsWorkerWrite' | 'workerWriteSource' | 'isWorkerContextNote' | 'workerProductionNotice' | 'attachSupervisor'> } }
+declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & Pick<Runtime, 'masterId' | 'reviewModel' | 'allowsWorkerWrite' | 'workerWriteSource' | 'isWorkerContextNote' | 'workerProductionNotice' | 'attachSupervisor' | 'inspectionChannel'> } }
 const now = (): string => new Date().toISOString()
 
 /**
@@ -289,6 +289,20 @@ export class Runtime extends Service implements SourceHost {
     const prefix = trigger.source === 'feishu' ? trigger.meta.leadingBotMention : undefined
     const text = trigger.text.trimStart()
     return { text: typeof prefix === 'string' && text.startsWith(prefix) ? text.slice(prefix.length).trimStart() : text, receivedAt }
+  }
+  /** Pin an explicitly enabled scheduled alert to the current app and private notification recipient. */
+  inspectionChannel() {
+    if (this.closingFlag || !this.configured() || !this.sources.instance('feishu')?.enabled) return
+    const { notificationOpenId, directMessages } = feishuSettings(this.sources)
+    const appId = this.deployment.feishu?.appId
+    if (!notificationOpenId || !directMessages || !appId) return
+    const binding = key(appId, notificationOpenId)
+    return { binding,
+      send: (id: string, text: string) => this.outbox.send({ id, kind: 'notice', text,
+        channel: { source: 'feishu', thread: `inspection:${binding}`, address: { direct: 'true', inspection: binding } } }),
+      withdraw: (id: string) => {
+        if (this.store.receipts.get(id)?.channel.address.inspection) this.outbox.withdraw(id)
+      } }
   }
   /** Deliver the plugin-generated plan only to the bound owner's verified private thread. */
   workerProductionNotice(agent: Agent, requestId: string, owner: string, planId: string, text: string, expires: number): ((replyTime: number) => boolean) | undefined {

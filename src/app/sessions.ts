@@ -65,7 +65,7 @@ declare module '@deepseek-ai/cordis' {
  */
 const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
   'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent',
-  'remote_ops_inventory', 'remote_ops_inspect', 'remote_ops_resources', 'remote_ops_resource_check', 'remote_ops_resource_login',
+  'remote_ops_inventory', 'remote_ops_inspect', 'remote_ops_checks', 'remote_ops_trace', 'remote_ops_resources', 'remote_ops_resource_check', 'remote_ops_resource_login',
   'remote_ops_resource_read', 'remote_ops_resource_write', 'remote_ops_resource_sql', 'remote_ops_resource_exec', 'remote_ops_resource_query',
   'remote_ops_resource_ssh_write']
 /** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */

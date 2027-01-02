@@ -73,6 +73,24 @@ async function finish(verified: boolean) {
   return ticket.id
 }
 
+it('recommends only same-repository, complete and still verified repairs even with Hindsight offline', async () => {
+  const id = await finish(true), store = h.runtime.store
+  mode = 'unavailable'
+  const matches = async () => (await h.api('POST', 'repairs/search', { query: 'nullable assignee' })).body
+  expect(await matches()).toMatchObject([{ id, cause: 'Nullable assignee interrupted page parsing', mr: 7 }])
+  expect(JSON.stringify(await matches())).not.toMatch(/RAW|password|do-not-export/)
+  const { sessionId } = await h.acceptedTicket(feishu('related', 'nullable assignee regression'))
+  const text = h.deliveries.mock.calls.find(([c]) => c.sessionId === sessionId)![0].text
+  expect(text).toContain('Nullable assignee interrupted page parsing')
+  expect(text).not.toContain('do-not-export')
+  const proof = store.get(KV.zentao.workflow(id))!
+  store.set(KV.zentao.workflow(id), { ...proof, testCommit: 'c'.repeat(40) })
+  expect(await matches()).toEqual([])
+  store.set(KV.zentao.workflow(id), proof)
+  const trigger = store.triggers.get(store.tickets.get(id)!.origin.triggerId)!
+  store.triggers.save({ ...trigger, meta: { repository: 'https://github.com/other/project' } })
+  expect(await matches()).toEqual([])
+})
 it('retains verified repair facts and revision evidence, never raw logs or transcripts', async () => {
   await finish(true)
   const retain = requests.find(request => request.path.endsWith('/memories'))!

@@ -160,8 +160,8 @@ describe('remote-ops inspection planning', () => {
   })
 
   it('requires exactly one container for logs/top and accepts log limits only for logs', () => {
-    for (const action of ['status', 'logs', 'images', 'top', 'containers', 'resources', 'docker_version'] as const) {
-      const needsContainer = action === 'logs' || action === 'top'
+    for (const action of ['status', 'logs', 'images', 'top', 'containers', 'resources', 'docker_version', 'release'] as const) {
+      const needsContainer = action === 'logs' || action === 'top' || action === 'release'
       const input = request({ action, ...(needsContainer && { container: 'api-1' }) })
       expect(InspectSchema.safeParse(input).success, action).toBe(true)
       expect(InspectSchema.safeParse(request({ action })).success).toBe(!needsContainer)

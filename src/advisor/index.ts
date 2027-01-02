@@ -62,7 +62,7 @@ function addressedRequest(agent: Agent, message: UserMessage) {
 }
 
 const INSPECTIONS = new Set(['read', 'grep', 'glob', 'web_fetch', 'web_search', 'job_output', 'todo_write', 'list_subagent_models',
-  'remote_ops_inventory', 'remote_ops_resources', 'remote_ops_inspect', 'remote_ops_resource_read', 'remote_ops_resource_query'])
+  'remote_ops_inventory', 'remote_ops_resources', 'remote_ops_inspect', 'remote_ops_checks', 'remote_ops_trace', 'remote_ops_resource_read', 'remote_ops_resource_query'])
 
 function operation({ name, arguments: args }: ToolExecution, checkDelivery: boolean) {
   if (INSPECTIONS.has(name)) return 'read'
@@ -168,6 +168,7 @@ export function apply(ctx: Context, config: AdvisorConfig) {
       const eligible = scope.complete && run.canHandoff(reason) && !planning(agent)
       const question = input && brief(input)
       run.metrics.calls++
+      ctx.emit('dsh-superagent/advisor-call', agent.id, run.progress.turn)
       const reply = await consult(ctx.llm, run, reason, eligible, scope, lifetime, question, delivery)
       if (!active()) return ''
       if (!reply) return '指导模型未提供可用建议；继续按原要求处理，不要自动重试咨询。'

@@ -53,6 +53,12 @@ export const ResourceWriteSchema = z.discriminatedUnion('type', [
   WebsiteResourceSchema.safeExtend({ revision: RevisionSchema, password: PasswordSchema }),
 ])
 export const ResourceTypeSchema = z.enum(['linux-host', 'postgresql', 'website-account', ...CATALOG_TYPES])
+export const TraceSchema = z.object({ environment: clean(100), resource: z.uuid(), query: clean(120).refine(value => value.length >= 2) }).strict()
+export interface ProjectTrace {
+  projects: { id: string; name: string; environment: string; commit?: string; files: string[]; truncated?: boolean; overview?: string }[]
+  links: { source: string; target: string; description: string }[]
+  truncated: boolean
+}
 export const ResourceSearchSchema = z.object({ environment: clean(100), type: ResourceTypeSchema.optional(),
   keyword: clean(100).optional(), resource: z.uuid().optional(), summary: z.enum(['overview', 'detail']).optional() }).strict()
   .refine(value => !value.summary || !!value.resource, 'A repository summary requires an exact project UUID. Look it up with type "project".')
